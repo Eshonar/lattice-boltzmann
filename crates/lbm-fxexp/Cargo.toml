@@ -1,0 +1,16 @@
+[package]
+name = "lbm-fxexp"
+description = "Experiment: 64-bit fixed point against fp64 for the collision operator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lbm-core = { path = "../lbm-core" }
+lbm-ref = { path = "../lbm-ref" }
+rayon = "1"
+
+[features]
+# Removes the overflow checks of the integer kernel, to measure what they cost.
+unchecked = []

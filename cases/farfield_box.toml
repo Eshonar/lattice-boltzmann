@@ -1,0 +1,90 @@
+# External-flow box: a free stream started from rest, far field all round with absorbing
+# layers, quasi-two-dimensional. The faces and layers are those of rae2822_case10.toml on a
+# small box with Re and Mach of the validation runs; there is no body yet, because a body
+# needs [[geometry]] (not supported by the solver yet). The flow must stay uniform: the
+# body force of the frame accelerates every cell alike, and the faces take the mid-step
+# value of the same ramp (docs/spec/boundary.md section 7).
+#
+#   lbm run cases/farfield_box.toml
+#
+# See docs/reports/farfield.md. With a body this box becomes the external flow of the
+# report's square-cylinder test (crates/lbm-sim/tests/farfield.rs).
+
+[case]
+name = "farfield_box"
+output_dir = "runs/farfield_box"
+
+[reference]
+length = 1.0               # m, size of the body this box is made for
+velocity = 10.0            # m/s, free stream
+lattice_velocity = 0.05    # free stream in lattice units (Mach 0.087)
+
+[fluid]
+density = 1.2
+viscosity = 1.0e-1         # m^2/s: Re = 100
+bulk_viscosity_ratio = 0.6
+
+[domain]
+min = [-8.0, -8.0, -0.25]
+max = [16.0, 8.0, 0.25]    # 192 x 128 x 4 cells
+dx0 = 0.125                # 1/8 m: eight cells across the body
+periodic = [false, false, true]
+
+# Free stream along +x. The domain moves at -free_stream through air at rest; the run
+# starts at rest and a uniform body force brings the fluid up to the free stream over
+# startup.ramp_time.
+[frame]
+free_stream = [10.0, 0.0, 0.0]   # m/s                                                       [runtime]
+
+[startup]
+ramp_time = 0.5            # s, 5 reference lengths / reference velocity                    [runtime]
+
+# Values of open faces are those of the inertial frame (air at rest, pressure 0), which
+# the domain sees as the free stream. Layers: thickness in m from the face, attenuation =
+# largest damping rate per step times the thickness in cells (default 1.25,
+# docs/reports/boundary.md section 6).
+[boundary.xmin]
+type = "far_field"
+[boundary.xmin.layer]
+kind = "sponge"
+thickness = 2.0
+attenuation = 1.25
+
+[boundary.xmax]
+type = "outflow"
+[boundary.xmax.layer]
+kind = "sponge"
+thickness = 2.0
+attenuation = 1.25
+
+[boundary.ymin]
+type = "far_field"
+[boundary.ymin.layer]
+kind = "sponge"
+thickness = 2.0
+attenuation = 1.25
+
+[boundary.ymax]
+type = "far_field"
+[boundary.ymax.layer]
+kind = "sponge"
+thickness = 2.0
+attenuation = 1.25
+
+[collision]
+sigma = 0.98
+wale_constant = 0.0        # laminar: subgrid model off
+
+[output.vtk]
+interval = 0
+
+[checkpoint]
+interval = 0               # only when the run stops
+keep = 1
+
+[control]
+tcp = false
+
+[run]
+max_steps = 4000           # 25 convective times
+restart = "never"

@@ -1,0 +1,54 @@
+# Cubic lid-driven cavity, Re = 1000: velocities on the two centrelines of the mid-plane.
+# Attributed to Albensoeder, S., Kuhlmann, H. C. (2005): Accurate three-dimensional
+# lid-driven cavity flow. Journal of Computational Physics 206, 536-558, Tables 5 and 6.
+#
+# SECOND-HAND AND NOT CROSS-CHECKED: the paper itself was not available to us. The
+# numbers were read 2026-12-05 from one reprint only,
+#   Povitsky, arXiv:1807.04896, appendix, Tables A-3 and A-4 ("Albensoeder, Table 5,
+#   p. 548, 2005" and "Table 6, p. 549, 2005"), https://arxiv.org/pdf/1807.04896
+# which gives them in a unit cube with the lid on top, at the grid points of Ghia, Ghia
+# and Shin, and does not state the Reynolds number next to the tables. That they are the
+# Re = 1000 results is inferred from other papers that cite the same two tables for
+# Re = 1000 (Feldman and Gelfgat, Physics of Fluids 22, 2010). Treat a comparison with
+# this file as an indication, not as a validation.
+#
+# Convention as in ghia1982.dat with the third coordinate at mid-span:
+#   u_vertical:   u on the line (0.5, y, 0.5), lid at y = 1 moving in +x with speed 1
+#   v_horizontal: v on the line (x, 0.5, 0.5)
+table u_vertical grid 128 re 1000
+ 129 1.0000         1.0
+ 126 0.9766    0.589641
+ 125 0.9688    0.484428
+ 124 0.9609    0.398209
+ 123 0.9531    0.331711
+ 110 0.8516    0.121829
+  95 0.7344   0.0733444
+  80 0.6172   0.0390483
+  65 0.5000   0.0080177
+  59 0.4531  -0.0061192
+  37 0.2813   -0.109989
+  23 0.1719   -0.251601
+  14 0.1016   -0.272929
+  10 0.0703   -0.236955
+   9 0.0625   -0.222826
+   8 0.0547   -0.206233
+   1 0.0000           0
+
+table v_horizontal grid 128 re 1000
+ 129 1.0000           0
+ 125 0.9688   -0.188642
+ 124 0.9609   -0.240947
+ 123 0.9531   -0.290317
+ 122 0.9453   -0.335112
+ 117 0.9063   -0.434231
+ 111 0.8594   -0.311172
+ 104 0.8047   -0.152230
+  65 0.5000   0.0367355
+  31 0.2344    0.169866
+  30 0.2266    0.175803
+  21 0.1563    0.229236
+  13 0.0938    0.244074
+  11 0.0781    0.235027
+  10 0.0703    0.227462
+   9 0.0625    0.217384
+   1 0.0000           0

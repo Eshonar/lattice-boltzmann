@@ -1,0 +1,66 @@
+# Lid-driven cavity, Re = 1000, 64 x 64 cells, quasi-two-dimensional, started smoothly.
+#
+# A square of 1 m in the x-z plane whose top wall (the lid, z = 1) slides in +x at 1 m/s.
+# The y direction is periodic and one patch (4 cells) thick, so the flow is the
+# two-dimensional cavity of Ghia, Ghia and Shin (1982) with their (x, y) as (x, z).
+#
+#   lbm cavity cases/cavity2d_re1000_n64_ramp.toml
+#
+# runs it and compares the centreline velocities with their tables
+# (cases/reference/ghia1982.dat). With these settings the flow does not become steady:
+# docs/reports/cavity.md, section 2.4.
+
+[case]
+name = "cavity2d_re1000_n64_ramp"
+output_dir = "runs/cavity2d_re1000_n64_ramp"
+
+[reference]
+length = 1.0               # m, edge of the cavity
+velocity = 1.0             # m/s, speed of the lid
+lattice_velocity = 0.05    # lid speed in lattice units (Mach 0.087)
+
+[fluid]
+density = 1.0
+viscosity = 1.0e-3         # m^2/s -> Re = 1000
+bulk_viscosity_ratio = 0.6
+
+[domain]
+min = [0.0, 0.0, 0.0]
+max = [1.0, 0.0625, 1.0]   # 64 x 4 x 64 cells
+dx0 = 0.015625             # 1/64 m
+periodic = [false, true, false]
+
+[boundary.zmax]
+type = "wall"
+velocity = [1.0, 0.0, 0.0]
+
+[collision]
+sigma = 0.98
+wale_constant = 0.0        # laminar flow: subgrid model off
+
+[startup]
+ramp_time = 5.0            # s: the lid is brought up to speed over 5 convective times. Apart from the step
+                           # limit this is the one difference from cavity2d_re1000_n64.toml (full speed at once)
+
+[output.vtk]
+interval = 0
+
+[[output.slice]]
+name = "speed"
+plane = "y"
+position = 0.03125
+field = "velocity_magnitude"
+interval = 0               # drawn once at the end by `lbm cavity`
+scale = 8
+
+[checkpoint]
+interval = 0               # only when the run stops
+keep = 1
+
+[control]
+tcp = true
+port = 0                   # any free port; see control.json in the output directory
+
+[run]
+max_steps = 256000         # 200 convective times. The flow leaves the nearly steady state after about 60
+restart = "never"

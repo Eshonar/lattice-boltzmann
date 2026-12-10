@@ -1,0 +1,57 @@
+# Cubic lid-driven cavity, Re = 1000, 192^3 cells: a case for measuring the two devices.
+#
+# The cube of cases/cavity3d_re1000_n96.toml on a finer grid. It is not a validation
+# case (see docs/reports/cavity.md, section 2.5, for what the flow does); it gives the
+# GPU and the CPU a grid of the size measured in docs/DESIGN.md section 7.2.
+#
+#   lbm devices scan cases/coupled_cavity3d_n192.toml
+#   lbm devices balance cases/coupled_cavity3d_n192.toml --from 50
+#
+# step the flow from rest without writing anything and print throughput, device timers,
+# bytes per step and the decisions of the load balancing. See docs/reports/coupled.md.
+
+[case]
+name = "coupled_cavity3d_n192"
+output_dir = "runs/coupled_cavity3d_n192"
+
+[reference]
+length = 1.0               # m, edge of the cavity
+velocity = 1.0             # m/s, speed of the lid
+lattice_velocity = 0.05    # lid speed in lattice units (Mach 0.087)
+
+[fluid]
+density = 1.0
+viscosity = 1.0e-3         # m^2/s -> Re = 1000
+bulk_viscosity_ratio = 0.6
+
+[domain]
+min = [0.0, 0.0, 0.0]
+max = [1.0, 1.0, 1.0]
+dx0 = 0.005208333333333333     # 1/192 m
+periodic = [false, false, false]
+
+[boundary.zmax]
+type = "wall"
+velocity = [1.0, 0.0, 0.0]
+
+[collision]
+sigma = 0.98
+wale_constant = 0.0        # laminar flow: subgrid model off
+
+[startup]
+ramp_time = 0.0            # the lid starts at full speed
+
+[output.vtk]
+interval = 0
+
+[checkpoint]
+interval = 0               # only when the run stops
+keep = 1
+
+[control]
+tcp = true
+port = 0                   # any free port; see control.json in the output directory
+
+[run]
+max_steps = 2000
+restart = "never"

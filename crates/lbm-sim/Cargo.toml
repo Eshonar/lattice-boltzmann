@@ -1,0 +1,31 @@
+[package]
+name = "lbm-sim"
+description = "The solver: builds a run from a configuration, owns the time loop, output, checkpoints and restart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lbm-core = { path = "../lbm-core" }
+lbm-kernels = { path = "../lbm-kernels" }
+lbm-mesh = { path = "../lbm-mesh" }
+lbm-io = { path = "../lbm-io" }
+lbm-ctl = { path = "../lbm-ctl" }
+serde_json = "1.0"
+thiserror = "2.0"
+# ==================== wall nodes: begin (docs/spec/wall_kernel.md W2)
+lbm-wall = { path = "../lbm-wall" }
+lbm-geom = { path = "../lbm-geom" }
+lbm-ref = { path = "../lbm-ref" }
+# ==================== wall nodes: end
+# ==================== compressible: begin (docs/spec/compressible.md 16)
+# the reference parameters and equilibrium of the compressible model, for `comp.rs`
+lbm-comp = { path = "../lbm-comp" }
+# the compressible step on several levels (spec 18): `comp/pool.rs`
+lbm-pool = { path = "../lbm-pool" }
+# reading and fitting the solution of `[initial]` (spec 20): `comp/initial.rs`
+lbm-init = { path = "../lbm-init" }
+# ==================== compressible: end
+# the band of wall nodes in parallel (amr_pool.md 14.36): `comp/pool_wall.rs`
+rayon = "1"

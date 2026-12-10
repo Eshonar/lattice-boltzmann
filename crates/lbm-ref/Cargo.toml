@@ -1,0 +1,11 @@
+[package]
+name = "lbm-ref"
+description = "Slow, clear reference implementation of the collision operator, generic over the number type"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lbm-core = { path = "../lbm-core" }
+rayon = "1"

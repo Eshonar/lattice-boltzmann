@@ -1,0 +1,16 @@
+[package]
+name = "lbm-cli"
+description = "The `lbm` executable: runs a case file and the cavity validation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lbm"
+path = "src/main.rs"
+
+[dependencies]
+lbm-sim = { path = "../lbm-sim" }
+lbm-io = { path = "../lbm-io" }
+lbm-ctl = { path = "../lbm-ctl" }

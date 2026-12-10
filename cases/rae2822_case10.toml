@@ -1,0 +1,493 @@
+# RAE 2822, AGARD AR 138 case 10: M 0.750, alpha 2.81 deg (AR 138's own wall correction),
+# Re_c 6.2e6, transition tripped at x/c 0.03 (cases/validation/README.md, user decision
+# 2026-12-06). Straight wing, periodic across the span.
+#
+# STATE 2026-12-09 (docs/spec/amr_pool.md 14.39.4): `lbm run` takes this file on the AMR
+# pool: compressible model with the total energy, the integer path (int64), the GPU and the
+# CPU together, the wing with the wall model on the finest level (the wall band, amr_pool.md
+# 14.36), the start-up ramp by the body force with refluxing between levels, regrids with the
+# acoustic demand and the shock band (no cap below the finest level).
+# STOPPED 2026-12-09 12:08 KST by the user (amr_pool.md 14.39.5, 14.40): the grid was too heavy
+# and too slow (1.5e8 cells at step 40, a level 6 of 24 to 32 cells from the wall). Its logs,
+# slices and indicator records are in runs/rae2822_case10/heavy_grid_2026-12-09/; its
+# checkpoints are deleted.
+# STARTED AGAIN 2026-12-10 04:10 KST on the light grid, on the user's word ("이제 그러면 실제
+# 연산 시작해볼까"), with the bodies' inside left to holes (amr_pool.md 14.43, C-D70, C-D71) and
+# the regrids that keep the walls and the cuts when nothing changes (14.44, C-D72 to C-D74).
+# LIGHT GRID since 2026-12-09 (amr_pool.md 14.41, C-D66, C-D67; user decisions): the first grid
+# is as light as it can be and the rest is left to the regrids. Level 6 is the wall band and
+# one patch around it (8 to 12 cells of level 6 from the wall), every coarser level 8 to 12 of
+# its own cells around the next finer one (amr.buffer_width = 1), and the regrids refine only
+# where neighbouring cells of a patch's own level differ (the gradient: shear, vorticity,
+# expansion, and dP/dx through density and temperature): by more than 2 % of the free stream's
+# speed in velocity, or by more than 1.3 % in density or temperature (sqrt(3) x 0.02 x 0.380,
+# the free stream in lattice units) ([compressible.amr] flow_threshold). `lbm grid
+# cases/rae2822_case10.toml` makes the first grid without running and draws it.
+# PLACEMENT since 2026-12-09 (amr_pool.md 14.39): every device does the same work. Its pool is
+# sized once from its memory ([devices.balance] below), the cell budget of a regrid is what the
+# pools hold, and the patches are placed on the pools by their sizes and the devices' measured
+# speeds at the start and again at every regrid: levels 1 and above by one cut along the curve
+# of the finest level, by work (C-D56), level 0 on the slots that are left.
+# Keys the run would also need and that do not exist yet are commented out and marked PROPOSED.
+#
+# Chord c = 1 m. All quantities in SI units; step counts are steps of level 0 (the coarsest)
+# unless a key says otherwise. One step of level 0 is 2^6 = 64 steps of the finest level.
+
+[case]
+name = "rae2822_case10"
+output_dir = "runs/rae2822_case10"
+
+[reference]
+length = 1.0                   # m, chord
+velocity = 255.2               # m/s, free stream: M 0.750 at a sound speed of 340.3 m/s
+# Acoustic scaling: the lattice speed of sound is the physical one, so the free stream is
+# 0.75 c_s in lattice units (0.380 with theta 0.55, see [compressible]).
+sound_speed = 340.3            # m/s
+
+[fluid]
+density = 1.2                  # kg/m^3 (the Reynolds number fixes the viscosity below)
+viscosity = 4.116e-5           # m^2/s: U c / Re = 255.2 * 1 / 6.2e6                          [runtime]
+bulk_viscosity_ratio = 0.6                                                                    # [runtime]
+
+# The compressible model (docs/spec/compressible.md) with the total energy, on the integer path:
+# INT64 slots with 60 fractional bits and int64 arithmetic (spec 17; the default, decision A-D1;
+# so no [storage] table). theta 0.55 for transonic flow (spec 9): lattice speed of sound
+# sqrt(1.4 * 0.55 / 3) = 0.507, free stream 0.380 in lattice units. Gas: gamma 1.4, Pr 0.71,
+# Pr_t 0.9, Sutherland's law at 288.15 K (the defaults).
+[compressible]
+theta = 0.55
+arithmetic = "int64"
+
+# The regrids (amr_pool.md 12, 14.41): the acoustic demand (4e-4 of the dynamic pressure at 16
+# cells per wavelength, the defaults) and the flow indicator, which refines only where the
+# velocity changes by more than 2 % of the free stream across one cell (user decision
+# 2026-12-09, C-D67: 2 % is the velocity whose dynamic pressure is the acoustic 4e-4). The cell
+# budget (amr.memory_gb) bounds the refinement from above only.
+[compressible.amr]
+flow_threshold = 0.02          # velocity difference of neighbouring cells / free stream speed
+
+# Box: half width 145 c around the mid-chord in x and y, span 0.25 c.
+# Sizing (docs/reports/rae2822_case10.md): 80 % of host memory + GPU memory is 130.5 GB, at
+# 470 B per cell (two distribution buffers). The static part of the grid is the wall band
+# alone (decided 2026-12-06): level 7, margin 2 on the fluid side and none on the solid side,
+# no grid inside the body, patches put on a side of the wall by their box (airfoil_grid
+# interior=holes solid=0 rule=box, docs/reports/mesh.md 11.15, 11.16). It has 1.40e8 cells =
+# 66.0 GB (36.5 GB with one buffer): 4.3e7 on the wall level, 8.6e7 on level 0 (40.5 GB).
+# Everything else, near field, wake and shock, is left to the regrid. The box could reach
+# 208 c with the band alone, but then nothing would be left for the near field (report,
+# section 3; measured with the older band of 2.02e8 cells).
+# The span is 0.25 c and not the 0.2 c of airfoil_estimate.md: the span must hold one patch
+# (4 cells) of level 0, and with the finest level exactly c/2048 after 7 refinements level 0
+# is c/16, one patch is 0.25 c. (Span 0.2 c gives a finest level of c/2560 instead.)
+[domain]
+min = [-144.5, -145.0, -0.125]
+max = [145.5, 145.0, 0.125]
+dx0 = 0.0625                   # c/16: 4640 x 4640 x 4 cells on level 0
+periodic = [false, false, true]
+
+# The free stream along +x; the body is turned by alpha instead (see [[geometry]]), so
+# that the lift is the force along y and the drag the force along x.
+[frame]
+free_stream = [255.2, 0.0, 0.0]    # m/s                                                       [runtime]
+
+# The run starts at rest and the whole fluid is accelerated by a uniform body force from
+# 0 m/s to the free stream over startup.ramp_time: no pressure wave from the faces.
+[startup]
+ramp_time = 0.0196             # s, 5 c/U                                                      [runtime]
+
+# Far field all round; the downstream face lets the wake out. Values are those of the
+# inertial frame (the air at rest), which the body sees as the free stream.
+[boundary.xmin]
+type = "far_field"
+
+[boundary.xmin.layer]
+kind = "sponge"
+thickness = 20.0               # m, 20 c (a few wavelengths of the buffet and wake frequencies)
+attenuation = 1.25
+
+[boundary.xmax]
+type = "outflow"
+
+[boundary.xmax.layer]
+kind = "sponge"
+thickness = 20.0
+attenuation = 1.25
+
+[boundary.ymin]
+type = "far_field"
+
+[boundary.ymin.layer]
+kind = "sponge"
+thickness = 20.0
+attenuation = 1.25
+
+[boundary.ymax]
+type = "far_field"
+
+[boundary.ymax.layer]
+kind = "sponge"
+thickness = 20.0
+attenuation = 1.25
+
+[boundary.zmin]
+type = "periodic"
+
+[boundary.zmax]
+type = "periodic"
+
+# The wing: sharp trailing edge (user decision 2026-12-06), leading edge at the origin,
+# chord along +x, span z = -0.5 ... 0.5 m (wider than the box, so the end caps are outside
+# it). Turned about z by -2.81 deg: the trailing edge goes down, the nose up (alpha > 0).
+[[geometry]]
+name = "rae2822"
+file = "geometry/rae2822_ar138.stl"
+scale = 1.0
+rotate = [0.0, 0.0, -2.81]     # degrees about x, y, z
+translate = [0.0, 0.0, 0.0]
+# The finest level is c/1024 = 0.98 mm (user decision 2026-12-08: c/2048 needs a wall table of
+# about 20 GiB, amr_pool.md 14.38): y+ of the first cell is about 200 on most of the chord
+# (twice the c/2048 estimate of docs/reports/airfoil_estimate.md), so the wall shear stress
+# needs a wall function.
+surface = "wall_model"
+
+[amr]
+max_level = 6                  # finest cells c/16 / 2^6 = c/1024 (user decision 2026-12-08)
+memory_gb = 111.6              # cell data of all devices, GiB, at 318 B per cell (3.8e8 cells):
+                               # the most the regrids may ask for. The pools of the devices
+                               # ([devices.balance]) hold less beside the trees and the wall
+                               # table, and every regrid plans for what they hold, whatever the
+                               # speed (user decision 2026-12-08, amr_pool.md 14.39, C-D50)    [runtime]
+quality = 1.0                  # the regrids aim at 90 % of what the pools hold (0.5 + 0.4 q;   [runtime]
+                               # 70 % at 0.5): the rest is the room a regrid needs to hold old
+                               # and new patches at once (C-D52). It also sets when patches
+                               # merge: below 0.1 of the refine threshold (0.2 at 0.5).
+                               # User decision 2026-12-10: use all the memory (amr_pool.md 14.49)
+buffer_width = 1               # margin around refined regions, in patches: one patch of the  [runtime]
+                               # coarser level, 8 to 12 cells of every level around the next
+                               # finer one (user decision 2026-12-09: 8 to 10; patches are 4 cells)
+# The pool regrids every level at once every `regrid_interval[0]` level-0 steps (even:
+# the AA layout, compressible.md 18.4); the wall patches stay (locked). 2 level-0 steps =
+# 128 steps of level 6: a shock moving 0.017 cells per step of the finest level (amr_pool.md
+# 12.5) goes 2.2 cells, inside the buffer of 4.
+regrid_interval = [2]
+
+# NOT USED (2026-12-06: the static grid is the wall band alone, the rest is left to the
+# regrid). Kept for reference: the fixed regions measured first in the report. Shells: every
+# patch within `cells` cells of its level from the surface of the body is at least on that
+# level. Box: at least `level` inside.
+# [[amr.refine]]
+# kind = "shells"
+# geometry = "rae2822"
+# cells = 16
+#
+# [[amr.refine]]
+# kind = "box"                   # the near wake: trailing edge at y = -0.049 after the turn
+# min = [0.0, -0.149, -0.125]
+# max = [5.0, 0.051, 0.125]
+# level = 4
+
+# Not read by the compressible run: its indicator is the acoustic demand and the flow indicator
+# with the shock band ([compressible.amr], amr_pool.md 12).
+[amr.sensors]                                                                                 # [runtime]
+vorticity = 1.0                # the wake and the separated region
+pressure_gradient = 1.0        # the shock
+temperature_gradient = 0.0
+wall_distance = 1.0
+
+[collision]
+sigma = 0.98                                                                                  # [runtime]
+wale_constant = 0.325                                                                         # [runtime]
+# PROPOSED (docs/reports/stability.md section 11): the blend of the cells that touch a wall
+# chosen per cell and step from their tangential speed, with the wall shift and the
+# cell-mean wall stencil. Needed: the wall cells reach u_t ~ 0.3 in lattice units here.
+# wall_blend = "rule"
+# wall_blend_reference_speed = 0.433   # lattice units: the free stream
+
+# Images every 8 steps of level 0 (512 steps of the finest level), on the mid-span plane
+# z = 0. User decisions 2026-12-09: the value as a filled contour in the rainbow colours with
+# the grid over it in grey (`grid`: the left and bottom edge of every cell that is at least two
+# pixels across), and never fewer pixels than cells: `pixel_size` is the finest cell (c/1024)
+# and `scale` the pixels along its edge. The windows are whole cells of level 0, so the cell
+# edges fall on pixel edges.
+# No image is wider than 8000 pixels with its colour bar: the viewer of the project chat shows
+# nothing larger.
+#   *_wing : the wing with the shock, the boundary layer and the near wake, 4 pixels per
+#            finest cell (7168 x 5120 pixels).
+#            Each field is drawn twice: `<field>_wing` with the cells' edges in grey
+#            (`grid`), and `<field>_wing_nomesh` with the colours alone.
+#   grid_* : the refinement level. The leading and the trailing edge at 16 pixels per finest
+#            cell (4096 x 4096), and the near field (-5 c to 10 c by -5 c to 5 c) at one pixel
+#            per finest cell in four tiles of 7680 x 5120 (sw, se, nw, ne: the cells of level 5
+#            and coarser show their grid lines, level 6 is one pixel and shows its colour alone).
+[[output.slice]]
+name = "speed_wing"
+plane = "z"
+position = 0.0
+field = "velocity_magnitude"   # the Mach number is this / 340.3 (a mach field is PROPOSED)
+range = [0.0, 476.0]           # m/s: Mach 0 ... 1.4 at the free-stream sound speed
+colormap = "rainbow"
+grid = true
+interval = 8
+pixel_size = 0.0009765625      # m, c/1024
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+[[output.slice]]
+name = "speed_wing_nomesh"
+plane = "z"
+position = 0.0
+field = "velocity_magnitude"
+range = [0.0, 476.0]
+colormap = "rainbow"
+grid = false
+interval = 8
+pixel_size = 0.0009765625
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+[[output.slice]]
+name = "pressure_wing"
+plane = "z"
+position = 0.0
+field = "pressure"             # relative to the reference state, Pa
+range = "auto"
+colormap = "rainbow"
+grid = true
+interval = 8
+pixel_size = 0.0009765625
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+[[output.slice]]
+name = "pressure_wing_nomesh"
+plane = "z"
+position = 0.0
+field = "pressure"
+range = "auto"
+colormap = "rainbow"
+grid = false
+interval = 8
+pixel_size = 0.0009765625
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+[[output.slice]]
+name = "vorticity_wing"
+plane = "z"
+position = 0.0
+field = "vorticity_z"          # 1/s
+range = [-2.0e5, 2.0e5]
+colormap = "rainbow"
+grid = true
+interval = 8
+pixel_size = 0.0009765625
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+[[output.slice]]
+name = "vorticity_wing_nomesh"
+plane = "z"
+position = 0.0
+field = "vorticity_z"
+range = [-2.0e5, 2.0e5]
+colormap = "rainbow"
+grid = false
+interval = 8
+pixel_size = 0.0009765625
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+[[output.slice]]
+name = "eddy_viscosity_wing"
+plane = "z"
+position = 0.0
+field = "eddy_viscosity"
+range = "auto"
+colormap = "rainbow"
+grid = true
+interval = 8
+pixel_size = 0.0009765625
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+[[output.slice]]
+name = "eddy_viscosity_wing_nomesh"
+plane = "z"
+position = 0.0
+field = "eddy_viscosity"
+range = "auto"
+colormap = "rainbow"
+grid = false
+interval = 8
+pixel_size = 0.0009765625
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+[[output.slice]]
+name = "grid_wing"
+plane = "z"
+position = 0.0
+field = "level"
+range = [0.0, 6.0]
+colormap = "rainbow"
+grid = true
+interval = 8
+pixel_size = 0.0009765625
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+[[output.slice]]
+name = "grid_leading_edge"
+plane = "z"
+position = 0.0
+field = "level"
+range = [0.0, 6.0]
+colormap = "rainbow"
+grid = true
+interval = 8
+pixel_size = 0.0009765625
+scale = 16
+window = [-0.0625, 0.1875, -0.125, 0.125]
+
+[[output.slice]]
+name = "grid_trailing_edge"
+plane = "z"
+position = 0.0
+field = "level"
+range = [0.0, 6.0]
+colormap = "rainbow"
+grid = true
+interval = 8
+pixel_size = 0.0009765625
+scale = 16
+window = [0.875, 1.125, -0.125, 0.125]
+
+[[output.slice]]
+name = "grid_near_sw"
+plane = "z"
+position = 0.0
+field = "level"
+range = [0.0, 6.0]
+colormap = "rainbow"
+grid = true
+interval = 40
+pixel_size = 0.0009765625
+scale = 1
+max_side = 8192
+window = [-5.0, 2.5, -5.0, 0.0]
+
+[[output.slice]]
+name = "grid_near_se"
+plane = "z"
+position = 0.0
+field = "level"
+range = [0.0, 6.0]
+colormap = "rainbow"
+grid = true
+interval = 40
+pixel_size = 0.0009765625
+scale = 1
+max_side = 8192
+window = [2.5, 10.0, -5.0, 0.0]
+
+[[output.slice]]
+name = "grid_near_nw"
+plane = "z"
+position = 0.0
+field = "level"
+range = [0.0, 6.0]
+colormap = "rainbow"
+grid = true
+interval = 40
+pixel_size = 0.0009765625
+scale = 1
+max_side = 8192
+window = [-5.0, 2.5, 0.0, 5.0]
+
+[[output.slice]]
+name = "grid_near_ne"
+plane = "z"
+position = 0.0
+field = "level"
+range = [0.0, 6.0]
+colormap = "rainbow"
+grid = true
+interval = 40
+pixel_size = 0.0009765625
+scale = 1
+max_side = 8192
+window = [2.5, 10.0, 0.0, 5.0]
+
+# PROPOSED fields for [[output.slice]] (they do not exist in lbm-io): "mach" (|u| / local
+# sound speed) and "schlieren" (|grad rho| / rho, numerical schlieren for the shock).
+# [[output.slice]]
+# name = "schlieren_wing"
+# plane = "z"
+# position = 0.0
+# field = "schlieren"
+# range = "auto"
+# colormap = "grey"
+# interval = 8
+# pixel_size = 0.0009765625
+# window = [-0.25, 1.75, -0.6, 0.6]
+
+# The wall surface for ParaView: C_p for the C_p(x/c) curve against cases/validation/
+# rae2822_ar138/case10_cp.dat, and the wall shear stress for C_f.
+# NOT WRITTEN YET by the compressible run (it lints "the setting is ignored"): the C_p curve and
+# C_f need the wall output of the compressible wall stages.
+[output.surface]
+interval = 8                                                                                  # [runtime]
+fields = ["pressure_coefficient", "wall_shear_stress", "y_plus"]                              # [runtime]
+compress = true                                                                               # [runtime]
+
+# PROPOSED (does not exist): forces on each [[geometry]] integrated over its surface every
+# `interval` steps into a CSV, as C_L, C_D, C_m(0.25 c) with the reference length and
+# velocity, the span of the box as reference span, and the moment point below.
+# [output.forces]
+# interval = 1
+# moment_point = [0.25, 0.0, 0.0]
+
+[output.vtk]
+interval = 0                   # volume files only when asked for: one file is ~100 GB here    [runtime]
+
+[checkpoint]
+interval = 12                  # level-0 steps, even (no exchange before the write). A step    [runtime]
+                               # takes about 10 minutes at 2e8 cells: one file every 2 hours,
+                               # 40 to 48 GiB each (236 B per cell of all roles). It was 370
+                               # (10 convective times): 60 hours without a file (2026-12-10)
+keep = 2                                                                                      # [runtime]
+
+[run]
+max_time = 0.1176              # s, 30 convective times (c/U = 3.92 ms)                        [runtime]
+
+[devices]
+cpu_threads = 48               # 48 of the 64 logical cores
+gpus = [0]
+fine_levels = "pools"          # the levels above 0 stay on the faster device while its pool
+                               # holds them (amr_pool.md 14.48, C-D77). Measured in this run
+                               # 2026-12-10: with every level above 0 on the GPU a step took
+                               # 34.4 s; with 7 % of their work on the CPU (Rule P by speed,
+                               # after the GPU's speed was measured at half) 52.9 s, the two
+                               # devices passing 16 GB a step at the cut through level 6
+
+# The compressible run reads the two memory keys alone (amr_pool.md 14.39, C-D49): the pool of
+# every device is made once from the memory it may take, and Rule P places the patches on the
+# pools by their sizes and the measured speeds at every regrid (C-D56: one cut along the
+# space-filling curve for the levels above 0, so a refined region and its coarser cover stay on
+# one device). The other keys belong to the isothermal run.
+[devices.balance]
+host_memory_gb = 90.0          # memory of the host the run may take, GiB (user decision
+                               # 2026-12-07). The GPU has no limit of its own
+                               # (gpu_memory_gb): the run takes what is free on it at the start
+enabled = true                                                                                # [runtime]
+window = 20                                                                                   # [runtime]
+tolerance = 0.1                                                                               # [runtime]

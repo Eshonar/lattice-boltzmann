@@ -1,0 +1,25 @@
+//! Volumetric wall on cut cells and the wall model (`docs/DESIGN.md` 4.4), as a Rust
+//! reference stepper on a box with bodies from `lbm-geom`. The formulas are proposed in
+//! `docs/spec/wall.md`.
+
+// Index loops over the 27 directions and the three axes read like the formulas.
+#![allow(clippy::needless_range_loop)]
+
+pub mod detmath;
+pub mod geom;
+pub mod poly;
+pub mod sim;
+pub mod surfel;
+pub mod wallmodel;
+
+pub use geom::{AxisKind, FineCell, FineGrid, Link, Node, WallGeometry};
+pub use poly::{HalfSpace, cube_cut, plic_offset};
+pub use surfel::{Surfel, SurfelEntry};
+pub use sim::{
+    Face, MIN_QUALITY, MassGraphStats, MixingLength, NO_GROUPS, NodeWall, WallModelVariant,
+    WallNodeEddy,
+    WallRule, WallSim,
+};
+pub use sim::kernel_table::{CellFrame, KernelTable};
+pub use sim::comp::{CompNodeWall, CompWallSim, WholeTable};
+pub use wallmodel::Spalding;

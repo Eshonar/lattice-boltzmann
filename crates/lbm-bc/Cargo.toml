@@ -1,0 +1,12 @@
+[package]
+name = "lbm-bc"
+description = "Open boundary conditions and the absorbing layer: Rust reference stepper on a uniform box, with face counters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lbm-core = { path = "../lbm-core" }
+lbm-ref = { path = "../lbm-ref" }
+rayon = "1"

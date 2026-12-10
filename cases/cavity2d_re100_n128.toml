@@ -1,0 +1,65 @@
+# Lid-driven cavity, Re = 100, 128 x 128 cells, quasi-two-dimensional.
+#
+# A square of 1 m in the x-z plane whose top wall (the lid, z = 1) slides in +x at 1 m/s.
+# The y direction is periodic and one patch (4 cells) thick, so the flow is the
+# two-dimensional cavity of Ghia, Ghia and Shin (1982) with their (x, y) as (x, z).
+#
+#   lbm cavity cases/cavity2d_re100_n128.toml
+#
+# runs it to the steady state and compares the centreline velocities with their tables
+# (cases/reference/ghia1982.dat). See docs/reports/cavity.md.
+
+[case]
+name = "cavity2d_re100_n128"
+output_dir = "runs/cavity2d_re100_n128"
+
+[reference]
+length = 1.0               # m, edge of the cavity
+velocity = 1.0             # m/s, speed of the lid
+lattice_velocity = 0.05    # lid speed in lattice units (Mach 0.087)
+
+[fluid]
+density = 1.0
+viscosity = 1.0e-2         # m^2/s -> Re = 100
+bulk_viscosity_ratio = 0.6
+
+[domain]
+min = [0.0, 0.0, 0.0]
+max = [1.0, 0.03125, 1.0]  # 128 x 4 x 128 cells
+dx0 = 0.0078125            # 1/128 m
+periodic = [false, true, false]
+
+[boundary.zmax]
+type = "wall"
+velocity = [1.0, 0.0, 0.0]
+
+[collision]
+sigma = 0.98
+wale_constant = 0.0        # laminar flow: subgrid model off
+
+[startup]
+ramp_time = 0.0            # the lid starts at full speed; the numbers of docs/reports/cavity.md were
+                           # obtained this way
+
+[output.vtk]
+interval = 0
+
+[[output.slice]]
+name = "speed"
+plane = "y"
+position = 0.015625
+field = "velocity_magnitude"
+interval = 0               # drawn once at the end by `lbm cavity`
+scale = 4
+
+[checkpoint]
+interval = 0               # only when the run stops
+keep = 1
+
+[control]
+tcp = true
+port = 0                   # any free port; see control.json in the output directory
+
+[run]
+max_steps = 256000         # upper limit, 100 convective times; `lbm cavity` stops earlier, when the flow is steady
+restart = "never"

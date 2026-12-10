@@ -1,0 +1,7 @@
+# Environment of `cargo test` and `cargo run` in this workspace (not of lbm.exe started by hand).
+[env]
+# At most 48 threads, as the runs use 48 of the 64 logical cores (cases: cpu_threads = 48): the
+# rayon pools, the CPU device of a config with cpu_threads = 0 (DeviceConfig::resolved_cpu_threads)
+# and the tests the test harness runs at once.
+RAYON_NUM_THREADS = "48"
+RUST_TEST_THREADS = "48"

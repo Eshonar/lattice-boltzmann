@@ -1,0 +1,65 @@
+# Cubic lid-driven cavity, Re = 1000, 64^3 cells, with collision.sigma = 0.9.
+#
+# The cube of cases/cavity3d.toml (lid at z = 1 sliding in +x at 1 m/s) set up for the
+# validation: no volume files, an impulsive start, and a step limit far beyond the time
+# the flow needs to settle.
+#
+#   lbm cavity cases/cavity3d_re1000_n64_sigma090.toml
+#
+# runs it until it is steady and writes the velocities on the two centrelines of the
+# mid-plane y = 0.5. See docs/reports/cavity.md.
+
+[case]
+name = "cavity3d_re1000_n64_sigma090"
+output_dir = "runs/cavity3d_re1000_n64_sigma090"
+
+[reference]
+length = 1.0               # m, edge of the cavity
+velocity = 1.0             # m/s, speed of the lid
+lattice_velocity = 0.05    # lid speed in lattice units (Mach 0.087)
+
+[fluid]
+density = 1.0
+viscosity = 1.0e-3         # m^2/s -> Re = 1000
+bulk_viscosity_ratio = 0.6
+
+[domain]
+min = [0.0, 0.0, 0.0]
+max = [1.0, 1.0, 1.0]
+dx0 = 0.015625             # 1/64 m
+periodic = [false, false, false]
+
+[boundary.zmax]
+type = "wall"
+velocity = [1.0, 0.0, 0.0]
+
+[collision]
+sigma = 0.9                # 0.98 in cases/cavity3d.toml
+wale_constant = 0.0        # laminar flow: subgrid model off
+
+[startup]
+ramp_time = 0.0            # the lid starts at full speed; the numbers of docs/reports/cavity.md were
+                           # obtained this way
+
+[output.vtk]
+interval = 0
+
+[[output.slice]]
+name = "mid_speed"
+plane = "y"
+position = 0.5
+field = "velocity_magnitude"
+interval = 0               # drawn once at the end by `lbm cavity`
+scale = 8
+
+[checkpoint]
+interval = 0               # only when the run stops
+keep = 1
+
+[control]
+tcp = true
+port = 0                   # any free port; see control.json in the output directory
+
+[run]
+max_steps = 192000         # upper limit, 150 convective times; `lbm cavity` stops earlier, when the flow is steady
+restart = "never"

@@ -1,0 +1,18 @@
+[package]
+name = "lbm-ctl"
+description = "Run-time control: configuration watcher, TCP control server, stop handling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lbm-io = { path = "../lbm-io" }
+crc32fast = "1.5"
+ctrlc = "3.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[dev-dependencies]
+lbm-core = { path = "../lbm-core" }

@@ -1,0 +1,5616 @@
+//! The compressible run on several levels (`docs/spec/compressible.md` 18): the step of the
+//! AMR pool (`docs/spec/amr_pool.md` 14) with its open boundaries (14.23), the regrids of the
+//! refinement indicator (`amr_pool.md` 12) between steps, outputs of every level and
+//! checkpoints.
+//!
+//! [`CompPoolRun`] holds the pool on one device or several (`amr_pool.md` 14.32, P-D2): every
+//! device has the node tree, its slot fields, its [`CompMultiStep`] and its hooks, the
+//! [`PoolOpen`] boundaries and the [`DeviceWalls`] of the bodies, and
+//! [`comp_devices::step`] steps them together, one device too (C-D38). Every device does the
+//! same work (`amr_pool.md` 14.39, C-D48): its pool is sized once from its memory (C-D49), and
+//! the patches of every level are placed on the pools by their sizes and the devices' speeds
+//! at the start and again at every regrid (Rule P, C-D51), which moves the cuts between the
+//! devices when the mesh has changed. The time loop is the single level's ([`super::drive`]
+//! through [`super::CompCase`]).
+//!
+//! | checkpoint section | type | content |
+//! | --- | --- | --- |
+//! | `pool/patches` | `u64` | `[level, Morton key, role]` of every patch of the patch list (role 0 real, 1 ghost, 2 covered) |
+//! | `pool/f` | `u64` | the raw slots of F of those patches, `[27][64]` each (AA: the layout of each level's parity, from the header) |
+//! | `pool/a`, `pool/e`, `pool/r` | `f64`, `i64`, `u32` | A, E, the remainders |
+//! | `pool/thresholds` | `f64` | the thresholds of the last regrid (refine, coarsen, acoustic); empty before the first |
+//! | `pool/open/<buffer>` | `f64`, `i64` | the open boundaries' integrals and counters; only non-empty buffers |
+// ==================== compressible pool walls: begin (amr_pool.md 14.26)
+//! | `pool/wall/f`, `pool/wall/a`, `pool/wall/e` | `f64`, `f64`, `i64` | the populations, A and E of the bodies' table nodes in table order (`[[geometry]]`, `amr_pool.md` 14.26) |
+// ==================== compressible pool walls: end
+//! | `config.toml` | text | the configuration in effect |
+//!
+//! The raw slots are written per patch position, so the swapped AA layout of an odd step
+//! comes back whatever slots the rebuilt tree gives the patches (spec 18.7, P-D6). Every
+//! section is in the order of the patch list or the tables, whatever devices wrote it, so a
+//! file of several devices continues on one and the other way round (14.32, C-D42).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lbm_comp::CompParams as RefParams;
+use lbm_core::{FLAG_FLUID, FLAG_INACTIVE, PATCH_CELLS, Q};
+use lbm_ctl::due;
+use lbm_io::config::{CompArithmetic, CompUnits, Field, POOL_BYTES_PER_CELL, SliceConfig, SurfaceField};
+use lbm_io::vtp::{SurfaceArray, SurfaceMesh, VtpOptions, write_vtp};
+use lbm_io::{CheckpointInfo, CheckpointReader, CheckpointStore, Config, Dtype, OutputLayout, PatchGeom, PatchSet, Plane, SliceImage};
+use lbm_kernels::comp::{self, COMP_M_THETA, CompParams, ENERGY_NONE, INT_BITS};
+use lbm_kernels::comp_open::{Counters, OpenParams, OpenSnapshot, counters_of};
+use lbm_kernels::force::Force;
+use lbm_kernels::{KernelError, Storage, cell, gpu_count};
+use lbm_mesh::PatchKey;
+use lbm_pool::comp_devices::{self, CompDevice, CompLinks, CompStepDevice, Lane};
+use lbm_pool::comp_indicate::CompIndicateExec;
+use lbm_pool::comp_open::{CompOpen as PoolOpen, CompOpenExec, FACES, Face, Layer, join_snapshots};
+use lbm_pool::comp_step::{CompMultiStep, CompRows, CompStepExec, CompStepFields, GpuCompStepFields, M_ROWS, comp_level_params};
+use lbm_pool::data_move::MoveExec;
+use lbm_pool::indicator::{IndicatorParams, PatchIndicator};
+use lbm_pool::multi::{self, Cuts, Placement};
+use lbm_pool::plan::{self, IndicatorRecord, PlanConfig, PlanExec, PlanThresholds};
+use lbm_pool::step::{Exchange, Reflux};
+use lbm_pool::transit::{CpuTransit, GpuTransit, TransitExec};
+use lbm_pool::tree::{self, DecideOptions, Derived, Forest, List, Pool as PoolKind, Table, TreeBox, TreeExec};
+use lbm_pool::{CpuTree, GpuTree, Split};
+use lbm_ref::Neighbor;
+use serde_json::json;
+
+use super::fields::{LevelFields, cell_fields, velocity_gradient};
+use super::command::CompCommands;
+use super::pool_place::{self as place, LevelLoad, Room};
+use super::{
+    CompCase, CompSample, ENERGY_FRAC, Outputs, describe_gas, kernel_faces, kernel_layers,
+    kernel_params, r5_limit, reference_params, slice_of, snapshot_f64, snapshot_f64_mut, snapshot_i64,
+    snapshot_i64_mut, storage_json, volume_of, wanted_of,
+};
+use crate::device::Owner;
+use crate::error::SimError;
+use crate::monitor::CompensatedSum;
+use crate::time_velocity::TimeVelocity;
+// ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
+use super::pool_wall::{DeviceWalls, WallCell, WallMarks, WallPlan, WallRegion, join_fresh, join_state, node_sums, wall_parts};
+pub use super::pool_wall::{NodeWall, NodeWallValues};
+use crate::comp_wall::{NodeValues, WallState};
+use lbm_pool::comp_wall::{CompWallExec, CompWallPartExec};
+// ==================== compressible pool walls: end
+
+/// `writer` of the checkpoint header: the single-level run refuses these files and this one
+/// refuses those.
+const WRITER: &str = "lbm-sim-comp-pool";
+
+/// Version of the checkpoint sections of the module documentation.
+pub const POOL_CONTENT_VERSION: u64 = 1;
+
+/// Cells per patch edge.
+const PATCH_N: i64 = 4;
+
+/// Neighbour entries per slot in the kernel table.
+const NBR: usize = 27;
+
+/// The roles of the patches of the patch list.
+const REAL: u8 = 0;
+const GHOST: u8 = 1;
+const COVERED: u8 = 2;
+
+/// Level-0 patches along every axis of the periodic box whose steps measure a device (C-D39).
+const MEASURE_PATCHES: u32 = 16;
+
+/// How long a device steps the measuring box at least, after one step to warm up (C-D39).
+const MEASURE_TIME: Duration = Duration::from_millis(400);
+// ==================== settled speeds: begin (amr_pool.md 14.48, C-D78)
+/// A speed is measured in windows of [`MEASURE_TIME`] until this many in a row were not faster
+/// than the fastest before them by more than [`MEASURE_GAIN`], for [`MEASURE_LIMIT`] at most.
+const MEASURE_SETTLED: u32 = 3;
+const MEASURE_GAIN: f64 = 0.01;
+const MEASURE_LIMIT: Duration = Duration::from_secs(12);
+// ==================== settled speeds: end
+
+// ------------------------------------------------------------------ devices
+
+/// A device of the pool (`amr_pool.md` 14.32, C-D37).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolDevice {
+    /// The CUDA device of this index.
+    Gpu(i32),
+    /// The CPU threads.
+    Cpu,
+}
+
+impl PoolDevice {
+    /// The devices of `owner` (C-D37): [`Owner::Both`] the GPUs of `devices.gpus` that exist, in
+    /// their order, then the CPU (the CPU alone without a GPU); [`Owner::Gpu`] the first GPU of
+    /// `devices.gpus`; [`Owner::Cpu`] the CPU.
+    pub fn of(owner: Owner, config: &Config) -> Vec<PoolDevice> {
+        match owner {
+            Owner::Gpu => vec![PoolDevice::Gpu(config.devices.gpus.first().copied().unwrap_or(0) as i32)],
+            Owner::Cpu => vec![PoolDevice::Cpu],
+            Owner::Both => {
+                let present = gpu_count().unwrap_or(0).max(0);
+                let mut out: Vec<PoolDevice> = Vec::new();
+                for &g in &config.devices.gpus {
+                    let d = PoolDevice::Gpu(g as i32);
+                    if (g as i64) < i64::from(present) && !out.contains(&d) {
+                        out.push(d);
+                    }
+                }
+                out.push(PoolDevice::Cpu);
+                out
+            }
+        }
+    }
+
+    fn name(self, threads: usize) -> String {
+        match self {
+            PoolDevice::Gpu(i) => format!("GPU {i}"),
+            PoolDevice::Cpu => format!("CPU ({threads} threads)"),
+        }
+    }
+}
+
+/// A node pool the run steps on: host fields for the CPU, device fields for a GPU.
+// ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
+trait PoolDev: CompOpenExec + CompIndicateExec + CompWallPartExec + PlanExec + Sized {
+// ==================== compressible pool walls: end
+    /// The step fields of this device from host fields.
+    fn upload(&self, host: &CompStepFields) -> Result<Self::CompStepFields, KernelError>;
+    /// The step fields of this device with `slots` slots, made where they live (C-D53): zeros,
+    /// every cell fluid, E none.
+    fn fields(&self, slots: u64) -> Result<Self::CompStepFields, KernelError>;
+    /// A second, empty tree on the same device.
+    fn trial(&self, threads: usize) -> Result<Self, KernelError>;
+}
+
+impl PoolDev for CpuTree {
+    fn upload(&self, host: &CompStepFields) -> Result<CompStepFields, KernelError> {
+        Ok(host.clone())
+    }
+
+    fn fields(&self, slots: u64) -> Result<CompStepFields, KernelError> {
+        Ok(CompStepFields::new_aa(slots))
+    }
+
+    fn trial(&self, threads: usize) -> Result<Self, KernelError> {
+        CpuTree::new(1, 1, Split::new(threads))
+    }
+}
+
+impl PoolDev for GpuTree {
+    fn upload(&self, host: &CompStepFields) -> Result<GpuCompStepFields, KernelError> {
+        GpuCompStepFields::upload(self.device(), host)
+    }
+
+    fn fields(&self, slots: u64) -> Result<GpuCompStepFields, KernelError> {
+        GpuCompStepFields::new_aa(self.device(), slots)
+    }
+
+    fn trial(&self, _threads: usize) -> Result<Self, KernelError> {
+        GpuTree::new(self.device(), 1, 1)
+    }
+}
+
+/// The hooks of a device's step: its part of the open boundaries, then its part of the walls
+/// (`amr_pool.md` 14.29, C-D33: the open boundaries' rounds first).
+type Hooks<E> = (
+    Option<PoolOpen<<E as CompOpenExec>::CompOpen>>,
+    // ==================== compressible pool walls: begin (amr_pool.md 14.32)
+    Option<DeviceWalls<<E as CompWallExec>::CompWall>>,
+    // ==================== compressible pool walls: end
+);
+
+/// The pool of one device.
+struct Pool<E: PoolDev> {
+    dev: CompDevice<E, Hooks<E>>,
+    /// The second tree of the device: the threshold search counts on it (C-D41), the
+    /// placement reads the coming patch list from it and the rehearsals of the regrids run on
+    /// it (`amr_pool.md` 14.39, C-D51, C-D52).
+    trial: E,
+}
+
+enum Dev {
+    Cpu(Pool<CpuTree>),
+    Gpu(Pool<GpuTree>),
+}
+
+/// `$body` with `$p` the pool of whichever device `$dev` is.
+macro_rules! on_pool {
+    ($dev:expr, $p:ident => $body:expr) => {
+        match $dev {
+            Dev::Cpu($p) => $body,
+            Dev::Gpu($p) => $body,
+        }
+    };
+}
+
+/// The devices as the drivers of `comp_devices` take them.
+fn dyns(devs: &mut [Dev]) -> Vec<&mut dyn CompStepDevice> {
+    devs.iter_mut()
+        .map(|d| -> &mut dyn CompStepDevice {
+            match d {
+                Dev::Cpu(p) => &mut p.dev,
+                Dev::Gpu(p) => &mut p.dev,
+            }
+        })
+        .collect()
+}
+
+// ==================== pieces of the patch list: begin (amr_pool.md 14.39, C-D53)
+/// Patches of a piece of the patch list in host memory.
+const PIECE_PATCHES: usize = 8192;
+
+/// Level, Morton key and role of every patch of the list of `d`, read from `ex` (the keys of
+/// the listed nodes, a piece of the nodes at a time).
+fn patch_list<E: TreeExec>(ex: &mut E, d: &Derived) -> Result<(Vec<u8>, Vec<u64>, Vec<u8>), KernelError> {
+    let n = d.n_patches();
+    let nodes = ex.get_list(List::Patches, 0, n)?;
+    let key = tree::keys_of(ex, &nodes)?;
+    drop(nodes);
+    let (mut level, mut role) = (Vec::with_capacity(n as usize), Vec::with_capacity(n as usize));
+    for (l, r) in d.ranges.iter().enumerate() {
+        for k in r[0]..r[3] {
+            level.push(l as u8);
+            role.push(if k < r[1] {
+                REAL
+            } else if k < r[2] {
+                GHOST
+            } else {
+                COVERED
+            });
+        }
+    }
+    if level.len() != key.len() {
+        return Err(KernelError::invalid(format!(
+            "the levels list {} patches, the patch list holds {}",
+            level.len(),
+            key.len()
+        )));
+    }
+    Ok((level, key, role))
+}
+
+/// Where every patch of the patch list lives: the list every device derives, with the owner of
+/// each patch and its slot on every device. The outputs, samples and checkpoints read the
+/// patches from their owners with it, a piece of the list at a time ([`CompPoolRun::pieces`]).
+#[derive(Debug, Default)]
+struct Layout {
+    level: Vec<u8>,
+    key: Vec<u64>,
+    role: Vec<u8>,
+    owner: Vec<u8>,
+    /// `[device][patch]`: the slot of the patch on the device (`u64::MAX`: it holds none).
+    slot: Vec<Vec<u64>>,
+}
+
+impl Layout {
+    /// The list `list` ([`patch_list`]) on devices cut by `cuts` that hold the patches in the
+    /// slots `slot`.
+    fn new(list: (Vec<u8>, Vec<u64>, Vec<u8>), cuts: &Cuts, slot: Vec<Vec<u64>>) -> Result<Layout, SimError> {
+        let (level, key, role) = list;
+        let n = level.len();
+        if slot.iter().any(|s| s.len() != n) {
+            return Err(SimError::Invalid("the devices hold patch lists of different lengths".into()));
+        }
+        let mut owner = Vec::with_capacity(n);
+        for k in 0..n {
+            let o = cuts.owner(usize::from(level[k]), key[k]) as usize;
+            if slot.get(o).is_none_or(|s| s[k] == u64::MAX) {
+                return Err(SimError::Invalid(format!(
+                    "device {o} owns patch {} of level {} and holds no slot for it",
+                    key[k], level[k]
+                )));
+            }
+            owner.push(o as u8);
+        }
+        Ok(Layout {
+            level,
+            key,
+            role,
+            owner,
+            slot,
+        })
+    }
+
+    /// The layout of the patch list the devices `devs` stepped last.
+    fn of(devs: &mut [Dev], cuts: &Cuts) -> Result<Layout, SimError> {
+        let d = on_pool!(&devs[0], p => p.dev.ms.derived().clone());
+        let list = on_pool!(&mut devs[0], p => patch_list(&mut p.dev.ex, &d))?;
+        let mut slot = Vec::with_capacity(devs.len());
+        for dev in devs.iter_mut() {
+            slot.push(on_pool!(dev, p => p.dev.ex.get_list(List::PatchSlots, 0, d.n_patches()))?);
+        }
+        Layout::new(list, cuts, slot)
+    }
+
+    fn len(&self) -> usize {
+        self.level.len()
+    }
+
+    /// The patches every device holds a slot for without owning them: its copies of other
+    /// devices' patches.
+    fn copies(&self) -> Vec<u64> {
+        let mut n: Vec<u64> = self.slot.iter().map(|s| s.iter().filter(|&&v| v != u64::MAX).count() as u64).collect();
+        for &o in &self.owner {
+            let o = usize::from(o);
+            n[o] = n[o].saturating_sub(1);
+        }
+        n
+    }
+
+    /// The patches of role `role`, in list order.
+    fn with_role(&self, role: u8) -> impl Iterator<Item = usize> + '_ {
+        (0..self.len()).filter(move |&k| self.role[k] == role)
+    }
+
+    /// The device that owns patch `k` and its slot there.
+    fn home(&self, k: usize) -> (usize, u64) {
+        let o = usize::from(self.owner[k]);
+        (o, self.slot[o][k])
+    }
+
+    /// Real patches per level (boundary patches not included).
+    fn real_patches(&self, geo: &Geo) -> Vec<u64> {
+        let nl = self.level.iter().map(|&l| usize::from(l) + 1).max().unwrap_or(0);
+        let mut real = vec![0u64; nl];
+        for k in self.with_role(REAL) {
+            if self.level[k] == 0 && !geo.in_box(self.key[k]) {
+                continue;
+            }
+            real[usize::from(self.level[k])] += 1;
+        }
+        real
+    }
+}
+
+/// What a pass over the patch list reads ([`CompPoolRun::pieces`]).
+#[derive(Clone, Copy)]
+struct Read<'a> {
+    /// The rows every patch of a piece brings.
+    rows: &'a [CompRows],
+    /// M of every level brought to the present state first (`comp_devices::current`), and the
+    /// table nodes of the bodies with it.
+    current: bool,
+    /// The masked cells of the bodies take their M from the present state and the pieces carry
+    /// the marks (what the outputs draw; with `current`).
+    walls: bool,
+    /// The neighbours of every patch come along with the same rows.
+    neighbours: bool,
+}
+
+impl<'a> Read<'a> {
+    /// The rows `rows` as the devices hold them.
+    const fn rows(rows: &'a [CompRows]) -> Self {
+        Read {
+            rows,
+            current: false,
+            walls: false,
+            neighbours: false,
+        }
+    }
+
+    /// The rows `rows` of the present state.
+    const fn current(rows: &'a [CompRows]) -> Self {
+        Read {
+            rows,
+            current: true,
+            walls: false,
+            neighbours: false,
+        }
+    }
+}
+
+/// A piece of the patch list in host memory: slot `j` of `host` holds the rows of patch
+/// `at[j]`, each from the device that owns it.
+struct Piece<'a> {
+    layout: &'a Layout,
+    /// List positions: the first `n` are the patches of the piece in the order asked for, the
+    /// rest the neighbours that came along.
+    at: &'a [usize],
+    n: usize,
+    host: &'a CompStepFields,
+    /// `[n][27]`: the slots of `host` of each patch's neighbours (-1: none); empty unless asked
+    /// for.
+    nbr: &'a [i64],
+    /// The marks of the bodies on the slots of `host` (with [`Read::walls`]).
+    marks: Option<&'a Marks>,
+}
+
+/// What the masked cells of a slot are refreshed from ([`DeviceWalls::refresh_slot`]).
+const MASKED_ROWS: [CompRows; 3] = [CompRows::F(0), CompRows::E, CompRows::A];
+// ==================== pieces of the patch list: end
+
+// ------------------------------------------------------------------ the run
+
+/// What a pool is built from besides its state.
+struct Setup {
+    tbox: TreeBox,
+    params: Vec<CompParams>,
+    finest: u8,
+    faces: [Face; FACES],
+    absorbing: Vec<Layer>,
+    matched: Vec<Layer>,
+    open_params: OpenParams,
+    // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+    /// The bodies of `[[geometry]]` on the finest level.
+    walls: Option<WallPlan>,
+    // ==================== compressible pool walls: end
+}
+
+impl Setup {
+    fn has_open(&self) -> bool {
+        self.tbox.periodic.iter().any(|&p| !p)
+    }
+}
+
+/// Where the patches lie: the box and its boundary layer.
+#[derive(Clone, Copy, Debug)]
+struct Geo {
+    /// Cells of the box at level 0 (boundary patches not included).
+    n: [usize; 3],
+    /// Level-0 cells of the boundary layer below the box on each axis.
+    pad: [i64; 3],
+}
+
+impl Geo {
+    fn coords(level: u8, key: u64) -> [u32; 3] {
+        PatchKey::from_morton(level, key).coords
+    }
+
+    /// Whether the level-0 patch `key` lies in the box (not a boundary patch).
+    fn in_box(&self, key: u64) -> bool {
+        let c = Self::coords(0, key);
+        (0..3).all(|a| {
+            let x = i64::from(c[a]) * PATCH_N - self.pad[a];
+            x >= 0 && x < self.n[a] as i64
+        })
+    }
+
+}
+
+/// The raw state of one real patch ([`CompPoolRun::patch_states`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchState {
+    pub level: u8,
+    /// Morton key of the patch on its level.
+    pub key: u64,
+    /// `[27][64]` raw slots.
+    pub f: Vec<u64>,
+    /// Bits of the entropy variables.
+    pub a: Vec<u64>,
+    pub e: Vec<i64>,
+    pub r: Vec<u32>,
+}
+
+/// A compressible case on several levels on one device or several (spec 18, `amr_pool.md`
+/// 14.32).
+pub struct CompPoolRun {
+    units: CompUnits,
+    storage: Storage,
+    setup: Setup,
+    geo: Geo,
+    dx0: f64,
+    min: [f64; 3],
+    /// The start-up ramp and the schedule (spec 19), brought to `step`.
+    commands: CompCommands,
+    /// The devices, device `d` of the cuts at `d` (C-D37).
+    kinds: Vec<PoolDevice>,
+    /// The pools and speeds the patches are placed by (`amr_pool.md` 14.39).
+    rule: Rule,
+    /// The cuts of the present placement (C-D51).
+    cuts: Cuts,
+    devs: Vec<Dev>,
+    links: CompLinks,
+    /// Where the patches of the present list live (C-D53).
+    layout: Arc<Layout>,
+    threads: usize,
+    step: u64,
+    regrids: u64,
+    /// Regrids that moved the cuts, regrids that lowered their cell budget for the patches to
+    /// fit the pools, and those among them that left the mesh as it was (C-D51, C-D52).
+    recuts: u64,
+    lowered: u64,
+    held: u64,
+    // ==================== regrid times: begin (amr_pool.md 14.44)
+    /// The wall-clock seconds of the stages of the last regrid, in their order.
+    regrid_stages: Vec<(&'static str, f64)>,
+    // ==================== regrid times: end
+    // ==================== kept walls: begin (amr_pool.md 14.44, C-D72)
+    /// Whether a regrid keeps the walls' parts when they would be split from the same cuts
+    /// and slots (C-D72; off only to compare with the parts made anew), and how many regrids
+    /// kept them.
+    keep_walls: bool,
+    walls_kept: u64,
+    /// Why the last regrid made the walls anew: for every device, the region patches whose
+    /// slot and whose owner changed.
+    walls_why: Vec<(u64, u64)>,
+    // ==================== kept walls: end
+    previous: Option<PlanThresholds>,
+    /// Real patches per level, boundary patches not included.
+    real_patches: Vec<u64>,
+    /// Slots the fields of each device have (for the memory reports).
+    slots: Vec<u64>,
+    // ==================== compressible initial: begin (spec 20.3)
+    /// The log lines of `[initial]` (empty without one).
+    initial_summary: Vec<String>,
+    // ==================== compressible initial: end
+    /// Lines for the log since the last [`CompCase::take_notes`] (a resumed run's).
+    notes: Vec<String>,
+    // ==================== load movement: begin (amr_pool.md 14.40)
+    /// The lane of load movement (`None`: every patch is computed where it lives).
+    transit: Option<Transit>,
+    // ==================== load movement: end
+}
+
+// ==================== load movement: begin (amr_pool.md 14.40)
+/// The windows timed since the last plan, the mean of a window (C-D62).
+#[derive(Clone, Copy, Debug)]
+struct Timed {
+    /// Patches computed in the buffer.
+    moved: f64,
+    /// Seconds from the start of the window to the end of the home's own passes.
+    open: f64,
+    /// Seconds of the buffer's thread.
+    busy: f64,
+}
+
+/// Load movement between two devices of a run (`amr_pool.md` 14.40): in every window (two
+/// steps of the finest level) the patches of the lane's plan are computed in a transit buffer
+/// on another device and come back, with the bits they get at home.
+struct Transit {
+    /// The lane: its home and its buffer.
+    lanes: Vec<Lane>,
+    /// The device the buffer is on.
+    buffer: usize,
+    /// Slots of the buffer (C-D61).
+    slots: u64,
+    /// Patches to move at most whatever the times say (the tests).
+    fixed: Option<u64>,
+    /// The windows timed since the last plan.
+    timed: Option<Timed>,
+    // ==================== side rows (amr_pool.md 14.50, C-D81)
+    /// What the rows that wait may take outside the home's pool.
+    side: SideRoom,
+}
+
+// ==================== side rows: begin (amr_pool.md 14.50, C-D81)
+/// The host memory the rows that wait during a window may take outside the home's pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SideRoom {
+    /// None: they wait in free slots of the pool only (C-D64).
+    None,
+    /// What the host has free when the lane is planned (its commit left, at most the physical
+    /// memory free) less this reserve, the one the start left on the host
+    /// ([`place::reserve`]): a run whose pools are sized from the memory.
+    Free { reserve: u64 },
+    /// These bytes whatever the host has (the tests).
+    Bytes(u64),
+}
+
+impl SideRoom {
+    /// The bytes now.
+    fn bytes(self) -> u64 {
+        match self {
+            SideRoom::None => 0,
+            SideRoom::Bytes(b) => b,
+            SideRoom::Free { reserve } => place::host_memory().map_or(0, |m| m.commit_free.min(m.available).saturating_sub(reserve)),
+        }
+    }
+}
+// ==================== side rows: end
+
+impl Transit {
+    /// A lane from device `home` to a buffer of `slots` slots on device `buffer`.
+    fn new(kinds: &[PoolDevice], threads: usize, home: usize, buffer: usize, slots: u64, fixed: Option<u64>) -> Result<Transit, SimError> {
+        let exec: Box<dyn TransitExec> = match kinds[buffer] {
+            PoolDevice::Gpu(index) => Box::new(GpuTransit::new(index, slots)?),
+            PoolDevice::Cpu => Box::new(CpuTransit::new(slots, Split::new(threads))),
+        };
+        let mut lane = Lane::new(home, exec, threads);
+        lane.buffer_threads = buffer_threads(kinds, threads);
+        Ok(Transit {
+            lanes: vec![lane],
+            buffer,
+            slots,
+            fixed,
+            timed: None,
+            side: SideRoom::None,
+        })
+    }
+}
+
+// ==================== async load movement: begin (amr_pool.md 14.42, C-D69)
+/// Threads of the row copies of the buffer's thread: they run beside the passes of the
+/// devices, so they take the logical cores the CPU device leaves (at least one), every core
+/// when no device is the CPU.
+fn buffer_threads(kinds: &[PoolDevice], threads: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(threads, |n| n.get());
+    if kinds.contains(&PoolDevice::Cpu) { cores.saturating_sub(threads).max(1) } else { cores }
+}
+
+/// Sets of fields of a transit buffer on a device of kind `kind` (C-D69).
+fn buffer_sets(kind: PoolDevice) -> u64 {
+    match kind {
+        PoolDevice::Gpu(_) => GpuTransit::SETS as u64,
+        PoolDevice::Cpu => 1,
+    }
+}
+// ==================== async load movement: end
+
+/// The lane the memory and the speeds of a run ask for (C-D61 to C-D63).
+struct TransitSize {
+    home: usize,
+    buffer: usize,
+    slots: u64,
+    /// The patches of the finest level the home may come to hold.
+    n_home: u64,
+}
+
+impl TransitSize {
+    /// The lane of the pools `rule` (those the memory gives without a lane) on the first grid
+    /// `o` of devices `kinds`; `None` when no device waits ([`place::transit_ends`]) or the
+    /// buffer would not hold a patch with the 26 around it.
+    fn of(rule: &Rule, o: &Outline, kinds: &[PoolDevice]) -> Option<TransitSize> {
+        let (home, buffer) = place::transit_ends(&rule.caps, &rule.speed, &rule.fixed)?;
+        let total = rule.total()?;
+        // the patches above level 0 the run may come to hold, as `level0_split` counts them;
+        // those the pool of the buffer's device does not hold are the home's
+        let l0 = o.levels[0];
+        let fine_now: u64 = o.levels[1..].iter().map(|l| l.listed).sum();
+        let goal = rule
+            .budget
+            .map_or(0, |b| ((rule.target_fraction * b.min(total) as f64) as u64).saturating_sub(l0.listed));
+        let fine = fine_now.max(goal).min(total.saturating_sub(l0.listed));
+        let n_home = fine.saturating_sub(rule.caps[buffer]).min(rule.caps[home]);
+        let w = rule.speed[buffer] / (rule.speed[home] + rule.speed[buffer]);
+        let slots = place::transit_slots(n_home, w, buffer_sets(kinds[buffer]));
+        if slots < 27 {
+            return None;
+        }
+        Some(TransitSize { home, buffer, slots, n_home })
+    }
+
+    /// Bytes of the buffer on its device and in host memory.
+    fn buffer_bytes(&self, kinds: &[PoolDevice]) -> (u64, u64) {
+        match kinds[self.buffer] {
+            PoolDevice::Gpu(_) => (self.slots * GpuTransit::DEVICE_BYTES, self.slots * GpuTransit::HOST_BYTES),
+            PoolDevice::Cpu => (0, self.slots * CpuTransit::HOST_BYTES),
+        }
+    }
+
+    /// The bytes `bytes` of the devices less those of the lane: the buffer on its device, and
+    /// its rows on their way in host memory, from the end of the lane that lives there (else
+    /// from the first device that does). The rows that wait during a window take no memory
+    /// from the pools: they lie in free slots of the home's pool (C-D64) and, between two
+    /// regrids, in the host memory the regrids leave free (C-D81).
+    fn less(&self, mut bytes: Vec<u64>, kinds: &[PoolDevice]) -> Vec<u64> {
+        let (device, host) = self.buffer_bytes(kinds);
+        bytes[self.buffer] = bytes[self.buffer].saturating_sub(device);
+        let at = [self.home, self.buffer].into_iter().chain(0..kinds.len()).find(|&d| kinds[d] == PoolDevice::Cpu);
+        if let Some(d) = at {
+            bytes[d] = bytes[d].saturating_sub(host);
+        }
+        bytes
+    }
+
+    fn note(&self, kinds: &[PoolDevice], threads: usize) -> String {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let (device, host) = self.buffer_bytes(kinds);
+        format!(
+            "load movement (amr_pool.md 14.40, C-D61 to C-D64): {} waits for {} when its pool is full, so patches of the finest level of {} are computed in a transit buffer on {} in every window; the buffer has {} sets of {} slots (one runs a chunk while the buffer's thread packs the next, C-D69; sized for the {} patches of the finest level {} may come to hold) and takes {:.2} GiB there and {:.2} GiB of host memory; the pools are sized from what is left, and the rows that wait during a window lie in slots of the pool of {} that hold no patch and, where its rows are in host memory, in the host memory free between two regrids (14.50, C-D81)",
+            kinds[self.buffer].name(threads),
+            kinds[self.home].name(threads),
+            kinds[self.home].name(threads),
+            kinds[self.buffer].name(threads),
+            buffer_sets(kinds[self.buffer]),
+            self.slots,
+            self.n_home,
+            kinds[self.home].name(threads),
+            gib(device),
+            gib(host),
+            kinds[self.home].name(threads)
+        )
+    }
+}
+// ==================== load movement: end
+
+/// The tree box of the level-0 patches of `n` cells, a boundary layer of patches on every axis
+/// that is not periodic (C-D28).
+fn tree_box(n: [usize; 3], periodic: [bool; 3]) -> TreeBox {
+    TreeBox {
+        n0: [0, 1, 2].map(|a| (n[a] / PATCH_N as usize) as u32 + if periodic[a] { 0 } else { 2 }),
+        periodic,
+    }
+}
+
+/// The level-0 leaves of `tbox`: every patch.
+fn level0_forest(tbox: TreeBox) -> Result<Forest, KernelError> {
+    let mut leaves = Vec::new();
+    for z in 0..tbox.n0[2] {
+        for y in 0..tbox.n0[1] {
+            for x in 0..tbox.n0[0] {
+                leaves.push(tree::morton_encode([x, y, z]));
+            }
+        }
+    }
+    leaves.sort_unstable();
+    Forest::from_leaves(tbox, &[leaves], &[])
+}
+
+// ==================== light grid: begin (amr_pool.md 14.41, C-D66)
+/// The first grid of a run on the pool ([`first_grid`]).
+pub struct FirstGrid {
+    /// The tree the run starts from.
+    pub forest: Forest,
+    /// Real patches of every level, the level-0 patches of the boundary layer included.
+    pub patches: Vec<u64>,
+    /// Level-0 patches of the boundary layer (C-D28).
+    pub boundary: u64,
+    /// Cells of the wall band (with its ghosts) and patches of the region on ℓ_w; 0 without
+    /// bodies.
+    pub band_cells: usize,
+    pub region_patches: usize,
+    /// Where every real patch lies (SI units) and whether it is a patch of the boundary layer,
+    /// level by level.
+    pub geoms: Vec<PatchGeom>,
+    pub hidden: Vec<bool>,
+    /// A flag byte for every cell of `geoms` (`patch * 64 + cell`): 1 inside the bodies within
+    /// two cells of the level from their surface (where the solid nodes of the wall table lie),
+    /// 2 deeper inside, else 0, so that pictures show the walls.
+    pub flags: Vec<u8>,
+    /// For every level `l`, from the bodies' surface (m, outside the bodies): the nearest point
+    /// of a leaf of level `l` and the farthest point of a leaf of level `l` near the bodies.
+    /// The outer edge of the levels `l` and finer lies between `reach[l - 1][0]` and
+    /// `reach[l][1]`. Empty without bodies; `NaN` where a level has no leaf near them.
+    pub reach: Vec<[f64; 2]>,
+    /// Where the levels end along lines from the walls (empty without bodies).
+    pub stations: Vec<Station>,
+}
+
+/// A line from the wall at a station of the bodies' box (`FirstGrid::stations`): straight up
+/// from the upper surface or down from the lower one, at `z` of the box's middle.
+#[derive(Clone, Debug)]
+pub struct Station {
+    /// The station as a fraction of the bodies' box along x, and the side (+1 up, -1 down).
+    pub at: f64,
+    pub side: i8,
+    /// The wall point, m.
+    pub wall: [f64; 3],
+    /// `ends[l]`: the distance from the surface (m) of the first point of the line on a level
+    /// coarser than `l`, where the levels `l` and finer end (`NaN` for level 0, or if the line
+    /// never leaves level `l`).
+    pub ends: Vec<f64>,
+}
+
+/// The least η the flow indicator refines (`PlanConfig::refine_floor`, C-D67): a change of
+/// velocity of `flow_threshold` times the free stream `goal` (lattice units) across one cell,
+/// η_u = Δu / c_s with c_s = 1/√3 (amr_pool.md 12.1). 0 without the key or a free stream.
+pub(crate) fn flow_floor(config: &Config, goal: &[f64; 3]) -> f64 {
+    let share = config.compressible.as_ref().map_or(0.0, |c| c.amr.flow_threshold);
+    let speed = goal.iter().map(|v| v * v).sum::<f64>().sqrt();
+    3f64.sqrt() * share * speed
+}
+
+impl FirstGrid {
+    /// Cells of every level.
+    pub fn cells(&self) -> Vec<u64> {
+        self.patches.iter().map(|&p| p * PATCH_CELLS as u64).collect()
+    }
+}
+
+/// The first grid of the compressible run of `config` on the pool (C-D66): the tree
+/// [`CompPoolRun::new_placed`] starts from, made from the region of the bodies alone, without
+/// their table, the devices or a step. Relative surface files are found in `config_dir`;
+/// `threads` split the CPU tree's passes.
+pub fn first_grid(config: &Config, config_dir: &Path, threads: usize) -> Result<FirstGrid, SimError> {
+    let Some(comp_config) = &config.compressible else {
+        return Err(SimError::Invalid("the configuration has no [compressible] table".into()));
+    };
+    config.validate()?;
+    let units = CompUnits::new(config, comp_config);
+    let finest = config.max_level();
+    let faces = kernel_faces(config, &units)?;
+    let (absorbing, matched) = kernel_layers(config);
+    let n = config.level0_cells().map(|v| v as usize);
+    if n.iter().any(|&v| v == 0 || v % PATCH_N as usize != 0) {
+        return Err(SimError::Invalid(format!(
+            "the box of {n:?} cells is no whole number of 4-cell patches along every axis"
+        )));
+    }
+    let periodic = [0, 1, 2].map(|a| faces[2 * a].is_periodic());
+    let tbox = tree_box(n, periodic);
+    let buffer = config.amr.buffer_width.min(254) as u8;
+    let region = WallRegion::build(config, config_dir, finest, n, periodic)?;
+    let (forest, band_cells, region_patches) = match &region {
+        Some(r) => {
+            let (forest, _) = r.forest(&tbox, buffer, threads.max(1), &faces, &absorbing, &matched)?;
+            (forest, r.band_cells(), r.region_patches())
+        }
+        None => (level0_forest(tbox)?, 0, 0),
+    };
+    let geo = Geo {
+        n,
+        pad: [0, 1, 2].map(|a| if periodic[a] { 0 } else { PATCH_N }),
+    };
+    let (dx0, min) = (config.domain.dx0, config.domain.min);
+    let nodes = &forest.nodes;
+    let mut real: Vec<usize> = (0..nodes.state.len()).filter(|&i| nodes.state[i] == tree::REAL).collect();
+    real.sort_by_key(|&i| (nodes.level[i], nodes.key[i]));
+    let levels = real.last().map_or(1, |&i| usize::from(nodes.level[i]) + 1);
+    let mut patches = vec![0u64; levels];
+    let mut boundary = 0u64;
+    let mut geoms = Vec::with_capacity(real.len());
+    let mut hidden = Vec::with_capacity(real.len());
+    for &i in &real {
+        let (l, key) = (nodes.level[i], nodes.key[i]);
+        patches[usize::from(l)] += 1;
+        let dx = dx0 * (-f64::from(l)).exp2();
+        let c = Geo::coords(l, key);
+        geoms.push(PatchGeom {
+            origin: [0, 1, 2].map(|a| min[a] + f64::from(c[a]) * PATCH_N as f64 * dx - geo.pad[a] as f64 * dx0),
+            dx,
+            level: l,
+        });
+        let outside = l == 0 && !geo.in_box(key);
+        boundary += u64::from(outside);
+        hidden.push(outside);
+    }
+    // the cells inside the bodies: the cell centres of the patches that meet the bodies' box
+    let mut flags = vec![FLAG_FLUID; geoms.len() * PATCH_CELLS];
+    if let Some(r) = &region {
+        use rayon::prelude::*;
+        let (lo, hi) = r.bounds();
+        flags.par_chunks_mut(PATCH_CELLS).zip(geoms.par_iter()).for_each(|(f, g)| {
+            let w = g.size();
+            if !(0..3).all(|a| g.origin[a] < hi[a] && g.origin[a] + w > lo[a]) {
+                return;
+            }
+            let n = PATCH_N as usize;
+            for c in 0..PATCH_CELLS {
+                let i = [c % n, (c / n) % n, c / (n * n)];
+                let x = [0, 1, 2].map(|a| g.origin[a] + (i[a] as f64 + 0.5) * g.dx);
+                let d = r.wall_distance(x);
+                if d < 0.0 {
+                    f[lbm_core::cell_index(i[0], i[1], i[2])] = if d < -2.0 * g.dx { 2 } else { 1 };
+                }
+            }
+        });
+    }
+    // how far the levels reach from the walls: the corners of the leaves within two chords
+    // of the bodies' box (the levels above 0 lie there)
+    let reach = match &region {
+        None => Vec::new(),
+        Some(r) => {
+            use rayon::prelude::*;
+            let (lo, hi) = r.bounds();
+            let margin = (0..3).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max) * 2.0;
+            let near = |g: &PatchGeom| (0..3).all(|a| g.origin[a] < hi[a] + margin && g.origin[a] + g.size() > lo[a] - margin);
+            let span = |g: &PatchGeom| -> [f64; 2] {
+                let w = g.size();
+                let d: Vec<f64> = (0..8)
+                    .map(|k| r.wall_distance([0, 1, 2].map(|a| g.origin[a] + if (k >> a) & 1 == 1 { w } else { 0.0 })))
+                    .collect();
+                let (mn, mx) = d.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+                [mn.max(0.0), mx]
+            };
+            let mut reach = vec![[f64::NAN; 2]; levels];
+            for (l, rl) in reach.iter_mut().enumerate() {
+                let spans: Vec<[f64; 2]> = geoms
+                    .par_iter()
+                    .zip(hidden.par_iter())
+                    .filter(|(g, h)| usize::from(g.level) == l && !**h && near(g))
+                    .map(|(g, _)| span(g))
+                    .filter(|s| s[1] > 0.0)
+                    .collect();
+                if !spans.is_empty() {
+                    *rl = [
+                        spans.iter().map(|s| s[0]).fold(f64::INFINITY, f64::min),
+                        spans.iter().map(|s| s[1]).fold(f64::NEG_INFINITY, f64::max),
+                    ];
+                }
+            }
+            reach
+        }
+    };
+    // the level along lines from the walls: the leaf of the finest level that holds a point
+    let stations = match &region {
+        None => Vec::new(),
+        Some(r) => {
+            let leaves: std::collections::HashSet<(u8, u64)> = real.iter().map(|&i| (nodes.level[i], nodes.key[i])).collect();
+            let level_at = |p: [f64; 3]| -> Option<usize> {
+                (0..levels).rev().find(|&l| {
+                    let dx = dx0 * (-(l as f64)).exp2();
+                    let c = [0, 1, 2].map(|a| ((p[a] - min[a] + geo.pad[a] as f64 * dx0) / (PATCH_N as f64 * dx)).floor());
+                    c.iter().all(|&v| v >= 0.0) && leaves.contains(&(l as u8, PatchKey::new(l as u8, c[0] as u32, c[1] as u32, c[2] as u32).morton()))
+                })
+            };
+            let (lo, hi) = r.bounds();
+            let z = 0.5 * (config.domain.min[2] + config.domain.max[2]);
+            let dxf = dx0 * (-(finest as f64)).exp2();
+            let mut out = Vec::new();
+            for k in 1..20 {
+                let at = f64::from(k) / 20.0;
+                let x = lo[0] + at * (hi[0] - lo[0]);
+                for side in [1i8, -1] {
+                    let s = f64::from(side);
+                    // from outside the box to the first wall point along y
+                    let (mut a, mut b) = (if side > 0 { hi[1] + 0.1 } else { lo[1] - 0.1 }, 0.5 * (lo[1] + hi[1]));
+                    if r.wall_distance([x, a, z]) <= 0.0 || r.wall_distance([x, b, z]) > 0.0 {
+                        continue;
+                    }
+                    for _ in 0..60 {
+                        let m = 0.5 * (a + b);
+                        if r.wall_distance([x, m, z]) > 0.0 { a = m } else { b = m }
+                    }
+                    let wall = [x, a, z];
+                    let mut ends = vec![f64::NAN; levels];
+                    let mut t = 0.0;
+                    while t < 4.0 {
+                        let p = [x, a + s * t, z];
+                        if let Some(l) = level_at(p) {
+                            // the levels finer than l end at the first point on l or coarser
+                            let d = r.wall_distance(p);
+                            for e in ends.iter_mut().skip(l + 1) {
+                                if e.is_nan() {
+                                    *e = d;
+                                }
+                            }
+                            if l == 0 {
+                                break;
+                            }
+                        }
+                        // a quarter of a finest cell near the wall, coarser farther out
+                        t += 0.25 * dxf * (t / (16.0 * dxf)).floor().clamp(1.0, 64.0);
+                    }
+                    out.push(Station { at, side, wall, ends });
+                }
+            }
+            out
+        }
+    };
+    Ok(FirstGrid {
+        forest,
+        patches,
+        boundary,
+        band_cells,
+        region_patches,
+        geoms,
+        hidden,
+        flags,
+        reach,
+        stations,
+    })
+}
+// ==================== light grid: end
+
+/// `c` on the level below: 3 bits more, the end kept.
+fn shifted(c: u64) -> u64 {
+    if c == u64::MAX || c > u64::MAX >> 3 { u64::MAX } else { c << 3 }
+}
+
+// ==================== placement: begin (amr_pool.md 14.39, C-D48 to C-D52)
+/// How the patches of a new run are placed on its devices (`amr_pool.md` 14.39). Whatever the
+/// placement, the state is that of one device, bit for bit (C-D38).
+#[derive(Clone, Copy, Debug)]
+pub enum Placing<'a> {
+    /// The pools from the memory of the devices (C-D49), the levels by Rule P from the pools
+    /// and the measured speeds of the devices (C-D51).
+    Measured,
+    /// Pools that grow as the patches ask, and these speeds: Rule P gives every device its
+    /// share of every level (the partitions of the tests).
+    Shares(&'a [f64]),
+    /// Pools of these data slots and never more, and these speeds (the tests of the pools of
+    /// fixed size).
+    Given { speeds: &'a [f64], slots: &'a [u64] },
+}
+
+/// The slots of a pool that grows.
+const NO_CAP: u64 = u64::MAX;
+
+/// Rounds of Rule P and the rehearsals of its split before a placement falls back on the
+/// present cuts (C-D52).
+const PLACE_ROUNDS: usize = 6;
+
+/// Times a regrid lowers its cell budget and plans again when its patches do not fit the
+/// pools, before it leaves the mesh as it is (C-D52).
+const BACK_OFFS: u32 = 3;
+
+/// The most of its cell budget a regrid keeps when it lowers it (C-D52).
+const BACK_OFF: f64 = 0.9;
+
+/// The thresholds that ask for nothing: the mesh stays as it is.
+const HOLD: plan::PlanArgs = plan::PlanArgs {
+    theta: f64::INFINITY,
+    ratio: 0.0,
+    acoustic: f64::INFINITY,
+};
+
+/// The pools and speeds the patches are placed by (C-D49 to C-D52). Nothing in it names a kind
+/// of device (C-D48).
+#[derive(Clone, Debug)]
+struct Rule {
+    /// The level-0 cell updates per second of each device, or the shares given.
+    speed: Vec<f64>,
+    /// Whether the speeds were measured.
+    measured: bool,
+    /// The data slots of each device's pool ([`NO_CAP`]: the pool grows).
+    caps: Vec<u64>,
+    /// Whether the pool of each device was made whole at the start and never grows.
+    fixed: Vec<bool>,
+    /// Nodes the trees of every device hold and never more (`None`: they grow).
+    nodes: Option<u64>,
+    /// The slots each device holds between two regrids beyond those of the patches it owns:
+    /// its copies of other devices' patches in the present list ([`Layout::copies`]). The
+    /// next placement starts with them left free and the cell budget counts without them
+    /// (C-D52).
+    overhead: Vec<u64>,
+    /// The patches the patch list may reach by the cell budget of the user (`None` without
+    /// regrids or without a budget).
+    budget: Option<u64>,
+    /// The part of the budget the regrids aim at.
+    target_fraction: f64,
+    // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
+    /// The levels above 0 go by the pools alone, the faster end of the devices first
+    /// (`devices.fine_levels = "pools"`), not by the speeds.
+    fine_by_pools: bool,
+    // ==================== fine levels by the pools: end
+}
+
+impl Rule {
+    /// The slots of each pool less `over` (a pool that grows stays without a limit).
+    fn caps_less(&self, over: &[u64]) -> Vec<u64> {
+        self.caps
+            .iter()
+            .zip(over)
+            .map(|(&c, &o)| if c == NO_CAP { NO_CAP } else { c.saturating_sub(o) })
+            .collect()
+    }
+
+    /// The slots of all pools; `None` when one grows.
+    fn total(&self) -> Option<u64> {
+        self.caps
+            .iter()
+            .try_fold(0u64, |a, &c| if c == NO_CAP { None } else { a.checked_add(c) })
+    }
+
+    /// The pools from the bytes `bytes` each device may take (C-D49, C-D50): the slots the
+    /// memory holds beside both trees of every device. A device whose memory holds fewer slots
+    /// than the run can ever fill gets a pool of fixed size, made whole at the start; then the
+    /// trees of every device are held at the nodes the pools' patches need.
+    #[allow(clippy::too_many_arguments)]
+    fn sized(
+        speed: Vec<f64>,
+        bytes: Vec<u64>,
+        o: &Outline,
+        nodes: u64,
+        tbox: &TreeBox,
+        budget: Option<u64>,
+        target_fraction: f64,
+        notes: &mut Vec<String>,
+    ) -> Rule {
+        let n = bytes.len();
+        let listed = o.listed();
+        // the old and the new patches of a regrid at once, at most (C-D50)
+        let most = budget.map_or(listed, |b| 2 * b.max(listed));
+        let room = Room {
+            bytes,
+            nodes,
+            patches: listed,
+            nodes0: (tbox.groups() * tree::CHILDREN).min(nodes),
+            patches0: o.levels[0].listed,
+            most: Some(most),
+        };
+        let sizes = room.sizes();
+        let fixed: Vec<bool> = sizes.slots.iter().map(|&s| s <= most).collect();
+        let bound = fixed.iter().any(|&f| f);
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        notes.push(format!(
+            "pools (amr_pool.md 14.39, C-D49): {} data slots of {} B ({:.2} GiB) in the memory left; the run can fill {} at most{}",
+            sizes.slots.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" + "),
+            place::SLOT_BYTES,
+            gib(sizes.slots.iter().sum::<u64>() * place::SLOT_BYTES),
+            most,
+            if bound {
+                format!(
+                    "; trees of {} nodes on every device ({:.2} GiB each, the tree has {} now)",
+                    sizes.nodes,
+                    gib(place::TREES * place::NODE_BYTES * sizes.nodes),
+                    nodes
+                )
+            } else {
+                "; no device is bound by its memory: the pools grow as the patches ask".to_string()
+            }
+        ));
+        Rule {
+            speed,
+            measured: true,
+            caps: sizes.slots,
+            fixed,
+            nodes: bound.then_some(sizes.nodes),
+            overhead: vec![0; n],
+            fine_by_pools: false,
+            budget,
+            target_fraction,
+        }
+    }
+}
+
+/// The patches of a tree as the placement sees them (C-D51).
+struct Outline {
+    /// The real patches and all patches of every level, `0..=finest`.
+    levels: Vec<LevelLoad>,
+    /// The Morton keys of the real patches of every level, in increasing order.
+    real: Vec<Vec<u64>>,
+    /// Level, Morton key and role of every patch, in list order ([`patch_list`]).
+    list: (Vec<u8>, Vec<u64>, Vec<u8>),
+    /// The role ranges of every level in the list (`Derived::ranges`).
+    ranges: Vec<[u64; 4]>,
+}
+
+impl Outline {
+    fn of(list: (Vec<u8>, Vec<u64>, Vec<u8>), ranges: Vec<[u64; 4]>, finest: u8) -> Outline {
+        let nl = usize::from(finest) + 1;
+        let mut levels = vec![LevelLoad { real: 0, listed: 0 }; nl];
+        let mut real = vec![Vec::new(); nl];
+        for k in 0..list.0.len() {
+            let l = usize::from(list.0[k]).min(nl - 1);
+            levels[l].listed += 1;
+            if list.2[k] == REAL {
+                levels[l].real += 1;
+                real[l].push(list.1[k]);
+            }
+        }
+        for v in &mut real {
+            if !v.is_sorted() {
+                v.sort_unstable();
+            }
+        }
+        Outline {
+            levels,
+            real,
+            list,
+            ranges,
+        }
+    }
+
+    /// Patches of the list.
+    fn listed(&self) -> u64 {
+        self.list.0.len() as u64
+    }
+
+    /// The patches of the levels above 0 along the curve of the finest level (C-D56).
+    fn curve(&self) -> Curve {
+        let finest = self.levels.len() - 1;
+        let mut at: Vec<(u64, u64)> = Vec::new();
+        for k in 0..self.list.0.len() {
+            let l = usize::from(self.list.0[k]).min(finest);
+            if l == 0 {
+                continue;
+            }
+            let end = (u128::from(self.list.1[k]) + 1) << (3 * (finest - l));
+            let work = if self.list.2[k] == REAL { 1u64 << l } else { 0 };
+            at.push((u64::try_from(end).unwrap_or(u64::MAX), work));
+        }
+        at.sort_unstable_by_key(|a| a.0);
+        let mut c = Curve {
+            ends: Vec::new(),
+            slots: vec![0],
+            work: vec![0],
+        };
+        let (mut slots, mut work) = (0u64, 0u64);
+        for (i, &(end, w)) in at.iter().enumerate() {
+            slots += 1;
+            work += w;
+            if at.get(i + 1).is_none_or(|next| next.0 != end) {
+                c.ends.push(end);
+                c.slots.push(slots);
+                c.work.push(work);
+            }
+        }
+        c
+    }
+
+    /// The real patches and all patches of level 0 that each of `nd` devices owns by the cuts
+    /// `keys` of the level.
+    fn level0_by(&self, keys: &[u64], nd: usize) -> (Vec<u64>, Vec<u64>) {
+        let (mut real, mut listed) = (vec![0u64; nd], vec![0u64; nd]);
+        for k in 0..self.list.0.len() {
+            if self.list.0[k] == 0 {
+                let d = keys.iter().filter(|&&c| c <= self.list.1[k]).count();
+                listed[d] += 1;
+                if self.list.2[k] == REAL {
+                    real[d] += 1;
+                }
+            }
+        }
+        (real, listed)
+    }
+
+    /// The cuts of level 0 that give device `d` the `x[d]` real patches of the level that follow
+    /// those of the devices before it in Morton order: cut `d` is the key of the first real
+    /// patch past the devices `0..=d`, key 0 when they own none and the end when they own all.
+    fn level0_cuts(&self, x: &[u64]) -> Vec<u64> {
+        let real = &self.real[0];
+        let mut rank = 0u64;
+        x[..x.len().saturating_sub(1)]
+            .iter()
+            .map(|&n| {
+                rank += n;
+                if rank == 0 { 0 } else { real.get(rank as usize).copied().unwrap_or(u64::MAX) }
+            })
+            .collect()
+    }
+}
+
+/// The patches of the levels above 0 in the order of the curve of the finest level (C-D56).
+/// The keys of a patch of level `l` end at `(key + 1) << 3 (finest - l)` on that curve, and one
+/// cut `k` for every level (`k >> 3 (finest - l)` on level `l`) leaves below it exactly the
+/// patches that end at or below `k`. So what a device owns between two cuts is a run of this
+/// order: a patch, the patches it covers and those that cover it lie on the same device, except
+/// the few a cut goes through.
+struct Curve {
+    /// The distinct ends, increasing.
+    ends: Vec<u64>,
+    /// `slots[i]`: the patches (every role) that end at or below `ends[i - 1]`; `slots[0]` is 0.
+    slots: Vec<u64>,
+    /// `work[i]`: the steps one level-0 step asks of the real patches among them, `2^l` for a
+    /// patch of level `l`; `work[0]` is 0.
+    work: Vec<u64>,
+}
+
+/// How level 0 is placed ([`rule_p`]).
+enum Level0<'a> {
+    /// It keeps the cuts it has (the open boundaries keep their patches, C-D36).
+    Kept(&'a Cuts),
+    /// Each device takes this many of its real patches, in Morton order ([`level0_split`]).
+    Given(&'a [u64]),
+    /// Split by speed among the slots the finer levels leave.
+    Free,
+}
+
+/// Where the patches of a tree go.
+struct Owners {
+    cuts: Cuts,
+    /// The patches of the list each device owns by the cuts.
+    owned: Vec<u64>,
+}
+
+/// `c` of level 0 on level `l`: 3 bits more a level, the end kept.
+fn shifted_by(c: u64, l: usize) -> u64 {
+    (0..l).fold(c, |c, _| shifted(c))
+}
+
+/// Rule P (C-D51 with C-D56): the cuts of the tree `o` on pools of `caps` slots for the patches
+/// a device owns. The levels above 0 share one cut for each pair of neighbouring devices
+/// ([`Curve`]): along the curve every device takes the run whose work (`2^l` steps for a real
+/// patch of level `l`, the time of a level-0 step, `docs/DESIGN.md` 7.3) is its speed's share
+/// of the work, none more patches than its pool holds; a device at its pool takes that and the
+/// others share the rest. That is the shortest level-0 step `t` for which every device `d` in
+/// turn can take `t speed[d]` of work: found by halving. Level 0 is placed as `level0` says
+/// and its work counts against the time of its device. `None` when the patches do not fit.
+///
+/// With `by_pools` (C-D77) the levels above 0 go by the pools alone: the devices take the
+/// curve from the end whose device is the faster, each as much as its pool holds, so no cut
+/// goes through these levels while they fit one device.
+fn rule_p(o: &Outline, caps: &[u64], speed: &[f64], level0: Level0<'_>, by_pools: bool) -> Result<Option<Owners>, SimError> {
+    let nd = caps.len();
+    let listed = o.listed();
+    if nd <= 1 {
+        let fits = caps.first().is_none_or(|&c| listed <= c);
+        return Ok(fits.then(|| Owners {
+            cuts: Cuts::single(),
+            owned: vec![listed],
+        }));
+    }
+    let nl = o.levels.len();
+    let l0 = o.levels[0];
+    let mut keys0: Option<Vec<u64>> = match level0 {
+        Level0::Kept(c) => Some(c.level(0).to_vec()),
+        Level0::Given(x) => Some(o.level0_cuts(x)),
+        Level0::Free => None,
+    };
+    let (work0, listed0) = match &keys0 {
+        Some(k) => o.level0_by(k, nd),
+        None => (vec![0; nd], vec![0; nd]),
+    };
+    let mut room = Vec::with_capacity(nd);
+    for d in 0..nd {
+        let Some(r) = caps[d].checked_sub(listed0[d]) else {
+            return Ok(None);
+        };
+        room.push(r);
+    }
+    let curve = o.curve();
+    let n = curve.ends.len();
+    let total: f64 = speed.iter().map(|s| s.max(0.0)).sum();
+    let s = |d: usize| if total > 0.0 { speed[d].max(0.0) } else { 1.0 };
+    // where the run of every device ends when a level-0 step may take `t` seconds
+    let take = |t: f64| -> Option<Vec<usize>> {
+        let mut at = 0usize;
+        let mut ends = Vec::with_capacity(nd);
+        for d in 0..nd {
+            let budget = if t.is_infinite() { f64::INFINITY } else { (t * s(d) - work0[d] as f64).max(0.0) };
+            let fits =
+                |j: usize| curve.slots[j] - curve.slots[at] <= room[d] && (curve.work[j] - curve.work[at]) as f64 <= budget;
+            let j = if d + 1 == nd {
+                if !fits(n) {
+                    return None;
+                }
+                n
+            } else if budget <= 0.0 {
+                // no time for the levels above 0: not their patches without work either
+                at
+            } else {
+                // the longest run that fits: `fits` holds up to its end and nowhere after
+                let (mut lo, mut hi) = (at, n);
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    if fits(mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                lo
+            };
+            ends.push(j);
+            at = j;
+        }
+        Some(ends)
+    };
+    // with all the time: the pools alone
+    let Some(mut runs) = take(f64::INFINITY) else {
+        return Ok(None);
+    };
+    let work_all = curve.work[n] as f64;
+    let long = (0..nd)
+        .filter(|&d| s(d) > 0.0)
+        .map(|d| (work_all + work0[d] as f64) / s(d))
+        .fold(0.0, f64::max);
+    // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
+    if by_pools {
+        // `runs` fills the pools from device 0 on; from the last device back when that end is
+        // the faster: the last device takes the longest end of the curve its pool holds
+        if speed[nd - 1] > speed[0] {
+            let mut back = vec![n; nd];
+            let mut at = n;
+            for d in (1..nd).rev() {
+                // the first start `j` whose run to `at` fits the pool: `fits` holds from it on
+                let (mut lo, mut hi) = (0usize, at);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if curve.slots[at] - curve.slots[mid] <= room[d] {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                back[d - 1] = lo;
+                at = lo;
+            }
+            if curve.slots[at] <= room[0] {
+                runs = back;
+            }
+        }
+    } else
+    // ==================== fine levels by the pools: end
+    if let Some(r) = take(long) {
+        runs = r;
+        let (mut lo, mut hi) = (0.0f64, long);
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            match take(mid) {
+                Some(r) => {
+                    runs = r;
+                    hi = mid;
+                }
+                None => lo = mid,
+            }
+        }
+    }
+    let fine: Vec<u64> = (0..nd)
+        .map(|d| curve.slots[runs[d]] - curve.slots[if d == 0 { 0 } else { runs[d - 1] }])
+        .collect();
+    let mut keys: Vec<Vec<u64>> = vec![Vec::new(); nl];
+    for (l, level) in keys.iter_mut().enumerate().skip(1) {
+        let shift = 3 * (nl - 1 - l) as u32;
+        *level = runs[..nd - 1]
+            .iter()
+            .map(|&j| match j {
+                0 => 0,
+                j if j == n => u64::MAX,
+                j => curve.ends[j - 1] >> shift,
+            })
+            .collect();
+    }
+    if keys0.is_none() {
+        let room0: Vec<u64> = (0..nd).map(|d| l0.real_in(caps[d] - fine[d]).min(l0.real)).collect();
+        let Some(x0) = place::split_by_speed(l0.real, &room0, speed) else {
+            return Ok(None);
+        };
+        keys0 = Some(if l0.real == 0 && nl > 1 {
+            // no patch of level 0 computes: its patches follow the cut of the levels above
+            keys[1].iter().map(|&c| if c == u64::MAX { c } else { c >> 3 }).collect()
+        } else {
+            o.level0_cuts(&x0)
+        });
+    }
+    let keys0 = keys0.unwrap_or_default();
+    if n == 0 {
+        // no patch above level 0: those the regrids make follow level 0
+        for (l, level) in keys.iter_mut().enumerate().skip(1) {
+            *level = keys0.iter().map(|&c| shifted_by(c, l)).collect();
+        }
+    }
+    let listed0 = o.level0_by(&keys0, nd).1;
+    keys[0] = keys0;
+    Ok(Some(Owners {
+        cuts: Cuts::new(nd as u32, keys)?,
+        owned: (0..nd).map(|d| listed0[d] + fine[d]).collect(),
+    }))
+}
+
+/// The outline of the tree of `main`, as it is or, with `change`, as the change its marks ask
+/// for leaves it, found on `trial` (which becomes that tree; `main` is only read), with the
+/// mark of the group pool. `None` when a node pool of fixed size does not hold the tree.
+fn outline_on<E: PoolDev>(main: &E, trial: &mut E, tbox: &TreeBox, finest: u8, change: bool) -> Result<Option<(Outline, u64)>, KernelError> {
+    trial.copy_nodes_from(main)?;
+    let made = (|| {
+        if change {
+            tree::restructure(trial)?;
+        }
+        let d = tree::derive_lists(trial, tbox)?;
+        let list = patch_list(trial, &d)?;
+        Ok((list, d.ranges))
+    })();
+    match made {
+        Ok((list, ranges)) => Ok(Some((Outline::of(list, ranges, finest), trial.hwm(PoolKind::Groups)?))),
+        Err(e) if tree::groups_full(&e).is_some() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The real patches of level 0 each device owns when level 0 keeps its cuts through the run
+/// (open boundaries, C-D36), on pools of `caps` slots (C-D51): the slots the finer levels will
+/// take are left free first, split by speed as Rule P will split them (what they take now, or
+/// the part of the pools the regrids aim at when that is more), and level 0 is split by speed
+/// among the slots that remain. `None` when the patches do not fit.
+fn level0_split(o: &Outline, caps: &[u64], rule: &Rule) -> Option<Vec<u64>> {
+    let l0 = o.levels[0];
+    let fine_now: u64 = o.levels[1..].iter().map(|l| l.listed).sum();
+    let total = caps.iter().fold(0u64, |a, &c| a.saturating_add(c));
+    let goal = rule
+        .budget
+        .map_or(0, |b| ((rule.target_fraction * b.min(total) as f64) as u64).saturating_sub(l0.listed));
+    let fine = fine_now.max(goal).min(total.saturating_sub(l0.listed));
+    let room: Vec<u64> = caps.iter().map(|&c| c.min(fine)).collect();
+    // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
+    let f = if rule.fine_by_pools && caps.len() > 1 {
+        // as Rule P will place them: the faster end of the devices first, each to its pool
+        let nd = caps.len();
+        let back = rule.speed[nd - 1] > rule.speed[0];
+        let mut f = vec![0u64; nd];
+        let mut left = fine;
+        for k in 0..nd {
+            let d = if back { nd - 1 - k } else { k };
+            f[d] = room[d].min(left);
+            left -= f[d];
+        }
+        if left > 0 {
+            return None;
+        }
+        f
+    } else {
+        place::split_by_speed(fine, &room, &rule.speed)?
+    };
+    // ==================== fine levels by the pools: end
+    let room0: Vec<u64> = caps
+        .iter()
+        .zip(&f)
+        .map(|(&c, &taken)| l0.real_in(c.saturating_sub(taken)).min(l0.real))
+        .collect();
+    place::split_by_speed(l0.real, &room0, &rule.speed)
+}
+// ==================== placement: end
+
+/// The level-0 cell updates per second of `ex` stepping a periodic box of
+/// [`MEASURE_PATCHES`]³ level-0 patches at the free stream `df`, `a_inf` with the case's
+/// level-0 parameters and storage, one level (C-D39).
+///
+/// The speed is that of the fastest window once the windows have stopped getting faster
+/// (C-D78): a device that was idle runs below its speed at first (the first window of a GPU
+/// gave half of it), and whatever else disturbs a window only makes it slower. Returns the
+/// speed, the speed of the first window and the number of windows.
+fn speed_of<E: PoolDev>(mut ex: E, s: &Setup, storage: Storage, df: &[f64; Q], a_inf: f64) -> Result<(f64, f64, u32), SimError> {
+    let tbox = TreeBox {
+        n0: [MEASURE_PATCHES; 3],
+        periodic: [true; 3],
+    };
+    tree::load(&mut ex, &level0_forest(tbox)?)?;
+    let d = tree::derive(&mut ex, &tbox)?;
+    let cap = ex.capacity(PoolKind::Slots)?;
+    let mut host = CompStepFields::new_aa(cap);
+    let mut bits = [0u64; Q];
+    cell::encode(storage, df, &mut bits)?;
+    for s in 0..cap as usize {
+        for c in 0..PATCH_CELLS {
+            for (q, &b) in bits.iter().enumerate() {
+                host.f[0][(s * Q + q) * PATCH_CELLS + c] = b;
+            }
+            host.comp.a[s * PATCH_CELLS + c] = a_inf;
+        }
+    }
+    let mut f = ex.upload(&host)?;
+    drop(host);
+    let mut ms = CompMultiStep::new(&mut ex, &mut f, &d, &s.params[..1], 0)?;
+    ms.step(&mut ex, &mut f)?;
+    ms.sync(&mut ex, &mut f)?;
+    let cells = d.n_patches() as f64 * PATCH_CELLS as f64;
+    // ==================== settled speeds: begin (amr_pool.md 14.48, C-D78)
+    let mut window = || -> Result<f64, SimError> {
+        let t0 = Instant::now();
+        let mut steps = 0u32;
+        while steps < 2 || t0.elapsed() < MEASURE_TIME {
+            ms.step(&mut ex, &mut f)?;
+            ms.sync(&mut ex, &mut f)?;
+            steps += 1;
+        }
+        Ok(f64::from(steps) * cells / t0.elapsed().as_secs_f64())
+    };
+    let since = Instant::now();
+    let first = window()?;
+    let (mut best, mut windows, mut settled) = (first, 1u32, 0u32);
+    while settled < MEASURE_SETTLED && since.elapsed() < MEASURE_LIMIT {
+        let v = window()?;
+        windows += 1;
+        if v > best * (1.0 + MEASURE_GAIN) {
+            settled = 0;
+        } else {
+            settled += 1;
+        }
+        best = best.max(v);
+    }
+    Ok((best, first, windows))
+    // ==================== settled speeds: end
+}
+
+// ==================== the pools of a run: begin (amr_pool.md 14.39, C-D49 to C-D53)
+/// A device before its step: the tree of the run, the trial tree and, once the tree is
+/// derived, the fields.
+struct Raw<E: PoolDev> {
+    ex: E,
+    trial: E,
+    f: Option<E::CompStepFields>,
+}
+
+enum RawDev {
+    Cpu(Raw<CpuTree>),
+    Gpu(Raw<GpuTree>),
+}
+
+/// `$body` with `$r` the trees of whichever device `$dev` is.
+macro_rules! on_raw {
+    ($dev:expr, $r:ident => $body:expr) => {
+        match $dev {
+            RawDev::Cpu($r) => $body,
+            RawDev::Gpu($r) => $body,
+        }
+    };
+}
+
+fn raw_of<E: PoolDev>(mut ex: E, threads: usize, forest: &Forest) -> Result<Raw<E>, SimError> {
+    tree::load(&mut ex, forest)?;
+    let trial = ex.trial(threads)?;
+    Ok(Raw { ex, trial, f: None })
+}
+
+/// The trees of the devices `kinds` loaded with `forest`, each with its trial tree, and the
+/// outline of the tree with the nodes it has once its ghost groups are made. The forest ends
+/// here: the host holds no copy of the tree while the pools are made.
+fn load_devs(setup: &Setup, threads: usize, kinds: &[PoolDevice], forest: Forest) -> Result<(Vec<RawDev>, Outline, u64), SimError> {
+    let mut raws = Vec::with_capacity(kinds.len());
+    for &kind in kinds {
+        raws.push(match kind {
+            PoolDevice::Gpu(index) => RawDev::Gpu(raw_of(GpuTree::new(index, 1, 1)?, threads, &forest)?),
+            PoolDevice::Cpu => RawDev::Cpu(raw_of(CpuTree::new(1, 1, Split::new(threads))?, threads, &forest)?),
+        });
+    }
+    drop(forest);
+    let Some(first) = raws.first_mut() else {
+        return Err(SimError::Invalid("the pool has no devices".into()));
+    };
+    let (o, groups) = on_raw!(first, r => outline_on(&r.ex, &mut r.trial, &setup.tbox, setup.finest, false))?
+        .ok_or_else(|| SimError::Invalid("the first grid does not fit a new tree".into()))?;
+    Ok((raws, o, groups * tree::CHILDREN))
+}
+
+/// The memory free on each GPU of `kinds` now (`None` for the other devices).
+fn gpu_free(kinds: &[PoolDevice]) -> Result<Vec<Option<u64>>, SimError> {
+    kinds
+        .iter()
+        .map(|&k| match k {
+            PoolDevice::Gpu(index) => Ok(Some(lbm_kernels::gpu::gpu_info(index)?.free_bytes as u64)),
+            PoolDevice::Cpu => Ok(None),
+        })
+        .collect()
+}
+
+/// The bytes each device may take for its pool and the growth of its trees (C-D49), asked
+/// when the trees are loaded: a GPU what is free on it, at most `devices.balance.gpu_memory_gb`
+/// less what the run took since `free0`; the host `devices.balance.host_memory_gb` less what
+/// the process holds, or the physical memory free now, shared evenly by the devices in host
+/// memory. The system counts what the process takes on a device with memory of its own
+/// against the commit of the process as well (measured, `amr_pool.md` 14.39.4), so all
+/// devices together take no more than the commit the system has left. `wall_bytes` (the bytes
+/// the bodies' table took on the host) are left free for every device in host memory for its
+/// part of the walls and once more on the host for the pieces a regrid cuts the parts from;
+/// `wall_own` (the bytes of the wall level of the whole table, C-D79) on every device with
+/// memory of its own; then the reserve ([`place::reserve`]). Returns the bytes of every
+/// device and the reserve left for a device in host memory (0 without one).
+fn rooms(
+    config: &Config,
+    kinds: &[PoolDevice],
+    threads: usize,
+    free0: &[Option<u64>],
+    wall_bytes: u64,
+    wall_own: u64,
+    notes: &mut Vec<String>,
+) -> Result<(Vec<u64>, u64), SimError> {
+    let gib = (1u64 << 30) as f64;
+    let balance = &config.devices.balance;
+    let host = place::host_memory();
+    // the devices with memory of their own: what each may still take of it
+    let mut own: Vec<Option<u64>> = Vec::with_capacity(kinds.len());
+    for (d, &kind) in kinds.iter().enumerate() {
+        own.push(match kind {
+            PoolDevice::Gpu(index) => {
+                let free = lbm_kernels::gpu::gpu_info(index)?.free_bytes as u64;
+                Some(match balance.gpu_memory_gb {
+                    Some(gb) => {
+                        let used = free0.get(d).copied().flatten().unwrap_or(free).saturating_sub(free);
+                        free.min(((gb * gib) as u64).saturating_sub(used))
+                    }
+                    None => free,
+                })
+            }
+            PoolDevice::Cpu => None,
+        });
+    }
+    let mut mirrored = own.iter().flatten().fold(0u64, |a, &r| a.saturating_add(r));
+    if let Some(m) = host
+        && mirrored > m.commit_free
+    {
+        let part = m.commit_free as f64 / mirrored as f64;
+        for r in own.iter_mut().flatten() {
+            *r = (*r as f64 * part) as u64;
+        }
+        notes.push(format!(
+            "memory (amr_pool.md 14.39, C-D49): the system has {:.2} GiB of commit left and counts the memory of every device against it; the devices with memory of their own take that much and not the {:.2} GiB free on them (a larger page file lifts this)",
+            m.commit_free as f64 / gib,
+            mirrored as f64 / gib
+        ));
+        mirrored = own.iter().flatten().fold(0u64, |a, &r| a.saturating_add(r));
+    }
+    let n_host = own.iter().filter(|r| r.is_none()).count() as u64;
+    let mut host_each = 0u64;
+    if n_host > 0 {
+        let by_limit = match (balance.host_memory_gb, host) {
+            (Some(gb), Some(m)) => ((gb * gib) as u64).saturating_sub(m.committed),
+            (Some(gb), None) => (gb * gib) as u64,
+            (None, Some(m)) => m.available,
+            (None, None) => {
+                return Err(SimError::Invalid(
+                    "the memory of the host is not known on this system: set devices.balance.host_memory_gb".into(),
+                ));
+            }
+        };
+        let room = match host {
+            Some(m) => {
+                let by_commit = m.commit_free.saturating_sub(mirrored);
+                if by_commit < by_limit {
+                    notes.push(format!(
+                        "memory of the host (amr_pool.md 14.39, C-D49): the system has {:.2} GiB of commit left and counts the {:.2} GiB the other devices may take against it as well; that leaves {:.2} GiB for the devices in host memory, less than the {:.2} GiB of their limit (a larger page file lifts this)",
+                        m.commit_free as f64 / gib,
+                        mirrored as f64 / gib,
+                        by_commit as f64 / gib,
+                        by_limit as f64 / gib
+                    ));
+                }
+                by_limit.min(by_commit)
+            }
+            None => by_limit,
+        };
+        host_each = room.saturating_sub(wall_bytes.saturating_mul(n_host + 1)) / n_host;
+    }
+    let mut out = Vec::with_capacity(kinds.len());
+    for (d, &kind) in kinds.iter().enumerate() {
+        // ==================== wall level bytes (amr_pool.md 14.49, C-D79): a device with
+        // memory of its own leaves the bytes of its wall level, a device in host memory had
+        // the host's count taken from `host_each`
+        let walls_here = if own[d].is_some() { wall_own } else { wall_bytes };
+        let room = match own[d] {
+            Some(r) => r.saturating_sub(wall_own),
+            None => host_each,
+        };
+        let left = room.saturating_sub(place::reserve(room));
+        notes.push(format!(
+            "memory of {} (amr_pool.md 14.39, C-D49): {:.2} GiB for its pool and trees ({:.2} GiB free of its limit{}, {:.2} GiB of them kept in reserve)",
+            kind.name(threads),
+            left as f64 / gib,
+            room as f64 / gib,
+            if walls_here > 0 {
+                format!(" after {:.2} GiB left for the walls", walls_here as f64 / gib)
+            } else {
+                String::new()
+            },
+            (room - left) as f64 / gib
+        ));
+        out.push(left);
+    }
+    Ok((out, if n_host > 0 { place::reserve(host_each) } else { 0 }))
+}
+
+/// Makes the pools of fixed size whole and holds the trees at their size (C-D49, C-D52): the
+/// data slots of both trees of a device with a fixed pool, the node groups of every tree when
+/// the trees are sized.
+fn size_trees(raws: &mut [RawDev], rule: &Rule) -> Result<(), SimError> {
+    for (d, raw) in raws.iter_mut().enumerate() {
+        on_raw!(raw, r => {
+            for ex in [&mut r.ex, &mut r.trial] {
+                if let Some(n) = rule.nodes {
+                    ex.grow(PoolKind::Groups, n.div_ceil(tree::CHILDREN))?;
+                    ex.fix_groups(true);
+                }
+                if rule.fixed[d] {
+                    ex.grow(PoolKind::Slots, rule.caps[d])?;
+                    ex.fix_slots(true);
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// The cuts of the first grid (C-D51): Rule P on the pools and speeds of `rule`, level 0 split
+/// once for the whole run with open boundaries ([`level0_split`]). Every device whose pool the
+/// whole list could overfill rehearses its first derive on its trial tree; one that is above
+/// its pool leaves the slots it held beyond those of its own patches free in the next round
+/// (C-D52).
+fn first_cuts(setup: &Setup, raws: &mut [RawDev], o: &Outline, rule: &Rule) -> Result<Cuts, SimError> {
+    let nd = raws.len();
+    let tbox = setup.tbox;
+    let listed = o.listed();
+    let open = nd > 1 && setup.has_open();
+    let mut over = vec![0u64; nd];
+    let mut rounds: Vec<String> = Vec::new();
+    for round in 0..PLACE_ROUNDS {
+        let caps = rule.caps_less(&over);
+        let x0 = if open {
+            let Some(x0) = level0_split(o, &caps, rule) else {
+                rounds.push(format!("round {round}: level 0 does not fit pools of {caps:?} slots"));
+                break;
+            };
+            Some(x0)
+        } else {
+            None
+        };
+        let Some(sp) = rule_p(o, &caps, &rule.speed, x0.as_deref().map_or(Level0::Free, Level0::Given), rule.fine_by_pools)? else {
+            rounds.push(format!("round {round}: the patches do not fit pools of {caps:?} slots"));
+            break;
+        };
+        let cuts = sp.cuts;
+        let mut fit = true;
+        for (d, raw) in raws.iter_mut().enumerate() {
+            let cap = rule.caps[d];
+            if listed <= cap {
+                continue;
+            }
+            let at = if nd > 1 { Placement::new(d as u32, cuts.clone())? } else { Placement::single() };
+            let r = on_raw!(raw, r => multi::rehearse_first(&mut r.ex, &mut r.trial, &tbox, at))?;
+            if r.peak > cap {
+                fit = false;
+                rounds.push(format!("round {round}: device {d} owns {} patches and holds {} in its pool of {cap}", sp.owned[d], r.peak));
+                // the slots it held beyond its own patches stay free in the next round. A
+                // round that is above the pool all the same gave up as many patches as it was
+                // above it, and they came back as copies (they lie next to the patches it
+                // kept): it gives up four times more with every round, a clump whose inside
+                // is no copy (14.39.4)
+                let copies = r.peak.saturating_sub(sp.owned[d]);
+                over[d] = over[d].max(copies) + if round == 0 { 0 } else { (r.peak - cap) << (2 * round) };
+            }
+        }
+        if fit {
+            return Ok(cuts);
+        }
+    }
+    Err(SimError::Invalid(format!(
+        "the first grid of {listed} patches does not fit the pools of the devices ({} data slots) (amr_pool.md 14.39, C-D49): lower amr.max_level, or give the devices more memory (devices.balance.gpu_memory_gb, devices.balance.host_memory_gb) ({})",
+        rule.caps.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" + "),
+        rounds.join("; ")
+    )))
+}
+
+/// Every device at its place among `cuts`: its tree derived (every device the same patch
+/// list, which is that of the outline `o`), its fields at the slots of its pool (zeros, every
+/// cell fluid, E none). Returns the derived lists and where the patches live.
+fn derive_devs(setup: &Setup, raws: &mut [RawDev], cuts: &Cuts, o: Outline) -> Result<(Derived, Layout), SimError> {
+    let nd = raws.len();
+    let mut first: Option<Derived> = None;
+    let mut slot = Vec::with_capacity(nd);
+    for (d, raw) in raws.iter_mut().enumerate() {
+        let der = on_raw!(raw, r => {
+            let at = if nd > 1 { Placement::new(d as u32, cuts.clone())? } else { Placement::single() };
+            r.ex.set_placement(at)?;
+            let der = tree::derive(&mut r.ex, &setup.tbox).map_err(|e| match tree::pool_full(&e) {
+                Some(short) => SimError::Invalid(format!(
+                    "device {d}: the first grid needs {short} data slots more than its pool holds (amr_pool.md 14.39, C-D49)"
+                )),
+                None => e.into(),
+            })?;
+            let cap = r.ex.capacity(PoolKind::Slots)?;
+            r.f = Some(r.ex.fields(cap)?);
+            slot.push(r.ex.get_list(List::PatchSlots, 0, der.n_patches())?);
+            der
+        });
+        match &first {
+            None => first = Some(der),
+            Some(a) if *a != der => {
+                return Err(SimError::Invalid(format!("device {d} derived another patch list than device 0 from one forest")));
+            }
+            Some(_) => {}
+        }
+    }
+    let der = first.ok_or_else(|| SimError::Invalid("the pool has no devices".into()))?;
+    if der.ranges != o.ranges {
+        return Err(SimError::Invalid("the devices derived another patch list than the trial tree of device 0".into()));
+    }
+    let layout = Layout::new(o.list, cuts, slot)?;
+    Ok((der, layout))
+}
+
+/// Writes the rows `rows` of the patches `at` (list positions) on every device that holds
+/// them, a piece of [`PIECE_PATCHES`] at a time (C-D53: no host copy of the fields):
+/// `make(piece, host)` puts the rows of patch `piece[j]` into slot `j` of `host`.
+fn fill_pieces(
+    raws: &mut [RawDev],
+    layout: &Layout,
+    at: &[usize],
+    rows: &[CompRows],
+    make: &mut dyn FnMut(&[usize], &mut CompStepFields) -> Result<(), SimError>,
+) -> Result<(), SimError> {
+    let mut host = CompStepFields::new_aa(at.len().min(PIECE_PATCHES) as u64);
+    for piece in at.chunks(PIECE_PATCHES) {
+        make(piece, &mut host)?;
+        for (d, raw) in raws.iter_mut().enumerate() {
+            let (mut from, mut to) = (Vec::new(), Vec::new());
+            for (j, &k) in piece.iter().enumerate() {
+                let s = layout.slot[d][k];
+                if s != u64::MAX {
+                    from.push(j as u64);
+                    to.push(s);
+                }
+            }
+            if from.is_empty() {
+                continue;
+            }
+            let packed = host.take_rows(rows, &from)?;
+            on_raw!(raw, r => {
+                let Raw { ex, f, .. } = r;
+                let Some(f) = f.as_mut() else {
+                    return Err(SimError::Invalid(format!("device {d} has no fields yet")));
+                };
+                ex.comp_scatter(f, rows, &to, &packed)?;
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A device's pool from its filled fields: the cells inside the bodies masked, the open
+/// boundaries, the step; with `parities` (a checkpoint) the levels take them.
+fn started<E: PoolDev>(raw: Raw<E>, d: &Derived, s: &Setup, parities: Option<&[u8]>) -> Result<Pool<E>, SimError> {
+    let Raw { mut ex, trial, f } = raw;
+    let mut f = f.ok_or_else(|| SimError::Invalid("a device without fields".into()))?;
+    // ==================== wall band: begin (amr_pool.md 14.36, C-D46)
+    // the cells inside the bodies beyond the band masked before the step checks its patches:
+    // the real patches beside the holes are all masked (C1)
+    if let Some(w) = &s.walls {
+        let (bits, cells) = w.interior_mask(&mut ex, d)?;
+        ex.comp_mask_or(&mut f, &bits, &cells)?;
+    }
+    // ==================== wall band: end
+    let open = if s.has_open() {
+        Some(PoolOpen::new(&mut ex, &mut f, &s.tbox, d, &s.faces, &s.absorbing, &s.matched, &s.open_params)?)
+    } else {
+        None
+    };
+    let mut ms = CompMultiStep::new(&mut ex, &mut f, d, &s.params, s.finest)?;
+    ms.set_reflux(Reflux::MassMomentum);
+    if let Some(p) = parities {
+        ms.restore_parities(p)?;
+    }
+    Ok(Pool {
+        dev: CompDevice {
+            ex,
+            f,
+            ms,
+            hook: (open, None),
+        },
+        trial,
+    })
+}
+
+/// The devices from their filled fields (C-D38): every device's open boundaries and step, the
+/// lists between the devices, the covered patches from their children (not with `parities`, a
+/// checkpoint: the levels take them and the covered patches stay as they were written), and
+/// the walls at the free stream.
+fn start_devs(setup: &Setup, raws: Vec<RawDev>, d: &Derived, parities: Option<&[u8]>) -> Result<(Vec<Dev>, CompLinks), SimError> {
+    let mut devs = Vec::with_capacity(raws.len());
+    for raw in raws {
+        devs.push(match raw {
+            RawDev::Cpu(r) => Dev::Cpu(started(r, d, setup, parities)?),
+            RawDev::Gpu(r) => Dev::Gpu(started(r, d, setup, parities)?),
+        });
+    }
+    let links = comp_devices::links(&mut dyns(&mut devs))?;
+    if parities.is_none() {
+        comp_devices::restrict_all(&mut dyns(&mut devs), &links)?;
+    }
+    // ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
+    if let Some(w) = &setup.walls {
+        make_walls(w, &mut devs, None, &mut Vec::new())?;
+    }
+    // ==================== compressible pool walls: end
+    Ok((devs, links))
+}
+
+/// The rows `rows` of every patch a device holds for its steps without owning it, from the
+/// device that owns it, a piece at a time: afterwards a copy holds what its owner holds.
+/// `n_patches` patches in the list.
+fn copy_rows(devs: &mut [Dev], n_patches: u64, rows: &[CompRows]) -> Result<(), SimError> {
+    let nd = devs.len();
+    let mut dy = dyns(devs);
+    for from in 0..nd {
+        for to in 0..nd {
+            if from == to {
+                continue;
+            }
+            let (a, b) = (from as u32, to as u32);
+            let send = dy[from].peer_slots(0, n_patches, a, b, multi::NEED_STEP)?;
+            let recv = dy[to].peer_slots(0, n_patches, a, b, multi::NEED_STEP)?;
+            if send.len() != recv.len() {
+                return Err(SimError::Invalid(format!(
+                    "device {from} lists {} patches device {to} holds of it, which lists {}",
+                    send.len(),
+                    recv.len()
+                )));
+            }
+            for (s, r) in send.chunks(PIECE_PATCHES).zip(recv.chunks(PIECE_PATCHES)) {
+                let packed = dy[from].gather(rows, s)?;
+                dy[to].scatter(rows, r, &packed)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The cell flags of every copy from the owner of its patch (the bodies' cells, 14.36), so
+/// that a patch has the same flags on every device that holds it: after the walls are made,
+/// and after the cuts moved, when a device holds copies it did not hold before (C-D51). The
+/// flags come without the wall mask; `comp_mask_clear` makes them fluid again all the same.
+fn copy_flags(devs: &mut [Dev], n_patches: u64) -> Result<(), SimError> {
+    copy_rows(devs, n_patches, &[CompRows::Flags])
+}
+// ==================== the pools of a run: end
+
+// ==================== compressible pool walls: begin (amr_pool.md 14.32)
+/// The walls of every device made anew (`pool_wall.rs`, the order of 14.32 C-D41 8): each
+/// device's piece, the wall exchange of all pieces, each device's part with the table nodes'
+/// state `state` (the free stream without).
+fn make_walls(plan: &WallPlan, devs: &mut [Dev], state: Option<&WallState>, times: &mut Vec<(&'static str, f64)>) -> Result<(), SimError> {
+    // ==================== regrid times: begin (amr_pool.md 14.44)
+    let (mut split, mut attach, mut set) = (0.0, 0.0, 0.0);
+    let mut clock = Instant::now();
+    // ==================== regrid times: end
+    let mut pieces = Vec::with_capacity(devs.len());
+    for d in devs.iter_mut() {
+        pieces.push(on_pool!(d, p => plan.piece(&mut p.dev.ex, &p.dev.ms))?);
+    }
+    split += clock.elapsed().as_secs_f64();
+    clock = Instant::now();
+    let parts = wall_parts(&pieces.iter().collect::<Vec<_>>())?;
+    let exchange = clock.elapsed().as_secs_f64();
+    for ((d, piece), part) in devs.iter_mut().zip(&pieces).zip(parts) {
+        on_pool!(d, p => {
+            let CompDevice { ex, f, ms, hook } = &mut p.dev;
+            clock = Instant::now();
+            let mut w = plan.attach_device(ex, f, ms, piece, part)?;
+            attach += clock.elapsed().as_secs_f64();
+            clock = Instant::now();
+            if let Some(s) = state {
+                w.set_state(ex, f, ms, s)?;
+            }
+            set += clock.elapsed().as_secs_f64();
+            hook.1 = Some(w);
+        });
+    }
+    // a device's part marks the cells of other devices' patches only as far as its wall
+    // stages and passes read them; every copy takes the flags its owner has, so that a patch
+    // has the same cell flags wherever it is held (14.39)
+    clock = Instant::now();
+    if devs.len() > 1 {
+        let n = on_pool!(&devs[0], p => p.dev.ms.derived().n_patches());
+        copy_flags(devs, n)?;
+    }
+    // ==================== regrid times: begin (amr_pool.md 14.44)
+    times.extend([
+        ("walls: split the table", split),
+        ("walls: exchange", exchange),
+        ("walls: attach", attach),
+        ("walls: state", set),
+        ("walls: flags", clock.elapsed().as_secs_f64()),
+    ]);
+    // ==================== regrid times: end
+    Ok(())
+}
+
+// ==================== wall forces: begin (amr_pool.md 14.34)
+/// The wall values of the table nodes a device owns, with the nodes of the whole table
+/// (`None` without walls).
+#[allow(clippy::type_complexity)]
+fn own_walls<E: PoolDev>(p: &mut Pool<E>) -> Result<Option<(usize, Vec<(u32, NodeWall, NodeWallValues)>)>, KernelError> {
+    let CompDevice { ex, f, ms, hook } = &mut p.dev;
+    match &mut hook.1 {
+        Some(w) => Ok(Some((w.nodes(), w.walls_own(ex, f, ms)?))),
+        None => Ok(None),
+    }
+}
+
+/// The force the fluid exerts on the bodies (`[output.forces]`, `amr_pool.md` 14.34).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyForces {
+    /// N.
+    pub force: [f64; 3],
+    /// N m, about `output.forces.moment_point`.
+    pub moment: [f64; 3],
+    /// Drag along the free stream, lift along z × the free stream, and the pitching moment
+    /// about z, positive nose up (−M_z), over the dynamic pressure, the reference area and
+    /// (the moment) the reference length.
+    pub drag: f64,
+    pub lift: f64,
+    pub pitch: f64,
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// The free stream direction of `config` (+x without one), the lift direction z × it, the
+/// dynamic pressure in Pa and the reference area in m^2 of the coefficients.
+fn coefficient_frame(config: &Config) -> ([f64; 3], [f64; 3], f64, f64) {
+    let v = config.frame.free_stream;
+    let n = dot(v, v).sqrt();
+    let along = if n > 0.0 { v.map(|x| x / n) } else { [1.0, 0.0, 0.0] };
+    let l = cross([0.0, 0.0, 1.0], along);
+    let ln = dot(l, l).sqrt();
+    let lift = if ln > 0.0 { l.map(|x| x / ln) } else { [0.0, 1.0, 0.0] };
+    let q = 0.5 * config.fluid.density * config.reference.velocity * config.reference.velocity;
+    let area = config
+        .output
+        .forces
+        .reference_area
+        .unwrap_or(config.reference.length * (config.domain.max[2] - config.domain.min[2]));
+    (along, lift, q, area)
+}
+// ==================== wall forces: end
+
+/// The table nodes a device owns, with the nodes of the whole table (`None` without walls).
+fn own_state<E: PoolDev>(p: &mut Pool<E>) -> Result<Option<(usize, (Vec<u32>, WallState))>, KernelError> {
+    let CompDevice { ex, f, ms, hook } = &mut p.dev;
+    match &mut hook.1 {
+        Some(w) => Ok(Some((w.nodes(), w.state_own(ex, f, ms)?))),
+        None => Ok(None),
+    }
+}
+
+/// Which cells of the slots of a view are solid and which hold first nodes, one word per slot.
+struct Marks {
+    solid: Vec<u64>,
+    first: Vec<u64>,
+}
+
+impl Marks {
+    fn new(slots: usize) -> Self {
+        Marks {
+            solid: vec![0; slots],
+            first: vec![0; slots],
+        }
+    }
+
+    /// Slot `from` of a device's marks into slot `to`.
+    fn take(&mut self, m: &WallMarks, from: usize, to: usize) {
+        for c in 0..PATCH_CELLS {
+            match m.kind(from, c) {
+                WallCell::Solid => self.solid[to] |= 1 << c,
+                WallCell::First => self.first[to] |= 1 << c,
+                WallCell::None => {}
+            }
+        }
+    }
+
+    fn kind(&self, slot: usize, c: usize) -> WallCell {
+        let bit = |v: &[u64]| v.get(slot).is_some_and(|w| w >> c & 1 == 1);
+        if bit(&self.solid) {
+            WallCell::Solid
+        } else if bit(&self.first) {
+            WallCell::First
+        } else {
+            WallCell::None
+        }
+    }
+}
+// ==================== compressible pool walls: end
+
+/// One regrid's outcome.
+struct Regridded {
+    plan: plan::Plan,
+    /// The search settings of the plan: the cell budget as the regrid lowered it.
+    cfg: PlanConfig,
+    before: Derived,
+    after: Derived,
+    moved: u64,
+    fallback: u64,
+    /// Patches the cuts moved between the devices, when they moved (C-D51).
+    recut: Option<u64>,
+    /// Times the cell budget was lowered for the patches to fit the pools (C-D52).
+    lowered: u32,
+    /// The patches did not fit and the mesh stayed as it was (C-D52).
+    held: bool,
+    /// The device whose pool was the most short when the patches did not fit, with the slots
+    /// it would have held at once.
+    short: Option<(usize, u64)>,
+    /// Level, Morton key and role of every patch of the new list, when the placement read
+    /// them.
+    list: Option<(Vec<u8>, Vec<u64>, Vec<u8>)>,
+}
+
+// ==================== placement: begin (amr_pool.md 14.39, C-D51, C-D52)
+/// What a placement found ([`CompPoolRun::place`]).
+enum Placed {
+    /// The cuts with which every device holds the regrid in its pool.
+    Fit(Cuts),
+    /// The patches do not fit the pools, by about `lack` slots; `at` is the device whose
+    /// rehearsal was the most above its pool, with the slots it held at once.
+    Short { lack: u64, at: Option<(usize, u64)> },
+}
+
+/// The decision of a regrid and where its patches go ([`CompPoolRun::decide_and_place`]).
+struct Decision {
+    plan: plan::Plan,
+    cfg: PlanConfig,
+    /// The cuts of the new tree when they differ from the present ones.
+    to: Option<Cuts>,
+    /// The patches of the new tree (`None` when the mesh stays as it is).
+    outline: Option<Outline>,
+    lowered: u32,
+    held: bool,
+    /// [`Regridded::short`].
+    short: Option<(usize, u64)>,
+}
+// ==================== placement: end
+
+impl CompPoolRun {
+    /// Builds the case of `config` at the free stream, every level-0 patch a leaf (spec 18.2).
+    /// `owner` picks the devices ([`PoolDevice::of`], C-D37); the patches are placed on them
+    /// by their memory and their measured speeds (`amr_pool.md` 14.39).
+    // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+    pub fn new(config: &Config, owner: Owner, cpu_threads: Option<usize>) -> Result<CompPoolRun, SimError> {
+        Self::new_in(config, owner, cpu_threads, Path::new("."))
+    }
+
+    /// As [`CompPoolRun::new`], with the surface files of `[[geometry]]` relative to `config_dir`:
+    /// the bodies take the wall stages on the finest level (`amr_pool.md` 14.26).
+    pub fn new_in(config: &Config, owner: Owner, cpu_threads: Option<usize>, config_dir: &Path) -> Result<CompPoolRun, SimError> {
+        Self::new_on(config, &PoolDevice::of(owner, config), None, cpu_threads, config_dir)
+    }
+    // ==================== compressible pool walls: end
+
+    /// As [`CompPoolRun::new_in`] on `devices`, placed by `shares` when given
+    /// ([`Placing::Shares`]: device `d` takes the share `shares[d]` of every level) and else by
+    /// the memory and the measured speeds of the devices ([`Placing::Measured`]).
+    pub fn new_on(
+        config: &Config,
+        devices: &[PoolDevice],
+        shares: Option<&[f64]>,
+        cpu_threads: Option<usize>,
+        config_dir: &Path,
+    ) -> Result<CompPoolRun, SimError> {
+        Self::new_placed(config, devices, shares.map_or(Placing::Measured, Placing::Shares), cpu_threads, config_dir)
+    }
+
+    /// As [`CompPoolRun::new_in`] on `devices`, the patches placed by `placing` (`amr_pool.md`
+    /// 14.39): every device does the same work on the patches Rule P gives it, at the start and
+    /// again at every regrid (C-D48, C-D51). A matched layer runs on one device (C-D27).
+    pub fn new_placed(
+        config: &Config,
+        devices: &[PoolDevice],
+        placing: Placing<'_>,
+        cpu_threads: Option<usize>,
+        config_dir: &Path,
+    ) -> Result<CompPoolRun, SimError> {
+        let Some(comp_config) = &config.compressible else {
+            return Err(SimError::Invalid("the configuration has no [compressible] table".into()));
+        };
+        config.validate()?;
+        if config.max_level() == 0 {
+            return Err(SimError::Invalid(
+                "amr.max_level is 0: the single-level run (`lbm_sim::comp::run`) runs this case (spec 18.1)".into(),
+            ));
+        }
+        if devices.is_empty() {
+            return Err(SimError::Invalid("the pool has no devices".into()));
+        }
+        let nd = devices.len();
+        let given = match placing {
+            Placing::Measured => None,
+            Placing::Shares(s) => Some((s, None)),
+            Placing::Given { speeds, slots } => Some((speeds, Some(slots))),
+        };
+        if let Some((s, slots)) = given {
+            let total: f64 = s.iter().sum();
+            if s.len() != nd || slots.is_some_and(|v| v.len() != nd) {
+                return Err(SimError::Invalid(format!("{} shares for {nd} devices", s.len())));
+            }
+            if !(total > 0.0) || s.iter().any(|&w| !(w >= 0.0) || !w.is_finite()) {
+                return Err(SimError::Invalid(format!("the devices' shares {s:?} are no shares")));
+            }
+        }
+        let units = CompUnits::new(config, comp_config);
+        let storage = crate::sim::storage_of(config)?;
+        let reference = reference_params(config, comp_config, &units);
+        let p0 = kernel_params(&reference, storage)?;
+        let p0 = match comp_config.arithmetic {
+            CompArithmetic::Fp64 => p0,
+            CompArithmetic::Int64 => p0.with_int_arithmetic(),
+        };
+        let finest = config.max_level();
+        let params = (0..=usize::from(finest))
+            .map(|l| comp_level_params(&p0, l))
+            .collect::<Result<Vec<_>, _>>()?;
+        let faces = kernel_faces(config, &units)?;
+        let (absorbing, matched) = kernel_layers(config);
+        if nd > 1 && !matched.is_empty() {
+            return Err(SimError::Invalid(format!(
+                "a matched layer (kind = \"pml\") runs on one device (amr_pool.md 14.29, C-D27), the pool has {} ({}); use kind = \"sponge\", or one device ({}=gpu)",
+                nd,
+                devices.iter().map(|d| d.name(0)).collect::<Vec<_>>().join(", "),
+                crate::device::OWNER_ENV
+            )));
+        }
+        let n = config.level0_cells().map(|v| v as usize);
+        if n.iter().any(|&v| v == 0 || v % PATCH_N as usize != 0) {
+            return Err(SimError::Invalid(format!(
+                "the box of {n:?} cells is no whole number of 4-cell patches along every axis"
+            )));
+        }
+        let periodic = [0, 1, 2].map(|a| faces[2 * a].is_periodic());
+        // the start-up ramp and the schedule (spec 19): the faces and layers of step 0, and the
+        // fluid at the free stream the frame starts from
+        let commands = CompCommands::new(config, &units)?;
+        let open_params = commands.open_params(0)?;
+        let free = commands.initial_velocity();
+        let lattice = lbm_ref::Lattice::<f64>::new();
+        let df = lbm_comp::equilibrium(&lattice, 1.0, &free, units.theta);
+        if p0.int_arithmetic() {
+            let goal = commands.target_velocity();
+            let dg = lbm_comp::equilibrium(&lattice, 1.0, &goal, units.theta);
+            if let Some(q) = (0..Q).find(|&q| df[q].abs().max(dg[q].abs()) > r5_limit(q)) {
+                return Err(SimError::Invalid(format!(
+                    "compressible.arithmetic = \"int64\": the free stream (theta {}, lattice velocity {:?}) has a stored value {:.4} in direction {q}, above its limit {} (R5, spec 17.9); use arithmetic = \"fp64\" for this case",
+                    units.theta, goal, dg[q].abs().max(df[q].abs()), r5_limit(q)
+                )));
+            }
+            // ==================== compressible int64: begin (spec 19.2)
+            super::check_int_accel(&commands)?;
+            // ==================== compressible int64: end
+        }
+        let a_inf = lbm_comp::thermo::entropy_of(1.0, units.theta, units.gamma);
+        // ==================== compressible initial: begin (spec 20.3)
+        let start = super::initial::open(config, config_dir, &units)?;
+        let mut initial_summary = Vec::new();
+        // ==================== compressible initial: end
+        // ==================== placement: begin (amr_pool.md 14.39, C-D49)
+        // the memory before the run takes any: what the bodies' table takes on the host is left
+        // free on every device
+        let measured = matches!(placing, Placing::Measured);
+        let free0 = if measured { gpu_free(devices)? } else { vec![None; nd] };
+        let commit0 = place::host_memory().map(|m| m.committed);
+        // ==================== placement: end
+        // ==================== start times: begin (amr_pool.md 14.47)
+        // the seconds of the stages of the start, for the log
+        let mut start_times: Vec<(&'static str, f64)> = Vec::new();
+        let mut start_since = Instant::now();
+        let mut lap = |name: &'static str| {
+            start_times.push((name, start_since.elapsed().as_secs_f64()));
+            start_since = Instant::now();
+        };
+        // ==================== start times: end
+        // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+        let walls = WallPlan::build(
+            config,
+            config_dir,
+            &reference,
+            &params[usize::from(finest)],
+            storage,
+            finest,
+            n,
+            periodic,
+            &df,
+            a_inf,
+        )?;
+        // ==================== compressible pool walls: end
+        lap("walls");
+        let wall_times: Vec<(&'static str, f64)> = walls.as_ref().map(|w| w.build_times().to_vec()).unwrap_or_default();
+        let wall_bytes = match (commit0, place::host_memory()) {
+            (Some(before), Some(now)) if walls.is_some() => now.committed.saturating_sub(before),
+            _ => 0,
+        };
+        // ==================== wall level bytes: begin (amr_pool.md 14.49, C-D79)
+        // what the wall level of the whole table takes on a device with memory of its own:
+        // counted from the table, not taken from what the host measured
+        let wall_own = match &walls {
+            Some(w) => w.level_bytes()?,
+            None => 0,
+        };
+        // ==================== wall level bytes: end
+        let mut setup = Setup {
+            tbox: tree_box(n, periodic),
+            params,
+            finest,
+            faces,
+            absorbing,
+            matched,
+            open_params,
+            // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+            walls,
+            // ==================== compressible pool walls: end
+        };
+        let threads = cpu_threads.unwrap_or_else(|| config.devices.resolved_cpu_threads()).max(1);
+        let geo = Geo {
+            n,
+            pad: [0, 1, 2].map(|a| if periodic[a] { 0 } else { PATCH_N }),
+        };
+        // the speeds: given, or each device's on a box of one level (C-D39)
+        let mut speed_notes: Vec<String> = Vec::new();
+        let speed = match given {
+            Some((s, _)) => s.to_vec(),
+            None if nd == 1 => vec![1.0],
+            None => {
+                let mut speeds = Vec::with_capacity(nd);
+                for &d in devices {
+                    let (speed, first, windows) = match d {
+                        PoolDevice::Gpu(index) => speed_of(GpuTree::new(index, 1, 1)?, &setup, storage, &df, a_inf)?,
+                        PoolDevice::Cpu => speed_of(CpuTree::new(1, 1, Split::new(threads))?, &setup, storage, &df, a_inf)?,
+                    };
+                    // ==================== settled speeds: begin (amr_pool.md 14.48, C-D78)
+                    speed_notes.push(format!(
+                        "{} {:.1} M cell updates/s (the fastest of {windows} windows of {:.1} s; the first gave {:.1} M)",
+                        d.name(threads),
+                        speed * 1e-6,
+                        MEASURE_TIME.as_secs_f64(),
+                        first * 1e-6
+                    ));
+                    // ==================== settled speeds: end
+                    speeds.push(speed);
+                }
+                speeds
+            }
+        };
+        lap("speeds of the devices");
+        // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+        // refined around the bodies down to the finest level
+        let forest = match &mut setup.walls {
+            Some(w) => w.forest(
+                &setup.tbox,
+                config.amr.buffer_width.min(254) as u8,
+                threads,
+                &setup.faces,
+                &setup.absorbing,
+                &setup.matched,
+            )?,
+            None => level0_forest(setup.tbox)?,
+        };
+        // ==================== compressible pool walls: end
+        lap("first grid");
+        // ==================== placement: begin (amr_pool.md 14.39)
+        let (mut raws, outline, nodes) = load_devs(&setup, threads, devices, forest)?;
+        lap("trees");
+        let budget = if config.regrid_interval(0) > 0 {
+            config.cell_limit(POOL_BYTES_PER_CELL).map(|b| b / PATCH_CELLS as u64)
+        } else {
+            None
+        };
+        let target_fraction = lbm_mesh::regrid::Tuning::from_quality(config.amr.quality).target_fraction;
+        let mut notes = Vec::new();
+        // ==================== settled speeds: begin (amr_pool.md 14.48, C-D78)
+        if !speed_notes.is_empty() {
+            notes.push(format!("speeds on a box of one level (amr_pool.md 14.48, C-D78): {}", speed_notes.join("; ")));
+        }
+        // ==================== settled speeds: end
+        // ==================== load movement: begin (amr_pool.md 14.40.4)
+        let mut lane: Option<TransitSize> = None;
+        // ==================== load movement: end
+        // ==================== side rows (amr_pool.md 14.50, C-D81)
+        let mut side = SideRoom::None;
+        let mut rule = match given {
+            None => {
+                if wall_bytes > 0 {
+                    notes.push(format!(
+                        "walls (amr_pool.md 14.39, C-D49; 14.49, C-D79): the wall level of the whole table takes {:.2} GiB on a device with memory of its own, which is left free there; the table of the bodies takes {:.2} GiB on the host; as much is left free for every device in host memory for its part of it, and once more on the host for the pieces of a regrid",
+                        wall_own as f64 / (1u64 << 30) as f64,
+                        wall_bytes as f64 / (1u64 << 30) as f64
+                    ));
+                }
+                let (bytes, host_reserve) = rooms(config, devices, threads, &free0, wall_bytes, wall_own, &mut notes)?;
+                // ==================== load movement: begin (amr_pool.md 14.40.4)
+                // the pools the memory alone gives say which device waits and how many patches
+                // of the finest level the other may come to hold: the lane is sized for those,
+                // and its memory leaves the pools
+                if nd > 1 {
+                    let alone = Rule::sized(speed.clone(), bytes.clone(), &outline, nodes, &setup.tbox, budget, target_fraction, &mut Vec::new());
+                    lane = TransitSize::of(&alone, &outline, devices);
+                }
+                let bytes = match &lane {
+                    Some(t) => {
+                        notes.push(t.note(devices, threads));
+                        // ==================== side rows (amr_pool.md 14.50, C-D81)
+                        if devices[t.home] == PoolDevice::Cpu {
+                            side = SideRoom::Free { reserve: host_reserve };
+                        }
+                        t.less(bytes, devices)
+                    }
+                    None => bytes,
+                };
+                // ==================== load movement: end
+                let rule = Rule::sized(speed, bytes, &outline, nodes, &setup.tbox, budget, target_fraction, &mut notes);
+                // every device holds the whole tree twice; one whose memory ends there cannot
+                // take part
+                if let Some(d) = rule.caps.iter().position(|&c| c == 0) {
+                    return Err(SimError::Invalid(format!(
+                        "the memory of {} holds no patch beside its trees: give it more memory (devices.balance.gpu_memory_gb, devices.balance.host_memory_gb) or run without it (amr_pool.md 14.39, C-D49). {}",
+                        devices[d].name(threads),
+                        notes.join(". ")
+                    )));
+                }
+                rule
+            }
+            Some((_, slots)) => Rule {
+                speed,
+                measured: false,
+                caps: slots.map_or_else(|| vec![NO_CAP; nd], <[u64]>::to_vec),
+                fixed: vec![slots.is_some(); nd],
+                nodes: None,
+                overhead: vec![0; nd],
+                budget,
+                target_fraction,
+                fine_by_pools: false,
+            },
+        };
+        // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
+        rule.fine_by_pools = config.devices.fine_levels == lbm_io::config::FineLevels::Pools;
+        // ==================== fine levels by the pools: end
+        // ==================== load movement: begin (amr_pool.md 14.40)
+        // the buffer before the pools are made whole: its device holds both
+        let transit = match lane {
+            Some(t) => {
+                let mut transit = Transit::new(devices, threads, t.home, t.buffer, t.slots, None)?;
+                transit.side = side;
+                Some(transit)
+            }
+            None => None,
+        };
+        // ==================== load movement: end
+        lap("memory and pools");
+        size_trees(&mut raws, &rule)?;
+        let cuts = first_cuts(&setup, &mut raws, &outline, &rule)?;
+        lap("cuts");
+        let (derived, layout) = derive_devs(&setup, &mut raws, &cuts, outline)?;
+        lap("patch lists");
+        rule.overhead = layout.copies();
+        // every real patch of the box at the free stream (spec 18.2), then the state of
+        // [initial] over it (spec 20.3); boundary patches stay as the fields were made (the
+        // open stages write their cells)
+        let mut bits = [0u64; Q];
+        cell::encode(storage, &df, &mut bits)?;
+        let at: Vec<usize> = layout
+            .with_role(REAL)
+            .filter(|&k| !(layout.level[k] == 0 && !geo.in_box(layout.key[k])))
+            .collect();
+        // ==================== compressible initial: begin (spec 20.3)
+        let mut totals = super::initial::FitTotals::default();
+        // ==================== compressible initial: end
+        fill_pieces(&mut raws, &layout, &at, &[CompRows::F(0), CompRows::A], &mut |piece, host| {
+            fill_free_stream(&bits, a_inf, piece.len(), host);
+            // ==================== compressible initial: begin (spec 20.3)
+            if let Some(src) = &start {
+                fill_initial(&geo, storage, p0.int_arithmetic(), src, &reference, &layout, piece, host, &mut totals)?;
+            }
+            // ==================== compressible initial: end
+            Ok(())
+        })?;
+        // ==================== compressible initial: begin (spec 20.3)
+        if let Some(src) = &start {
+            initial_summary = vec![src.source_line(), src.cells_line(&totals)];
+        }
+        // ==================== compressible initial: end
+        lap("first state");
+        let (mut devs, links) = start_devs(&setup, raws, &derived, None)?;
+        lap("devices (fields, links, walls)");
+        // ==================== start times: begin (amr_pool.md 14.47)
+        {
+            let list = |t: &[(&'static str, f64)]| t.iter().map(|(n, s)| format!("{n} {s:.1}")).collect::<Vec<_>>().join(", ");
+            let total: f64 = start_times.iter().map(|t| t.1).sum();
+            let mut line = format!("start (amr_pool.md 14.47): {total:.1} s ({})", list(&start_times));
+            if !wall_times.is_empty() {
+                line += &format!("; of the walls: {}", list(&wall_times));
+            }
+            notes.push(line);
+        }
+        // ==================== start times: end
+        let slots = devs
+            .iter_mut()
+            .map(|d| on_pool!(d, p => p.dev.ex.capacity(PoolKind::Slots)))
+            .collect::<Result<Vec<_>, _>>()?;
+        if measured {
+            // what the run holds now, beside what was counted for it
+            let gib = (1u64 << 30) as f64;
+            let mut held: Vec<String> = Vec::new();
+            for (d, now) in gpu_free(devices)?.into_iter().enumerate() {
+                if let (Some(now), Some(Some(before))) = (now, free0.get(d)) {
+                    held.push(format!("{} {:.2} GiB ({:.2} GiB free)", devices[d].name(threads), before.saturating_sub(now) as f64 / gib, now as f64 / gib));
+                    // ==================== full device: begin (amr_pool.md 14.49, C-D80)
+                    // a device without room for one more data slot is full: the driver puts
+                    // what did not fit in host memory and every pass crawls (measured: no
+                    // step in 23 minutes). The count of bytes missed more than the reserve.
+                    if now < place::SLOT_BYTES {
+                        return Err(SimError::Invalid(format!(
+                            "{} is out of its own memory after the start: the run holds {:.2} GiB of it and {:.2} GiB is free. The driver puts what does not fit in host memory, which is many times slower, so the run stops here. Give the run less of the device with devices.balance.gpu_memory_gb, or free its memory from other programs (amr_pool.md 14.49, C-D80)",
+                            devices[d].name(threads),
+                            before.saturating_sub(now) as f64 / gib,
+                            now as f64 / gib
+                        )));
+                    }
+                    // ==================== full device: end
+                }
+            }
+            if let Some(m) = place::host_memory() {
+                held.push(format!("the process {:.2} GiB of host memory", m.committed as f64 / gib));
+            }
+            if !held.is_empty() {
+                notes.push(format!("memory held after the start (amr_pool.md 14.39): {}", held.join(", ")));
+            }
+        }
+        // ==================== placement: end
+        let real_patches = layout.real_patches(&geo);
+        let mut run = CompPoolRun {
+            units,
+            storage,
+            setup,
+            geo,
+            dx0: config.domain.dx0,
+            min: config.domain.min,
+            commands,
+            kinds: devices.to_vec(),
+            rule,
+            cuts,
+            devs,
+            links,
+            layout: Arc::new(layout),
+            threads,
+            step: 0,
+            regrids: 0,
+            recuts: 0,
+            lowered: 0,
+            held: 0,
+            // ==================== regrid times: begin (amr_pool.md 14.44)
+            regrid_stages: Vec::new(),
+            // ==================== regrid times: end
+            // ==================== kept walls: begin (amr_pool.md 14.44, C-D72)
+            // LBM_NEW_WALLS makes every regrid split the walls anew: to time that (14.44)
+            keep_walls: std::env::var_os("LBM_NEW_WALLS").is_none(),
+            walls_kept: 0,
+            walls_why: Vec::new(),
+            // ==================== kept walls: end
+            previous: None,
+            real_patches,
+            slots,
+            // ==================== compressible initial: begin (spec 20.3)
+            initial_summary,
+            // ==================== compressible initial: end
+            notes,
+            // ==================== load movement: begin (amr_pool.md 14.40)
+            transit,
+            // ==================== load movement: end
+        };
+        // ==================== load movement: begin (amr_pool.md 14.40)
+        if let Some(line) = run.plan_transit()? {
+            run.notes.push(line);
+        }
+        // ==================== load movement: end
+        Ok(run)
+    }
+
+    // ==================== load movement: begin (amr_pool.md 14.40)
+    /// Plans the lane for the present patch list (after the start, every regrid and every
+    /// restore): how many patches of the finest level of the home move in a window (C-D62),
+    /// fewer when the rows that wait during a window would not fit the free slots of the
+    /// home's pool and the host memory free now (C-D64, C-D81). Returns a line for the log.
+    fn plan_transit(&mut self) -> Result<Option<String>, SimError> {
+        let Some(t) = self.transit.as_mut() else {
+            return Ok(None);
+        };
+        let (home, buffer) = (t.lanes[0].home, t.buffer);
+        let levels = on_pool!(&self.devs[0], p => p.dev.ms.derived().n_levels());
+        let fine = levels.saturating_sub(1);
+        let (mut n_home, mut n_buffer) = (0u64, 0u64);
+        if levels > 1 {
+            for k in self.layout.with_role(REAL) {
+                if usize::from(self.layout.level[k]) == fine {
+                    let o = usize::from(self.layout.owner[k]);
+                    n_home += u64::from(o == home);
+                    n_buffer += u64::from(o == buffer);
+                }
+            }
+        }
+        let (sh, sb) = (self.rule.speed[home], self.rule.speed[buffer]);
+        let (asked, by) = match (t.fixed, t.timed.take()) {
+            (Some(x), _) => (x, "given"),
+            (None, Some(w)) if w.moved > 0.0 => (
+                place::transit_moved(w.moved, w.open, w.busy, self.rule.measured.then_some(sh), n_home),
+                "the times of the last windows",
+            ),
+            (None, _) => (place::transit_moved_first(n_home, n_buffer, sh, sb), "the speeds of both devices"),
+        };
+        // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
+        // the memory of the old plan's side rows is free before the host is asked
+        t.lanes[0].release();
+        let side = t.side.bytes();
+        comp_devices::plan_lane(&mut dyns(&mut self.devs), &self.links, &mut t.lanes[0], asked, side)?;
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let p = t.lanes[0].plan();
+        let outside = match (p.side_rows(), t.lanes[0].side_refused()) {
+            (0, 0) => String::new(),
+            (0, refused) => format!("; the host did not give the {:.2} GiB for rows outside the pool, so fewer patches move", gib(refused)),
+            (rows, _) => format!(
+                " and {rows} in {:.2} GiB of host memory outside the pool, held until the next regrid ({:.2} GiB of it could be taken, amr_pool.md 14.50)",
+                gib(p.side_bytes()),
+                gib(side)
+            ),
+        };
+        // ==================== side rows: end
+        Ok(Some(format!(
+            "load movement (amr_pool.md 14.40): {} of the {n_home} patches of level {fine} of {} are computed on {} in every window, in {} chunks of its buffer of {} slots with {} patches loaded ({} may move; {asked} asked for by {by}{}); {} rows wait, {} in the {} slots of {} that hold no patch{outside}",
+            p.moved(),
+            self.kinds[home].name(self.threads),
+            self.kinds[buffer].name(self.threads),
+            p.chunks.len(),
+            t.slots,
+            p.loaded(),
+            p.eligible,
+            if p.short { ", fewer for the rows that wait to fit their places" } else { "" },
+            p.waiting(),
+            p.waiting() - p.side_rows(),
+            p.free,
+            self.kinds[home].name(self.threads)
+        )))
+    }
+
+    /// Load movement between two devices of the run whatever its memory asks for (the tests;
+    /// `amr_pool.md` 14.40): patches of the finest level of device `home` are computed in a
+    /// buffer of `slots` slots on device `buffer`, at most `moved` in a window (`None`: as
+    /// many as end the windows of both devices together, C-D62). The state stays that of one
+    /// device, bit for bit. Returns the line of the plan.
+    pub fn set_transit(&mut self, home: usize, buffer: usize, slots: u64, moved: Option<u64>) -> Result<Option<String>, SimError> {
+        let nd = self.kinds.len();
+        if home >= nd || buffer >= nd {
+            return Err(SimError::Invalid(format!("load movement from device {home} to device {buffer} of {nd} devices")));
+        }
+        if let Some(mut old) = self.transit.take() {
+            // the roles of the old plan leave its home
+            comp_devices::plan_lane(&mut dyns(&mut self.devs), &self.links, &mut old.lanes[0], 0, 0)?;
+        }
+        self.transit = Some(Transit::new(&self.kinds, self.threads, home, buffer, slots, moved)?);
+        self.plan_transit()
+    }
+
+    // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
+    /// The bytes of host memory the rows that wait during a window may take outside the
+    /// home's pool, whatever the host has free (the tests; `None`: free slots only), and the
+    /// lane planned anew. Returns the line of the plan (`None` without a lane).
+    pub fn set_transit_side(&mut self, bytes: Option<u64>) -> Result<Option<String>, SimError> {
+        if let Some(t) = self.transit.as_mut() {
+            t.side = bytes.map_or(SideRoom::None, SideRoom::Bytes);
+        }
+        self.plan_transit()
+    }
+
+    /// The rows of the lane's plan that wait outside the home's pool, kept and held, and the
+    /// bytes of host memory the lane holds for them (`None` without a lane).
+    pub fn transit_side(&self) -> Option<[u64; 3]> {
+        let lane = &self.transit.as_ref()?.lanes[0];
+        Some([lane.plan().side_kept, lane.plan().side_held, lane.side_bytes()])
+    }
+    // ==================== side rows: end
+
+    /// The lane's plan of the present patch list: the patches computed in the buffer in every
+    /// window, those loaded for them, the chunks, the patches that may move, the rows that
+    /// wait during a window (in free slots of the home and outside its pool,
+    /// [`CompPoolRun::transit_side`]), and those free slots (`None` without a lane).
+    pub fn transit_plan(&self) -> Option<[u64; 6]> {
+        let p = self.transit.as_ref()?.lanes[0].plan();
+        Some([p.moved(), p.loaded(), p.chunks.len() as u64, p.eligible, p.waiting(), p.free])
+    }
+    // ==================== load movement: end
+
+    /// Cells of the box at level 0.
+    pub fn box_cells(&self) -> [usize; 3] {
+        self.geo.n
+    }
+
+    pub fn step(&mut self) -> Result<(), SimError> {
+        self.apply_commands()?;
+        // ==================== load movement: begin (amr_pool.md 14.40)
+        match &mut self.transit {
+            Some(t) => comp_devices::step_transit(&mut dyns(&mut self.devs), &self.links, &mut t.lanes)?,
+            None => comp_devices::step(&mut dyns(&mut self.devs), &self.links)?,
+        }
+        // ==================== load movement: end
+        self.step += 1;
+        Ok(())
+    }
+
+    /// Puts the commanded values of the present step into effect (spec 19.2): the body force
+    /// of the frame on every level, the face values and the layers' targets, on every device.
+    /// A second call changes nothing.
+    fn apply_commands(&mut self) -> Result<(), SimError> {
+        self.commands.advance(self.step)?;
+        let accel = self.commands.accel(self.step)?;
+        let op = self.commands.open_params(self.step)?;
+        for d in self.devs.iter_mut() {
+            on_pool!(d, p => {
+                p.dev.ms.set_force(&Force::uniform(accel))?;
+                if let Some(o) = &mut p.dev.hook.0 {
+                    o.set_params(&op)?;
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// The start-up ramp and the schedule.
+    pub fn commands(&self) -> &CompCommands {
+        &self.commands
+    }
+
+    // ==================== compressible initial: begin (spec 20.3)
+    /// The log lines of `[initial]`: the points taken and how the cells of all levels got
+    /// their values (empty without one).
+    pub fn initial_summary(&self) -> &[String] {
+        &self.initial_summary
+    }
+    // ==================== compressible initial: end
+
+    pub fn step_count(&self) -> u64 {
+        self.step
+    }
+
+    /// Simulated time in s.
+    pub fn time(&self) -> f64 {
+        self.step as f64 * self.units.dt0
+    }
+
+    pub fn units(&self) -> &CompUnits {
+        &self.units
+    }
+
+    /// Levels present now.
+    pub fn levels(&self) -> usize {
+        self.real_patches.len()
+    }
+
+    /// Real patches per level (boundary patches not included).
+    pub fn real_patches(&self) -> &[u64] {
+        &self.real_patches
+    }
+
+    // ==================== kept walls: begin (amr_pool.md 14.44, C-D72)
+    /// Whether the regrids keep the walls' parts when they would be split from the same cuts
+    /// and slots (C-D72, on by default; off to compare with the parts made anew).
+    pub fn set_keep_walls(&mut self, keep: bool) {
+        self.keep_walls = keep;
+    }
+
+    /// Regrids that kept the walls' parts (C-D72).
+    pub fn walls_kept(&self) -> u64 {
+        self.walls_kept
+    }
+
+    /// The wall-clock seconds of the stages of the last regrid, in their order (14.44).
+    pub fn regrid_stages(&self) -> &[(&'static str, f64)] {
+        &self.regrid_stages
+    }
+    // ==================== kept walls: end
+
+    /// Regrids done since the start of the case.
+    pub fn regrids(&self) -> u64 {
+        self.regrids
+    }
+
+    /// The devices, in the order of the cuts.
+    pub fn devices(&self) -> &[PoolDevice] {
+        &self.kinds
+    }
+
+    // ==================== placement: begin (amr_pool.md 14.39)
+    /// What the patches are placed by: the level-0 cell updates per second measured on each
+    /// device, or the shares given (C-D39, C-D51).
+    pub fn speeds(&self) -> &[f64] {
+        &self.rule.speed
+    }
+
+    /// The data slots of each device's pool now.
+    pub fn pool_slots(&self) -> &[u64] {
+        &self.slots
+    }
+
+    /// Whether the pool of each device was made whole at the start and never grows (C-D49).
+    pub fn pools_fixed(&self) -> &[bool] {
+        &self.rule.fixed
+    }
+
+    /// Patches of the present list each device owns.
+    pub fn owned_patches(&self) -> Vec<u64> {
+        let mut n = vec![0u64; self.kinds.len()];
+        for &o in &self.layout.owner {
+            n[usize::from(o)] += 1;
+        }
+        n
+    }
+
+    // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
+    /// Patches above level 0 of the present list each device owns.
+    pub fn owned_above_level_0(&self) -> Vec<u64> {
+        let mut n = vec![0u64; self.kinds.len()];
+        for (&o, &l) in self.layout.owner.iter().zip(&self.layout.level) {
+            if l > 0 {
+                n[usize::from(o)] += 1;
+            }
+        }
+        n
+    }
+    // ==================== fine levels by the pools: end
+
+    /// Patches of the present list each device holds a slot for: its own and its copies of
+    /// other devices'.
+    pub fn held_patches(&self) -> Vec<u64> {
+        self.layout
+            .slot
+            .iter()
+            .map(|s| s.iter().filter(|&&v| v != u64::MAX).count() as u64)
+            .collect()
+    }
+
+    /// Regrids that moved the cuts between the devices (C-D51).
+    pub fn recuts(&self) -> u64 {
+        self.recuts
+    }
+
+    /// Regrids that lowered their cell budget for the patches to fit the pools, and those
+    /// among them that left the mesh as it was (C-D52).
+    pub fn back_offs(&self) -> (u64, u64) {
+        (self.lowered, self.held)
+    }
+    // ==================== placement: end
+
+    /// Whether a GPU steps patches.
+    pub fn on_gpu(&self) -> bool {
+        self.kinds.iter().any(|k| matches!(k, PoolDevice::Gpu(_)))
+    }
+
+    pub fn device_name(&self) -> String {
+        self.kinds.iter().map(|k| k.name(self.threads)).collect::<Vec<_>>().join(" + ")
+    }
+
+    pub fn int_arithmetic(&self) -> bool {
+        self.setup.params[0].int_arithmetic()
+    }
+
+    /// The parity of every level.
+    pub fn parities(&self) -> Vec<u8> {
+        on_pool!(&self.devs[0], p => (0..p.dev.ms.derived().n_levels()).map(|l| p.dev.ms.parity(l)).collect())
+    }
+
+    /// The range record of every device together (14.18).
+    pub fn range_record(&mut self) -> Result<u32, SimError> {
+        Ok(comp_devices::range_record(&mut dyns(&mut self.devs))?)
+    }
+
+    /// The open boundaries' counters of the box (zeros without open faces).
+    pub fn counters(&mut self) -> Result<Counters, SimError> {
+        Ok(self.open_snapshot()?.map(|s| counters_of(&s)).unwrap_or_default())
+    }
+
+    /// The open boundaries' integrals and counters of the whole tables: the devices' parts
+    /// joined (`None` without open faces).
+    fn open_snapshot(&mut self) -> Result<Option<OpenSnapshot>, SimError> {
+        let mut parts = Vec::with_capacity(self.devs.len());
+        for d in self.devs.iter_mut() {
+            let s = on_pool!(d, p => match &mut p.dev.hook.0 {
+                Some(o) => Some(o.snapshot(&mut p.dev.ex, &mut p.dev.f)?),
+                None => None,
+            });
+            match s {
+                Some(s) => parts.push(s),
+                None => return Ok(None),
+            }
+        }
+        let tables: Vec<_> = self
+            .devs
+            .iter()
+            .map(|d| on_pool!(d, p => p.dev.hook.0.as_ref().map(|o| (o.tables().clone(), o.part().clone()))))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| SimError::Invalid("open boundaries on some devices only".into()))?;
+        let refs: Vec<_> = tables.iter().zip(&parts).map(|((_, part), s)| (part, s)).collect();
+        Ok(Some(join_snapshots(&tables[0].0, &refs)?))
+    }
+
+    // ==================== pieces of the patch list: begin (amr_pool.md 14.39, C-D53)
+    /// The rows `what.rows` of the patches `at` (list positions) as the outputs, samples and
+    /// checkpoints read them (C-D40), without a host copy of the fields: `visit` gets the
+    /// patches a piece of [`PIECE_PATCHES`] at a time, in the order of `at`, every patch from
+    /// the device that owns it. With `what.current` M of every patch is brought to the present
+    /// state first, and the table nodes of the bodies at that state are returned in table order
+    /// with ℓ_w.
+    fn pieces(
+        &mut self,
+        what: Read<'_>,
+        at: &[usize],
+        visit: &mut dyn FnMut(&Piece<'_>) -> Result<(), SimError>,
+    ) -> Result<Option<(Vec<NodeValues>, usize)>, SimError> {
+        if what.current {
+            comp_devices::current(&mut dyns(&mut self.devs), &self.links)?;
+        }
+        let layout = self.layout.clone();
+        // ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
+        // the table nodes at the present state, from their owners
+        let mut nodes = None;
+        if what.current {
+            let mut fresh: Vec<Vec<(u32, NodeValues)>> = Vec::with_capacity(self.devs.len());
+            let mut table = None;
+            for d in self.devs.iter_mut() {
+                on_pool!(d, p => {
+                    let CompDevice { ex, f, ms, hook } = &mut p.dev;
+                    match &mut hook.1 {
+                        Some(w) => {
+                            let (_, own) = w.state_own(ex, f, ms)?;
+                            // M of the masked cells as the macroscopic pass of the other cells of
+                            // ℓ_w gives it: u = kick(w) with the level's force (force.md 2.3)
+                            let force = *ms.force(w.level());
+                            w.refresh_nodes(&own, &force);
+                            fresh.push(w.fresh().to_vec());
+                            table = Some((w.nodes(), w.level()));
+                        }
+                        None => fresh.push(Vec::new()),
+                    }
+                });
+            }
+            if let Some((n, level)) = table {
+                let parts: Vec<&[(u32, NodeValues)]> = fresh.iter().map(|v| &v[..]).collect();
+                nodes = Some((join_fresh(n, &parts)?, level));
+            }
+        }
+        let bodies = what.walls && on_pool!(&self.devs[0], p => p.dev.hook.1.is_some());
+        // ==================== compressible pool walls: end
+        // the kernel tables of the devices and their slots back to list positions
+        let mut tables: Vec<Vec<i64>> = Vec::new();
+        let mut back: Vec<Vec<i64>> = Vec::new();
+        if what.neighbours {
+            for (o, d) in self.devs.iter_mut().enumerate() {
+                let t = on_pool!(d, p => {
+                    let ex = &mut p.dev.ex;
+                    let slots = ex.hwm(PoolKind::Slots)?;
+                    ex.get_table(Table::Nbr, 0, slots * NBR as u64)?
+                });
+                let mut b = vec![-1i64; t.len() / NBR];
+                for (k, &s) in layout.slot[o].iter().enumerate() {
+                    if s != u64::MAX
+                        && let Some(e) = b.get_mut(s as usize)
+                    {
+                        *e = k as i64;
+                    }
+                }
+                tables.push(t);
+                back.push(b);
+            }
+        }
+        let mut host = CompStepFields::new_aa(at.len().min(PIECE_PATCHES) as u64);
+        for chunk in at.chunks(PIECE_PATCHES) {
+            let n = chunk.len();
+            let mut pos: Vec<usize> = chunk.to_vec();
+            let mut nbr: Vec<i64> = Vec::new();
+            if what.neighbours {
+                let mut local: HashMap<usize, i64> = pos.iter().enumerate().map(|(j, &k)| (k, j as i64)).collect();
+                nbr = vec![-1; n * NBR];
+                for j in 0..n {
+                    let (o, s) = layout.home(pos[j]);
+                    for i in 0..NBR {
+                        let ns = tables[o].get(s as usize * NBR + i).copied().unwrap_or(-1);
+                        if ns < 0 {
+                            continue;
+                        }
+                        let g = back[o].get(ns as usize).copied().unwrap_or(-1);
+                        if g < 0 {
+                            continue;
+                        }
+                        nbr[j * NBR + i] = *local.entry(g as usize).or_insert_with(|| {
+                            pos.push(g as usize);
+                            pos.len() as i64 - 1
+                        });
+                    }
+                }
+            }
+            if host.n_slots() < pos.len() as u64 {
+                host.grow(pos.len() as u64);
+            }
+            let mut marks = bodies.then(|| Marks::new(pos.len()));
+            for (o, d) in self.devs.iter_mut().enumerate() {
+                let (mut from, mut to) = (Vec::new(), Vec::new());
+                for (j, &k) in pos.iter().enumerate() {
+                    if usize::from(layout.owner[k]) == o {
+                        from.push(layout.slot[o][k]);
+                        to.push(j as u64);
+                    }
+                }
+                if from.is_empty() {
+                    continue;
+                }
+                on_pool!(d, p => {
+                    let CompDevice { ex, f, ms, hook } = &mut p.dev;
+                    let packed = ex.comp_gather(f, what.rows, &from)?;
+                    host.put_rows(what.rows, &to, &packed)?;
+                    drop(packed);
+                    // ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
+                    if let (Some(m), Some(w)) = (&mut marks, &hook.1) {
+                        // the masked cells of the piece's own patches from the present state
+                        let own: Vec<usize> = (0..from.len()).filter(|&i| (to[i] as usize) < n).collect();
+                        let masked: Vec<usize> = own.iter().copied().filter(|&i| w.masked(from[i] as usize)).collect();
+                        if !masked.is_empty() {
+                            let slots: Vec<u64> = masked.iter().map(|&i| from[i]).collect();
+                            let there: Vec<u64> = masked.iter().map(|&i| to[i]).collect();
+                            let packed = ex.comp_gather(f, &MASKED_ROWS, &slots)?;
+                            host.put_rows(&MASKED_ROWS, &there, &packed)?;
+                            let force = *ms.force(w.level());
+                            for (&s, &t) in slots.iter().zip(&there) {
+                                w.refresh_slot(s as usize, &mut host, t as usize, &force);
+                            }
+                        }
+                        for i in own {
+                            m.take(w.marks_ref(), from[i] as usize, to[i] as usize);
+                        }
+                    }
+                    // ==================== compressible pool walls: end
+                });
+            }
+            visit(&Piece {
+                layout: &layout,
+                at: &pos,
+                n,
+                host: &host,
+                nbr: &nbr,
+                marks: marks.as_ref(),
+            })?;
+        }
+        Ok(nodes)
+    }
+
+    /// The list positions of the real patches; with `boxed` without the level-0 patches of the
+    /// boundary layer.
+    fn real_positions(&self, boxed: bool) -> Vec<usize> {
+        let (layout, geo) = (&self.layout, &self.geo);
+        layout
+            .with_role(REAL)
+            .filter(|&k| !(boxed && layout.level[k] == 0 && !geo.in_box(layout.key[k])))
+            .collect()
+    }
+    // ==================== pieces of the patch list: end
+
+    /// The state of the box cells of level 0 after an even number of steps, in the order of
+    /// the cells `x + n_x (y + n_y z)`: raw F, A, E (the comparison with the single level,
+    /// spec 18.8 P1). Refuses an odd step (AA swapped layout) and a refined grid.
+    pub fn level0_state(&mut self) -> Result<(Vec<u64>, Vec<f64>, Vec<i64>), SimError> {
+        if self.step % 2 == 1 || self.levels() != 1 {
+            return Err(SimError::Invalid("level0_state: an even step on one level only".into()));
+        }
+        let geo = self.geo;
+        self.apply_commands()?;
+        let n = geo.n;
+        let cells = n[0] * n[1] * n[2];
+        let (mut f, mut a, mut e) = (vec![0u64; cells * Q], vec![0.0; cells], vec![0i64; cells]);
+        let at = self.real_positions(true);
+        self.pieces(Read::current(&[CompRows::F(0), CompRows::A, CompRows::E]), &at, &mut |p| {
+            let host = p.host;
+            for s in 0..p.n {
+                let c0 = Geo::coords(0, p.layout.key[p.at[s]]);
+                for c in 0..PATCH_CELLS {
+                    let x: [usize; 3] = std::array::from_fn(|ax| {
+                        (i64::from(c0[ax]) * PATCH_N - geo.pad[ax] + ((c >> (2 * ax)) & 3) as i64) as usize
+                    });
+                    let i = x[0] + n[0] * (x[1] + n[1] * x[2]);
+                    for q in 0..Q {
+                        f[i * Q + q] = host.f[0][(s * Q + q) * PATCH_CELLS + c];
+                    }
+                    a[i] = host.comp.a[s * PATCH_CELLS + c];
+                    e[i] = host.comp.e[s * PATCH_CELLS + c];
+                }
+            }
+            Ok(())
+        })?;
+        Ok((f, a, e))
+    }
+
+    /// The raw state of every real patch at an even step (every level at parity 0), sorted by
+    /// level and Morton key: F, A, E and the energy remainders (spec 18.8 P3, P4 compare runs
+    /// with it; the slots a patch has and the devices do not enter).
+    pub fn patch_states(&mut self) -> Result<Vec<PatchState>, SimError> {
+        if self.step % 2 == 1 {
+            return Err(SimError::Invalid("patch_states: an even step only".into()));
+        }
+        self.apply_commands()?;
+        let at = self.real_positions(true);
+        let mut out = Vec::with_capacity(at.len());
+        self.pieces(Read::current(&[CompRows::F(0), CompRows::State]), &at, &mut |p| {
+            let host = p.host;
+            for s in 0..p.n {
+                let k = p.at[s];
+                let cells = s * PATCH_CELLS..(s + 1) * PATCH_CELLS;
+                out.push(PatchState {
+                    level: p.layout.level[k],
+                    key: p.layout.key[k],
+                    f: host.f[0][s * Q * PATCH_CELLS..(s + 1) * Q * PATCH_CELLS].to_vec(),
+                    a: host.comp.a[cells.clone()].iter().map(|v| v.to_bits()).collect(),
+                    e: host.comp.e[cells.clone()].to_vec(),
+                    r: host.comp.r[cells].to_vec(),
+                });
+            }
+            Ok(())
+        })?;
+        out.sort_by_key(|p| (p.level, p.key));
+        Ok(out)
+    }
+
+    /// Mass, momentum and total energy of the real fluid cells of every level in level-0 cell
+    /// volumes (spec 18.6), with the temperature range and the largest Mach number.
+    pub fn sample(&mut self) -> Result<CompSample, SimError> {
+        let (gamma, finest, step, time) = (self.units.gamma, u32::from(self.setup.finest), self.step, self.time());
+        self.apply_commands()?;
+        // the velocity at the time of the step (docs/spec/force.md 3.1)
+        let tvs = self.time_velocities();
+        let mut mass = CompensatedSum::default();
+        let mut momentum = [CompensatedSum::default(); 3];
+        let mut energy: i128 = 0;
+        let mut s = CompSample {
+            step,
+            time,
+            theta_min: f64::INFINITY,
+            theta_max: f64::NEG_INFINITY,
+            finite: true,
+            ..CompSample::default()
+        };
+        let at = self.real_positions(false);
+        let rows = [CompRows::M, CompRows::Flags, CompRows::E, CompRows::R];
+        // the masked cells of the bodies take M from the present state (the macroscopic pass
+        // skips them)
+        let what = Read { walls: true, ..Read::current(&rows) };
+        let nodes = self.pieces(what, &at, &mut |p| {
+            let host = p.host;
+            for slot in 0..p.n {
+                let k = p.at[slot];
+                let l = u32::from(p.layout.level[k]);
+                let vol = (-3.0 * f64::from(l)).exp2();
+                let n_l = 1i128 << (3 * (finest - l));
+                let tv = &tvs[(l as usize).min(tvs.len() - 1)];
+                let origin = Geo::coords(p.layout.level[k], p.layout.key[k]).map(|v| v as i32);
+                for c in 0..PATCH_CELLS {
+                    let i = slot * PATCH_CELLS + c;
+                    if host.comp.flags[i] != 0 {
+                        continue;
+                    }
+                    let m = |row: usize| host.comp.m[(slot * M_ROWS + row) * PATCH_CELLS + c];
+                    let (drho, u, theta) = (m(0), tv.at_cell(origin, c as u32, [m(1), m(2), m(3)]), m(COMP_M_THETA));
+                    let rho = 1.0 + drho;
+                    if !(rho > 0.0 && theta > 0.0 && rho.is_finite() && theta.is_finite()) || u.iter().any(|v| !v.is_finite()) {
+                        s.finite = false;
+                        continue;
+                    }
+                    mass.add(vol * drho);
+                    for a in 0..3 {
+                        momentum[a].add(vol * rho * u[a]);
+                    }
+                    s.theta_min = s.theta_min.min(theta);
+                    s.theta_max = s.theta_max.max(theta);
+                    let speed = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+                    s.mach_max = s.mach_max.max(speed / (gamma * theta / 3.0).sqrt());
+                    let e = host.comp.e[i];
+                    if e == ENERGY_NONE {
+                        s.cells_without_energy += 1;
+                    } else {
+                        energy += i128::from(e) * n_l + i128::from(host.comp.r[i]);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+        // the table nodes with their fluid volumes; their stored energies are V E
+        if let Some((nodes, level)) = &nodes {
+            let ns = node_sums(nodes, *level, finest as usize, gamma);
+            for (dm, dj) in &ns.terms {
+                mass.add(*dm);
+                for a in 0..3 {
+                    momentum[a].add(dj[a]);
+                }
+            }
+            energy += ns.energy;
+            s.cells_without_energy += ns.without_energy;
+            s.theta_min = s.theta_min.min(ns.theta_min);
+            s.theta_max = s.theta_max.max(ns.theta_max);
+            s.mach_max = s.mach_max.max(ns.mach_max);
+            s.finite &= ns.finite;
+        }
+        // ==================== compressible pool walls: end
+        s.mass = mass.value();
+        s.momentum = momentum.map(|m| m.value());
+        let n0 = (3.0 * f64::from(finest)).exp2();
+        s.energy = energy as f64 / n0 * (-ENERGY_FRAC as f64).exp2();
+        Ok(s)
+    }
+
+    /// The exact total energy `sum ((E + h) N_l + r)` of the real fluid cells (`amr_pool.md`
+    /// 14.5, 13.8), `h = KE(rho, pend(w)) - KE(rho, w)` the level difference of the force the
+    /// stored distributions carry (`docs/spec/force.md` 2.3, 0 without one): the regrids keep
+    /// it with a body force. `None` while a cell has none, or while the distributions carry a
+    /// force and level 0 holds the swapped layout of an odd step (AA, 14.16).
+    pub fn energy_units(&mut self) -> Result<Option<i128>, SimError> {
+        let finest = u32::from(self.setup.finest);
+        self.apply_commands()?;
+        // ==================== regrid E + h: begin (docs/spec/force.md 3)
+        let params: Vec<CompParams> =
+            on_pool!(&self.devs[0], p => (0..p.dev.ms.derived().n_levels()).map(|l| *p.dev.ms.params(l)).collect());
+        let debt = params.iter().any(|p| p.force.prev != Force::NONE);
+        if debt && self.parities().iter().any(|&p| p != 0) {
+            return Ok(None);
+        }
+        let slots = if self.int_arithmetic() {
+            Storage::Fx64 { frac: INT_BITS as u8 }
+        } else {
+            self.storage
+        };
+        // ==================== regrid E + h: end
+        let mut rows = vec![CompRows::Flags, CompRows::E, CompRows::R];
+        if debt {
+            rows.push(CompRows::F(0));
+        }
+        let at = self.real_positions(false);
+        let mut sum = 0i128;
+        // a cell without energy: the sum is none
+        let mut none = false;
+        let (mut bits, mut f) = ([0u64; Q], [0.0f64; Q]);
+        let nodes = self.pieces(Read::current(&rows), &at, &mut |p| {
+            if none {
+                return Ok(());
+            }
+            let host = p.host;
+            for slot in 0..p.n {
+                let k = p.at[slot];
+                let l = usize::from(p.layout.level[k]);
+                let n_l = 1i128 << (3 * (finest - u32::from(p.layout.level[k])));
+                let origin = Geo::coords(p.layout.level[k], p.layout.key[k]).map(|v| v as i32);
+                for c in 0..PATCH_CELLS {
+                    let i = slot * PATCH_CELLS + c;
+                    if host.comp.flags[i] != 0 {
+                        continue;
+                    }
+                    if host.comp.e[i] == ENERGY_NONE {
+                        none = true;
+                        return Ok(());
+                    }
+                    // ==================== regrid E + h: begin (docs/spec/force.md 3)
+                    let mut h = 0i64;
+                    if debt {
+                        // F at parity 0, the cell centre in the frame of the pool tree (force.md 5.2)
+                        let prm = &params[l.min(params.len() - 1)];
+                        for (q, b) in bits.iter_mut().enumerate() {
+                            *b = host.f[0][(slot * Q + q) * PATCH_CELLS + c];
+                        }
+                        cell::decode(slots, &bits, &mut f)?;
+                        let x = prm.force.centre(origin, c as u32);
+                        h = comp::level::level_debt(prm, &f, &x)?;
+                        if h == ENERGY_NONE {
+                            none = true;
+                            return Ok(());
+                        }
+                    }
+                    // ==================== regrid E + h: end
+                    sum += (i128::from(host.comp.e[i]) + i128::from(h)) * n_l + i128::from(host.comp.r[i]);
+                }
+            }
+            Ok(())
+        })?;
+        if none {
+            return Ok(None);
+        }
+        // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+        // `sum V E N_ℓw` of the table nodes (no regrid moves them: their h stays and is left out)
+        if let Some((nodes, level)) = &nodes {
+            let n_l = 1i128 << (3 * (finest as usize - level));
+            for node in nodes {
+                if node.e == ENERGY_NONE {
+                    return Ok(None);
+                }
+                sum += i128::from(node.e) * n_l;
+            }
+        }
+        // ==================== compressible pool walls: end
+        Ok(Some(sum))
+    }
+
+    // ==================== output velocity V: begin (docs/spec/force.md 3.1)
+    /// What turns the velocity of M of each level into the velocity at the time of the step:
+    /// the levels' force steps, which the macroscopic passes of [`Self::pieces`] take (call
+    /// after [`Self::apply_commands`]).
+    fn time_velocities(&self) -> Vec<TimeVelocity> {
+        on_pool!(&self.devs[0], p => (0..p.dev.ms.derived().n_levels()).map(|l| TimeVelocity::new(p.dev.ms.force(l))).collect())
+    }
+    // ==================== output velocity V: end
+
+    /// The output values of the real patches of every level in SI units (spec 18.6), with the
+    /// velocities at the time of the step (`docs/spec/force.md` 3.1). With `slice` (its plane
+    /// and its drawing options) only the patches the plot of the slice needs and only the
+    /// fields of `fields` (C-D53, C-D76: the image is the one of every patch); without the
+    /// options every patch the plane cuts.
+    fn outputs(&mut self, config: &Config, fields: &[Field], slice: Option<(Plane, Option<&lbm_io::SliceOptions>)>) -> Result<Outputs, SimError> {
+        let plane = slice.map(|s| s.0);
+        let (u, geo, dx0, min) = (self.units, self.geo, self.dx0, self.min);
+        self.apply_commands()?;
+        // the velocity at the time of the step (docs/spec/force.md 3.1)
+        let tvs = self.time_velocities();
+        let tv_of = |l: usize| tvs[l.min(tvs.len() - 1)];
+        let positions = tvs.iter().any(|t| t.needs_position());
+        let layout = self.layout.clone();
+        let mut real: Vec<usize> = layout.with_role(REAL).collect();
+        let mut patches = Vec::with_capacity(real.len());
+        let mut hidden = Vec::with_capacity(real.len());
+        for &k in &real {
+            let l = i32::from(layout.level[k]);
+            let dx = dx0 * (-f64::from(l)).exp2();
+            let c = Geo::coords(l as u8, layout.key[k]);
+            patches.push(PatchGeom {
+                origin: [0, 1, 2].map(|a| min[a] + f64::from(c[a]) * PATCH_N as f64 * dx - geo.pad[a] as f64 * dx0),
+                dx,
+                level: l as u8,
+            });
+            hidden.push(l == 0 && !geo.in_box(layout.key[k]));
+        }
+        if let Some((plane, options)) = slice {
+            // ==================== slice view: begin (amr_pool.md 14.46, C-D76)
+            // the patches the plot shows (its window), not every patch the plane cuts; a plot
+            // that shows none is drawn from the plane's patches as before (an empty canvas)
+            let set = PatchSet::new(&patches).with_hidden(&hidden);
+            let mut on = match options {
+                Some(o) => lbm_io::slice::patches_in_view(&set, plane, o)?,
+                None => Vec::new(),
+            };
+            if on.is_empty() {
+                on = lbm_io::slice::patches_on_plane(&set, plane)?;
+            }
+            // ==================== slice view: end
+            real = on.iter().map(|&j| real[j]).collect();
+            patches = on.iter().map(|&j| patches[j]).collect();
+            hidden = vec![false; real.len()];
+        }
+        let np = real.len();
+        let len = np * PATCH_CELLS;
+        // a slice computes the fields it draws
+        let asked = |any: &[Field]| plane.is_none() || fields.iter().any(|f| any.contains(f));
+        let sized = |asked: bool, per_cell: usize| vec![0.0; if asked { per_cell * len } else { 0 }];
+        let mut flags = vec![FLAG_INACTIVE; len];
+        let mut density = sized(asked(&[Field::Density]), 1);
+        let mut pressure = sized(asked(&[Field::Pressure]), 1);
+        let mut temperature = sized(asked(&[Field::Temperature]), 1);
+        let mut mach = sized(plane.is_none(), 1);
+        let mut velocity = sized(asked(&[Field::Velocity, Field::VelocityX, Field::VelocityY, Field::VelocityZ]), 3);
+        let mut speed = sized(asked(&[Field::VelocityMagnitude]), 1);
+        let vs = u.velocity_scale();
+        let wanted = wanted_of(fields);
+        let mut derived = LevelFields::new(np, wanted);
+        let reference: Option<RefParams> = match &config.compressible {
+            Some(cc) if wanted.any() => Some(reference_params(config, cc, &u)),
+            _ => None,
+        };
+        let what = Read {
+            rows: &[CompRows::M, CompRows::Flags],
+            current: true,
+            walls: true,
+            neighbours: reference.is_some(),
+        };
+        // patches of `real` the pieces before this one held
+        let mut done = 0usize;
+        self.pieces(what, &real, &mut |p| {
+            let host = p.host;
+            let m_of = |slot: usize, row: usize, c: usize| host.comp.m[(slot * M_ROWS + row) * PATCH_CELLS + c];
+            // the origins of the slots for a force with a position part (the neighbours' included)
+            let origin_of = |slot: usize| -> [i32; 3] {
+                if !positions {
+                    return [0; 3];
+                }
+                match p.at.get(slot) {
+                    Some(&k) => Geo::coords(p.layout.level[k], p.layout.key[k]).map(|v| v as i32),
+                    None => [0; 3],
+                }
+            };
+            let v_of = |l: usize, slot: usize, c: usize| -> [f64; 3] {
+                tv_of(l).at_cell(origin_of(slot), c as u32, [m_of(slot, 1, c), m_of(slot, 2, c), m_of(slot, 3, c)])
+            };
+            // the neighbour of cell `c` of `slot` (level `l`) one cell along `d` (-1 or +1) on axis `a`
+            let neighbour = |l: usize, slot: usize, c: usize, a: usize, d: i64| -> Neighbor<f64> {
+                let mut x = [(c & 3) as i64, ((c >> 2) & 3) as i64, (c >> 4) as i64];
+                x[a] += d;
+                let mut off = [1usize; 3];
+                let mut s = slot;
+                if x[a] < 0 || x[a] >= PATCH_N {
+                    off[a] = if x[a] < 0 { 0 } else { 2 };
+                    let k = off[0] + 3 * off[1] + 9 * off[2];
+                    let ns = p.nbr.get(slot * NBR + k).copied().unwrap_or(-1);
+                    if ns < 0 {
+                        return Neighbor::Missing;
+                    }
+                    s = ns as usize;
+                    x[a] = x[a].rem_euclid(PATCH_N);
+                }
+                let cn = (x[0] + 4 * x[1] + 16 * x[2]) as usize;
+                if host.comp.flags.get(s * PATCH_CELLS + cn).copied().unwrap_or(FLAG_INACTIVE) != 0 {
+                    return Neighbor::Missing;
+                }
+                Neighbor::Fluid {
+                    drho: m_of(s, 0, cn),
+                    u: v_of(l, s, cn),
+                }
+            };
+            for slot in 0..p.n {
+                let j = done + slot;
+                if hidden[j] {
+                    continue;
+                }
+                let l = i32::from(p.layout.level[p.at[slot]]);
+                let (dx, dt) = (dx0 * (-f64::from(l)).exp2(), u.dt0 * (-f64::from(l)).exp2());
+                for c in 0..PATCH_CELLS {
+                    // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+                    // cells without fluid are solid; a first table node's cell shows the node
+                    if host.comp.flags[slot * PATCH_CELLS + c] != 0 {
+                        match p.marks.map_or(WallCell::None, |m| m.kind(slot, c)) {
+                            WallCell::Solid => {
+                                flags[j * PATCH_CELLS + c] = 1;
+                                continue;
+                            }
+                            WallCell::First => {}
+                            WallCell::None => continue,
+                        }
+                    }
+                    // ==================== compressible pool walls: end
+                    let i = j * PATCH_CELLS + c;
+                    flags[i] = FLAG_FLUID;
+                    let (drho, uu, theta) = (m_of(slot, 0, c), v_of(l as usize, slot, c), m_of(slot, COMP_M_THETA, c));
+                    let rho = 1.0 + drho;
+                    if !density.is_empty() {
+                        density[i] = u.density * rho;
+                    }
+                    if !pressure.is_empty() {
+                        pressure[i] = u.pressure_to_pa(rho * theta / 3.0);
+                    }
+                    if !temperature.is_empty() {
+                        temperature[i] = u.temperature_of(theta);
+                    }
+                    let mut s2 = 0.0;
+                    for a in 0..3 {
+                        if !velocity.is_empty() {
+                            velocity[(j * 3 + a) * PATCH_CELLS + c] = uu[a] * vs;
+                        }
+                        s2 += uu[a] * uu[a];
+                    }
+                    if !speed.is_empty() {
+                        speed[i] = s2.sqrt() * vs;
+                    }
+                    if !mach.is_empty() {
+                        mach[i] = s2.sqrt() / (u.gamma * theta / 3.0).sqrt();
+                    }
+                    if let Some(par) = &reference {
+                        let minus: [Neighbor<f64>; 3] = std::array::from_fn(|a| neighbour(l as usize, slot, c, a, -1));
+                        let plus: [Neighbor<f64>; 3] = std::array::from_fn(|a| neighbour(l as usize, slot, c, a, 1));
+                        let g = velocity_gradient(&uu, &minus, &plus);
+                        derived.set(j, c, &cell_fields(&g, theta, par).to_si(dx, dt));
+                    }
+                }
+            }
+            done += p.n;
+            Ok(())
+        })?;
+        Ok(Outputs {
+            patches,
+            hidden,
+            flags,
+            density,
+            pressure,
+            temperature,
+            mach,
+            velocity,
+            speed,
+            derived,
+        })
+    }
+
+    pub fn write_volume(&mut self, config: &Config, path: &Path) -> Result<Vec<Field>, SimError> {
+        let out = self.outputs(config, &config.output.vtk.fields, None)?;
+        volume_of(&out, config, path, self.time(), self.step)
+    }
+
+    pub fn render_slice(&mut self, slice: &SliceConfig, config: &Config) -> Result<SliceImage, SimError> {
+        let out = self.outputs(config, &[slice.field], Some((slice.plane(), Some(&slice.options(None)))))?;
+        slice_of(&out, slice, self.time(), self.step)
+    }
+
+    // ==================== slice view: begin (amr_pool.md 14.46, C-D76)
+    /// [`Self::render_slice`] from every patch the plane cuts, whatever the window shows (the
+    /// way before C-D76): the image `render_slice` must give. A check, not for runs.
+    pub fn render_slice_whole(&mut self, slice: &SliceConfig, config: &Config) -> Result<SliceImage, SimError> {
+        let out = self.outputs(config, &[slice.field], Some((slice.plane(), None)))?;
+        slice_of(&out, slice, self.time(), self.step)
+    }
+
+    /// The patches of the plot of `slice` and those its plane cuts (C-D76).
+    pub fn slice_patches(&mut self, slice: &SliceConfig, config: &Config) -> Result<(usize, usize), SimError> {
+        let view = self.outputs(config, &[Field::Level], Some((slice.plane(), Some(&slice.options(None)))))?;
+        let whole = self.outputs(config, &[Field::Level], Some((slice.plane(), None)))?;
+        Ok((view.patches.len(), whole.patches.len()))
+    }
+    // ==================== slice view: end
+
+    // ------------------------------------------------------------------ regrids
+
+    /// The regrid interval in level-0 steps (spec 18.4, P-D3): the first entry of
+    /// `amr.regrid_interval`, doubled when odd; 0 for none.
+    pub fn regrid_interval(config: &Config) -> u64 {
+        let i = config.amr.regrid_interval.first().copied().unwrap_or(0);
+        if i % 2 == 1 { 2 * i } else { i }
+    }
+
+    /// The indicator settings of `config` (spec 18.5).
+    fn indicator_params(&self, config: &Config) -> IndicatorParams {
+        let eps = config.compressible.as_ref().map_or(0.0, |c| c.amr.acoustic_threshold);
+        let cells_per_wave = config.compressible.as_ref().map_or(16.0, |c| c.amr.cells_per_wave);
+        // the free stream the ramp brings the fluid to
+        let goal = self.commands.target_velocity();
+        let speed = goal.iter().map(|v| v * v).sum::<f64>().sqrt();
+        IndicatorParams {
+            amp_min: IndicatorParams::amp_for(eps, 1.0, speed),
+            cells_per_wave,
+            comp: self.setup.params[0],
+        }
+    }
+
+    /// The search settings of `config` (spec 18.5).
+    fn plan_config(&self, config: &Config) -> Result<PlanConfig, SimError> {
+        let budget = config.cell_limit(POOL_BYTES_PER_CELL).ok_or_else(|| {
+            SimError::Invalid("the compressible run with refinement needs amr.max_cells or amr.memory_gb (spec 18.5)".into())
+        })?;
+        // ==================== placement: begin (amr_pool.md 14.39, C-D50)
+        // the pools bound the budget of the user: what they hold beside the slots the devices
+        // held beyond their own patches at the last placement
+        let budget = self.rule.total().map_or(budget, |slots| {
+            let over: u64 = self.rule.overhead.iter().sum();
+            budget.min(slots.saturating_sub(over).saturating_mul(PATCH_CELLS as u64))
+        });
+        // ==================== placement: end
+        let tuning = lbm_mesh::regrid::Tuning::from_quality(config.amr.quality);
+        let decide = DecideOptions {
+            max_level: self.setup.finest,
+            min_level: 1,
+            buffer: config.amr.buffer_width.min(254) as u8,
+            // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+            locked: self.setup.has_open() || self.setup.walls.is_some(),
+            // ==================== compressible pool walls: end
+        };
+        let mut cfg = PlanConfig::new(decide, budget);
+        cfg.target_fraction = tuning.target_fraction;
+        cfg.coarsen_ratio = tuning.coarsen_ratio;
+        // ==================== light grid: begin (amr_pool.md 14.41, C-D67)
+        // the least flow followed: a velocity change of `flow_threshold` U∞ across one cell is
+        // η_u = flow_threshold U∞ / c_s (12.1, c_s = 1/√3); the budget bounds it from above
+        cfg.refine_floor = flow_floor(config, &self.commands.target_velocity());
+        // ==================== light grid: end
+        Ok(cfg)
+    }
+
+    /// The indicator of every patch of the list (C-D41 3): each patch's from the device that
+    /// owns it, computed there (14.39, C-D53: a device's indicator gives the patches it holds,
+    /// the bits of one device for those it owns).
+    fn indicator_values(&mut self, d: &Derived, ind: &IndicatorParams) -> Result<Vec<PatchIndicator>, SimError> {
+        if self.devs.len() == 1 {
+            return Ok(on_pool!(&mut self.devs[0], p => p.dev.ex.comp_indicate(&mut p.dev.f, d, ind))?);
+        }
+        let layout = self.layout.clone();
+        let n = layout.len();
+        if n as u64 != d.n_patches() {
+            return Err(SimError::Invalid(format!("the layout has {n} patches, the tree {}", d.n_patches())));
+        }
+        let mut out = vec![plan::no_request(); n];
+        for (o, dev) in self.devs.iter_mut().enumerate() {
+            let v = on_pool!(dev, p => p.dev.ex.comp_indicate(&mut p.dev.f, d, ind))?;
+            if v.len() != n {
+                return Err(SimError::Invalid(format!("device {o} gave the indicator of {} patches of {n}", v.len())));
+            }
+            for k in 0..n {
+                if usize::from(layout.owner[k]) == o {
+                    out[k] = v[k];
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // ==================== placement: begin (amr_pool.md 14.39, C-D51, C-D52)
+    /// The most slots every device holds at once in the regrid of `before` to a tree of
+    /// `listed` patches, after the recut to `to` (C-D52): a rehearsal on the trial tree of
+    /// every device whose pool the old and the new patches together could overfill (`None`
+    /// for the others). `Ok(None)` when a node pool of fixed size does not hold the tree of
+    /// the rounds.
+    fn rehearse(&mut self, before: &Derived, listed: u64, to: Option<&Cuts>) -> Result<Option<Vec<Option<u64>>>, SimError> {
+        let tbox = self.setup.tbox;
+        let np = before.n_patches();
+        let mut peaks = Vec::with_capacity(self.devs.len());
+        for (d, dev) in self.devs.iter_mut().enumerate() {
+            if np.saturating_add(listed) <= self.rule.caps[d] {
+                peaks.push(None);
+                continue;
+            }
+            match on_pool!(dev, p => multi::rehearse(&mut p.dev.ex, &mut p.trial, &tbox, before, to)) {
+                Ok(r) => peaks.push(Some(r.peak)),
+                Err(e) if tree::groups_full(&e).is_some() => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Some(peaks))
+    }
+
+    /// Where the patches of the coming tree `o` go (C-D51): Rule P on the pools and speeds,
+    /// the cuts of its split, and a rehearsal of the regrid's slot rounds with the recut to
+    /// those cuts when they differ from the present ones ([`CompPoolRun::rehearse`], C-D52).
+    /// Every pool is counted less the copies its device holds now; a device whose peak is
+    /// above its pool leaves what it held beyond its own patches free in the next round.
+    /// When no round fits, the present cuts are tried: no patch changes its owner before the
+    /// moves. `before` is the present tree, with the decision's marks on every device;
+    /// `unchanged` says the marks change nothing: the present cuts stay (C-D74).
+    fn place(&mut self, before: &Derived, o: &Outline, unchanged: bool) -> Result<Placed, SimError> {
+        // ==================== kept cuts: begin (amr_pool.md 14.44, C-D74)
+        // marks that change nothing keep the cuts: the patches, the pools and the speeds are
+        // those the present cuts were placed for and they fit. Placed again, a device at its
+        // pool would take what its pool holds less the copies of the present cuts, which the
+        // new cuts change again: the cuts moved a little at every such regrid (14.44), and
+        // with them the walls of every device
+        if unchanged {
+            return Ok(Placed::Fit(self.cuts.clone()));
+        }
+        // ==================== kept cuts: end
+        let nd = self.devs.len();
+        let listed = o.listed();
+        // the open boundaries keep the cuts of level 0 (C-D36)
+        let keep0 = (nd > 1 && self.setup.has_open()).then(|| self.cuts.clone());
+        let mut over = self.rule.overhead.clone();
+        // the slots left free for the copies of the present placement, not measured for this one
+        let mut prior = over.iter().any(|&v| v > 0);
+        let mut lack = 1u64;
+        let mut at: Option<(usize, u64)> = None;
+        // whether the present cuts were rehearsed
+        let mut present = false;
+        let mut round = 0;
+        while round < PLACE_ROUNDS {
+            let caps = self.rule.caps_less(&over);
+            let level0 = keep0.as_ref().map_or(Level0::Free, Level0::Kept);
+            let Some(sp) = rule_p(o, &caps, &self.rule.speed, level0, self.rule.fine_by_pools)? else {
+                if prior {
+                    over.iter_mut().for_each(|v| *v = 0);
+                    prior = false;
+                    continue;
+                }
+                let have = caps.iter().fold(0u64, |a, &c| a.saturating_add(c));
+                lack = lack.max(listed.saturating_sub(have));
+                break;
+            };
+            prior = false;
+            round += 1;
+            let cuts = sp.cuts;
+            let to = (cuts != self.cuts).then_some(&cuts);
+            if to.is_none() {
+                present = true;
+            }
+            let Some(peaks) = self.rehearse(before, listed, to)? else {
+                return Ok(Placed::Short { lack, at });
+            };
+            let mut more = 0u64;
+            let mut worst: Option<(usize, u64, u64)> = None;
+            for (d, peak) in peaks.iter().enumerate() {
+                let (Some(peak), cap) = (*peak, self.rule.caps[d]) else {
+                    continue;
+                };
+                if peak > cap {
+                    more += peak - cap;
+                    over[d] = over[d].max(peak.saturating_sub(sp.owned[d]));
+                    if worst.is_none_or(|(_, p, c)| peak - cap > p - c) {
+                        worst = Some((d, peak, cap));
+                    }
+                }
+            }
+            if more == 0 {
+                return Ok(Placed::Fit(cuts));
+            }
+            lack = more;
+            at = worst.map(|(d, p, _)| (d, p));
+        }
+        if !present
+            && let Some(peaks) = self.rehearse(before, listed, None)?
+            && peaks.iter().zip(&self.rule.caps).all(|(p, &cap)| p.is_none_or(|p| p <= cap))
+        {
+            return Ok(Placed::Fit(self.cuts.clone()));
+        }
+        Ok(Placed::Short { lack, at })
+    }
+
+    /// The decision of a regrid whose patches fit the pools, and where they go (C-D51, C-D52):
+    /// the threshold search on device 0 and the same requests and decision on every other
+    /// device (C-D41), the outline of the tree the marks lead to, its placement. When the
+    /// patches do not fit, the cell budget is lowered by what was short (to [`BACK_OFF`] of it
+    /// at most) and the search runs again; after [`BACK_OFFS`] times no request is made and the
+    /// mesh stays as it is, which fits. `values` holds the indicator of every patch of
+    /// `before`; the locks are set.
+    fn decide_and_place(
+        &mut self,
+        before: &Derived,
+        values: &[PatchIndicator],
+        cfg: &PlanConfig,
+        previous: Option<PlanThresholds>,
+    ) -> Result<Decision, SimError> {
+        let tbox = self.setup.tbox;
+        let finest = self.setup.finest;
+        let np = before.n_patches();
+        let mut cfg = *cfg;
+        let mut tried: Option<plan::Plan> = None;
+        let mut short: Option<(usize, u64)> = None;
+        for attempt in 0..=BACK_OFFS {
+            let hold = attempt == BACK_OFFS;
+            let pl = on_pool!(&mut self.devs[0], p => {
+                let ex = &mut p.dev.ex;
+                let mut v = ex.new_values(np)?;
+                ex.write_values(&mut v, 0, values)?;
+                if hold {
+                    let Some(mut pl) = tried.take() else {
+                        return Err(SimError::Invalid("regrid: nothing was planned before the mesh is held".into()));
+                    };
+                    ex.plan_mask(&mut v, 0, np)?;
+                    ex.plan_seed(&v, 0, np, &HOLD)?;
+                    pl.args = HOLD;
+                    pl.decided = tree::decide(ex, before, &cfg.decide)?;
+                    pl.cells_after = pl.cells_before;
+                    let theta = previous.map_or(f64::INFINITY, |t| t.refine);
+                    pl.thresholds = PlanThresholds {
+                        refine: theta,
+                        coarsen: if cfg.coarsen_ratio > 0.0 { theta * cfg.coarsen_ratio } else { 0.0 },
+                        acoustic: pl.thresholds.acoustic,
+                    };
+                    pl
+                } else {
+                    plan::plan(ex, &mut p.trial, &tbox, before, &mut v, &cfg, previous)?
+                }
+            });
+            for (dn, d) in self.devs.iter_mut().enumerate().skip(1) {
+                on_pool!(d, p => {
+                    let ex = &mut p.dev.ex;
+                    let mut v = ex.new_values(np)?;
+                    ex.write_values(&mut v, 0, &pl.values)?;
+                    ex.plan_mask(&mut v, 0, np)?;
+                    ex.plan_seed(&v, 0, np, &pl.args)?;
+                    let decided = tree::decide(ex, before, &cfg.decide)?;
+                    if decided != pl.decided {
+                        return Err(SimError::Invalid(format!(
+                            "regrid: device {dn} decided {decided:?}, device 0 {:?} (amr_pool.md 14.32, C-D41)",
+                            pl.decided
+                        )));
+                    }
+                });
+            }
+            if hold {
+                if !pl.unchanged() {
+                    return Err(SimError::Invalid(format!("regrid: no request was made and the decision is {:?}", pl.decided)));
+                }
+                return Ok(Decision {
+                    plan: pl,
+                    cfg,
+                    to: None,
+                    outline: None,
+                    lowered: attempt,
+                    held: true,
+                    short,
+                });
+            }
+            let outline = on_pool!(&mut self.devs[0], p => outline_on(&p.dev.ex, &mut p.trial, &tbox, finest, true))?;
+            let placed = match &outline {
+                Some((o, _)) => self.place(before, o, pl.unchanged())?,
+                None => Placed::Short { lack: 1, at: None },
+            };
+            match placed {
+                Placed::Fit(cuts) => {
+                    return Ok(Decision {
+                        plan: pl,
+                        cfg,
+                        to: (cuts != self.cuts).then_some(cuts),
+                        outline: outline.map(|(o, _)| o),
+                        lowered: attempt,
+                        held: false,
+                        short,
+                    });
+                }
+                Placed::Short { lack: excess, at } => {
+                    short = at.or(short);
+                    let cells = PATCH_CELLS as u64;
+                    let fewer = pl.cells_after.saturating_sub(excess.saturating_mul(cells)) as f64 / cfg.target_fraction;
+                    cfg.budget_cells = (fewer as u64).min((BACK_OFF * cfg.budget_cells as f64) as u64).max(cells);
+                    tried = Some(pl);
+                }
+            }
+        }
+        Err(SimError::Invalid("regrid: no decision was reached".into()))
+    }
+
+    /// Moves the patches of the present tree to their owners by the cuts `new` (`amr_pool.md`
+    /// 8.7), between the decision and the moves of a regrid: every device takes slots for the
+    /// patches that come to it and for the copies it holds from now on, the rows go from the
+    /// old owners to the new ones a piece at a time (the cell flags with them), the slots no
+    /// longer held are released. With bodies the released slots are left clean (every cell
+    /// fluid, no mask), the copies take their cell flags from their owners and the cells
+    /// inside the bodies are masked on the slots that hold them now (the step checks its
+    /// patches against that mask after the moves). Returns the patches moved.
+    fn recut(&mut self, before: &Derived, new: Cuts) -> Result<u64, SimError> {
+        let np = before.n_patches();
+        let old = self.cuts.clone();
+        for (d, dev) in self.devs.iter_mut().enumerate() {
+            on_pool!(dev, p => {
+                p.dev.ex.set_placement(Placement {
+                    device: d as u32,
+                    cuts: new.clone(),
+                    old: Some(old.clone()),
+                })?;
+                multi::prepare_recut(&mut p.dev.ex, before)?;
+                CompStepDevice::fit(&mut p.dev)?;
+            });
+        }
+        let moved = comp_devices::recut_rows(&mut dyns(&mut self.devs), np, PIECE_PATCHES)?;
+        for (d, dev) in self.devs.iter_mut().enumerate() {
+            on_pool!(dev, p => {
+                p.dev.ex.set_placement(Placement::new(d as u32, new.clone())?)?;
+                multi::finish_recut(&mut p.dev.ex, before)?;
+            });
+        }
+        self.cuts = new;
+        // ==================== compressible pool walls: begin (amr_pool.md 14.36, 14.39)
+        if let Some(w) = &self.setup.walls {
+            for dev in self.devs.iter_mut() {
+                on_pool!(dev, p => {
+                    let CompDevice { ex, f, .. } = &mut p.dev;
+                    // a slot that holds no patch now: no mask and every cell fluid, whatever
+                    // the patch it held left there (the moves may give it to a new patch)
+                    let keep: Vec<u64> = ex.live(PoolKind::Slots)?.iter().map(|&b| if b != 0 { u64::MAX } else { 0 }).collect();
+                    ex.comp_mask_clear(f, &keep)?;
+                });
+            }
+            copy_flags(&mut self.devs, np)?;
+            for dev in self.devs.iter_mut() {
+                on_pool!(dev, p => {
+                    let (bits, cells) = w.interior_mask(&mut p.dev.ex, before)?;
+                    p.dev.ex.comp_mask_or(&mut p.dev.f, &bits, &cells)?;
+                });
+            }
+        }
+        // ==================== compressible pool walls: end
+        Ok(moved)
+    }
+    // ==================== placement: end
+
+    /// One regrid on every device (spec 18.4; `amr_pool.md` 14.32, the order of C-D41; 14.39:
+    /// the placement of the new tree and the recut before the moves).
+    fn regrid_devs(&mut self, ind: &IndicatorParams, cfg: &PlanConfig, previous: Option<PlanThresholds>) -> Result<Regridded, SimError> {
+        let tbox = self.setup.tbox;
+        // ==================== regrid times: begin (amr_pool.md 14.44)
+        self.regrid_stages.clear();
+        let mut clock = Instant::now();
+        macro_rules! stage {
+            ($name:expr) => {{
+                let now = Instant::now();
+                self.regrid_stages.push(($name, (now - clock).as_secs_f64()));
+                clock = now;
+            }};
+        }
+        // ==================== regrid times: end
+        // ==================== load movement: begin (amr_pool.md 14.40)
+        // the plan was of the old patch list; the rows of its windows leave their memory to
+        // the regrid
+        if let Some(t) = &mut self.transit {
+            for lane in &mut t.lanes {
+                lane.release();
+            }
+        }
+        // ==================== load movement: end
+        // ==================== compressible pool walls: begin (amr_pool.md 14.32)
+        // 1. the table nodes' state from their owners
+        let wall_state = self.wall_state()?;
+        // ==================== kept walls: begin (amr_pool.md 14.44, C-D72)
+        // the parts stay through the regrid; what each was split from, to keep it at the end
+        // when the new tree gives the same
+        let mut inputs: Vec<Option<Vec<(u64, u32)>>> = Vec::with_capacity(self.devs.len());
+        if let Some(w) = &self.setup.walls {
+            for d in self.devs.iter_mut() {
+                let i = on_pool!(d, p => {
+                    let CompDevice { ex, ms, hook, .. } = &mut p.dev;
+                    match &mut hook.1 {
+                        Some(dw) => {
+                            dw.regrid_begin(ms)?;
+                            Some(w.split_inputs(ex, ms.derived())?)
+                        }
+                        None => None,
+                    }
+                });
+                inputs.push(i);
+            }
+        }
+        // ==================== kept walls: end
+        stage!("wall state");
+        // ==================== compressible pool walls: end
+        // 2. the start: M of every level and the ghosts, across the devices
+        for d in self.devs.iter_mut() {
+            on_pool!(d, p => if let Some(o) = &mut p.dev.hook.0 {
+                o.regrid_begin(&p.dev.ms)?;
+            });
+        }
+        comp_devices::regrid_begin(&mut dyns(&mut self.devs), &self.links)?;
+        let before = on_pool!(&self.devs[0], p => p.dev.ms.derived().clone());
+        let np = before.n_patches();
+        stage!("begin");
+        // 3. the indicator from the owners
+        let values = self.indicator_values(&before, ind)?;
+        stage!("indicator");
+        // 4. the locks, the same nodes on every device
+        for d in self.devs.iter_mut() {
+            on_pool!(d, p => {
+                if let Some(o) = &p.dev.hook.0 {
+                    o.lock_band(&mut p.dev.ex)?;
+                }
+                // ==================== compressible pool walls: begin (amr_pool.md 14.32)
+                if let Some(w) = &self.setup.walls {
+                    w.lock_region(&mut p.dev.ex, &before)?;
+                }
+                // ==================== compressible pool walls: end
+            });
+        }
+        stage!("locks");
+        // 5. the search on device 0 and the same decision on every device, with a placement
+        // that fits the pools (C-D51, C-D52); then the patches to their owners of the new tree
+        let dec = self.decide_and_place(&before, &values, cfg, previous)?;
+        drop(values);
+        stage!("decide and place");
+        let recut = match dec.to {
+            Some(new) => Some(self.recut(&before, new)?),
+            None => None,
+        };
+        stage!("recut");
+        // 6. the move sources from their owners, the change, the moves, the level structure
+        for d in self.devs.iter_mut() {
+            on_pool!(d, p => {
+                multi::prepare_moves(&mut p.dev.ex, &before)?;
+                CompStepDevice::fit(&mut p.dev)?;
+                p.dev.ex.save_rows()?;
+            });
+        }
+        comp_devices::move_sources(&mut dyns(&mut self.devs), np)?;
+        stage!("move sources");
+        let mut after: Option<(Derived, Vec<u64>)> = None;
+        for (dn, d) in self.devs.iter_mut().enumerate() {
+            let dd = on_pool!(d, p => {
+                tree::restructure(&mut p.dev.ex)?;
+                let dd = tree::derive(&mut p.dev.ex, &tbox)?;
+                let nodes = p.dev.ex.get_list(List::Patches, 0, dd.n_patches())?;
+                (dd, nodes)
+            });
+            match &after {
+                None => after = Some(dd),
+                Some(a) if *a != dd => {
+                    return Err(SimError::Invalid(format!("regrid: device {dn} derived another patch list than device 0")));
+                }
+                Some(_) => {}
+            }
+        }
+        let (after, _) = after.expect("a device");
+        stage!("restructure");
+        if let Some(o) = &dec.outline
+            && o.ranges != after.ranges
+        {
+            return Err(SimError::Invalid("regrid: the devices derived another patch list than the trial tree the patches were placed on".into()));
+        }
+        let (mut moved, mut fallback) = (0u64, 0u64);
+        for d in self.devs.iter_mut() {
+            on_pool!(d, p => {
+                let CompDevice { ex, f, ms, .. } = &mut p.dev;
+                let m = ms.regrid_move(ex, f, &after, true)?;
+                tree::finish(ex)?;
+                ms.prepare(ex, f, &after)?;
+                moved += m.patches;
+                fallback += m.fallback_cells;
+            });
+        }
+        stage!("move and prepare");
+        self.links = comp_devices::links(&mut dyns(&mut self.devs))?;
+        stage!("links");
+        comp_devices::restrict_all(&mut dyns(&mut self.devs), &self.links)?;
+        stage!("restrict");
+        // 7. the open boundaries kept their patches
+        for d in self.devs.iter_mut() {
+            on_pool!(d, p => if let Some(o) = &mut p.dev.hook.0 {
+                o.regrid_end(&mut p.dev.ex, &p.dev.ms)?;
+            });
+        }
+        stage!("open boundaries");
+        // ==================== compressible pool walls: begin (amr_pool.md 14.32)
+        // 8. the walls: kept when every device's part would be split from the same cuts and
+        // slots (C-D72), else anew on the new tree with the state of 1: the old wall masks
+        // cleared, the open boundaries' kept
+        let mut kept = false;
+        if let Some(w) = &self.setup.walls {
+            // ==================== kept walls: begin (amr_pool.md 14.44, C-D72)
+            let mut same = self.keep_walls && !inputs.is_empty() && inputs.iter().all(Option::is_some);
+            self.walls_why.clear();
+            if same {
+                for (d, old) in self.devs.iter_mut().zip(&inputs) {
+                    let now = on_pool!(d, p => w.split_inputs(&mut p.dev.ex, p.dev.ms.derived()))?;
+                    let old = old.as_deref().unwrap_or(&[]);
+                    let differ = |f: &dyn Fn(&(u64, u32), &(u64, u32)) -> bool| old.iter().zip(&now).filter(|(a, b)| f(a, b)).count() as u64;
+                    let why = if old.len() == now.len() { (differ(&|a, b| a.0 != b.0), differ(&|a, b| a.1 != b.1)) } else { (u64::MAX, u64::MAX) };
+                    same &= why == (0, 0);
+                    self.walls_why.push(why);
+                }
+            }
+            if same {
+                for d in self.devs.iter_mut() {
+                    on_pool!(d, p => {
+                        let CompDevice { ex, f, ms, hook } = &mut p.dev;
+                        if let Some(dw) = &mut hook.1 {
+                            dw.regrid_end(ex, f, ms)?;
+                        }
+                    });
+                }
+                kept = true;
+                self.walls_kept += 1;
+            } else {
+                // ==================== kept walls: end
+                for d in self.devs.iter_mut() {
+                    on_pool!(d, p => {
+                        let CompDevice { ex, f, hook, .. } = &mut p.dev;
+                        hook.1 = None;
+                        let keep: &[u64] = hook.0.as_ref().map_or(&[], |o| o.mask());
+                        ex.comp_mask_clear(f, keep)?;
+                    });
+                }
+                make_walls(w, &mut self.devs, wall_state.as_ref(), &mut self.regrid_stages)?;
+            }
+        }
+        stage!(if kept { "walls kept" } else { "walls (all)" });
+        // ==================== compressible pool walls: end
+        if recut.is_some() {
+            // a copy a device holds since the recut has no rows of its own, and the exchanges
+            // of a step bring F and M only where the passes read them (the wall stages read
+            // A and E of the ring cells in copies, which their own exchange brings after a
+            // step): every copy takes F, E, A and r from its owner, as after a restore
+            // (14.39, C-D51)
+            copy_rows(&mut self.devs, after.n_patches(), &[CompRows::F(0), CompRows::State])?;
+        }
+        stage!("copies");
+        // ==================== regrid times: begin (amr_pool.md 14.44)
+        let _ = clock;
+        // ==================== regrid times: end
+        Ok(Regridded {
+            plan: dec.plan,
+            cfg: dec.cfg,
+            before,
+            after,
+            moved,
+            fallback,
+            recut,
+            lowered: dec.lowered,
+            held: dec.held,
+            short: dec.short,
+            list: dec.outline.map(|o| o.list),
+        })
+    }
+
+    /// One regrid now (spec 18.4); records a line in `record` (`amr_indicator.csv`) when given.
+    /// Returns a line for the log.
+    pub fn regrid(&mut self, config: &Config, record: Option<&Path>) -> Result<String, SimError> {
+        let ind = self.indicator_params(config);
+        let cfg = self.plan_config(config)?;
+        let previous = self.previous;
+        let r = self.regrid_devs(&ind, &cfg, previous)?;
+        // ==================== regrid times: begin (amr_pool.md 14.44)
+        let mut clock = Instant::now();
+        // ==================== regrid times: end
+        self.regrids += 1;
+        self.recuts += u64::from(r.recut.is_some());
+        self.lowered += u64::from(r.lowered > 0);
+        self.held += u64::from(r.held);
+        self.previous = Some(r.plan.thresholds);
+        // where the patches of the new list live: the list is the one the placement read
+        let mut slot = Vec::with_capacity(self.devs.len());
+        for dev in self.devs.iter_mut() {
+            slot.push(on_pool!(dev, p => p.dev.ex.get_list(List::PatchSlots, 0, r.after.n_patches()))?);
+        }
+        self.layout = Arc::new(match r.list {
+            Some(list) => Layout::new(list, &self.cuts, slot)?,
+            None => Layout::of(&mut self.devs, &self.cuts)?,
+        });
+        // ==================== regrid times: begin (amr_pool.md 14.44)
+        let now = Instant::now();
+        self.regrid_stages.push(("layout", (now - clock).as_secs_f64()));
+        clock = now;
+        // ==================== regrid times: end
+        self.real_patches = self.layout.real_patches(&self.geo);
+        self.rule.overhead = self.layout.copies();
+        self.slots = self
+            .devs
+            .iter_mut()
+            .map(|d| on_pool!(d, p => p.dev.ex.capacity(PoolKind::Slots)))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(path) = record {
+            let eps = config.compressible.as_ref().map_or(0.0, |c| c.amr.acoustic_threshold);
+            let goal = self.commands.target_velocity();
+            let speed = goal.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let rec = IndicatorRecord::new(&r.plan, &r.before, &r.cfg, eps, 0.5 * speed * speed, ind.cells_per_wave);
+            plan::append_record(path, &rec, self.regrids, self.step).map_err(SimError::io(path.to_path_buf()))?;
+        }
+        let t = r.plan.thresholds;
+        // ==================== placement: begin (amr_pool.md 14.39)
+        let mut placed = String::new();
+        let short = match r.short {
+            Some((d, peak)) => format!(
+                "; {} would have held {peak} patches at once in its pool of {}",
+                self.kinds[d].name(self.threads),
+                self.rule.caps[d]
+            ),
+            None => String::new(),
+        };
+        if r.held {
+            placed.push_str(&format!(
+                "; the patches did not fit the pools with the cell budget lowered {} times: the mesh stays as it is (C-D52{short})",
+                r.lowered
+            ));
+        } else if r.lowered > 0 {
+            placed.push_str(&format!(
+                "; the cell budget was lowered {} times to {} for the patches to fit the pools (C-D52{short})",
+                r.lowered, r.plan.budget_cells
+            ));
+        }
+        if let Some(n) = r.recut {
+            placed.push_str(&format!("; the cuts moved {n} patches between the devices (C-D51)"));
+        }
+        if self.kinds.len() > 1 || self.rule.fixed.iter().any(|&f| f) {
+            let held = self.held_patches();
+            let each: Vec<String> = self
+                .kinds
+                .iter()
+                .enumerate()
+                .map(|(d, k)| match self.rule.caps[d] {
+                    NO_CAP => format!("{} {}", k.name(self.threads), held[d]),
+                    cap => format!("{} {} of {cap}", k.name(self.threads), held[d]),
+                })
+                .collect();
+            placed.push_str(&format!("; patches held: {}", each.join(", ")));
+        }
+        // ==================== placement: end
+        // ==================== load movement: begin (amr_pool.md 14.40)
+        if let Some(line) = self.plan_transit()? {
+            placed.push_str(&format!("; {line}"));
+        }
+        // ==================== regrid times: begin (amr_pool.md 14.44)
+        self.regrid_stages.push(("record and transit plan", clock.elapsed().as_secs_f64()));
+        // ==================== regrid times: end
+        // ==================== load movement: end
+        Ok(format!(
+            "regrid {} after step {}: real patches per level {:?}, {} refined and {} merged, {} patches moved ({} fallback cells), cells {} -> {} of {} (refine threshold {:.3e}, acoustic {:.3}{}){}",
+            self.regrids,
+            self.step,
+            self.real_patches,
+            r.plan.decided.refined,
+            r.plan.decided.merged,
+            r.moved,
+            r.fallback,
+            r.plan.cells_before,
+            r.plan.cells_after,
+            r.plan.budget_cells,
+            t.refine,
+            t.acoustic,
+            if r.plan.acoustic_reduced {
+                format!(", N_eff {:.1}", t.cells_per_wave(ind.cells_per_wave))
+            } else {
+                String::new()
+            },
+            placed
+        ))
+    }
+
+    // ------------------------------------------------------------------ checkpoints
+
+    fn meta(&self, case: &str, diverged: bool) -> serde_json::Value {
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        json!({
+            "writer": WRITER,
+            "content": POOL_CONTENT_VERSION,
+            "case": case,
+            "layout": "aa",
+            "parities": self.parities(),
+            "storage": storage_json(self.storage),
+            "arithmetic": if self.int_arithmetic() { "int64" } else { "fp64" },
+            "dt0": self.units.dt0,
+            "dt0_bits": bits(self.units.dt0),
+            "theta_bits": bits(self.units.theta),
+            "gamma_bits": bits(self.units.gamma),
+            "cells": self.geo.n,
+            "periodic": self.setup.tbox.periodic,
+            "tree_box": self.setup.tbox.n0,
+            "max_level": self.setup.finest,
+            "regrids": self.regrids,
+            "device": self.device_name(),
+            // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+            "wall_nodes": self.wall_nodes(),
+            // ==================== compressible pool walls: end
+            "diverged": diverged,
+            // the force the stored distributions of each level carry (docs/spec/force.md 3)
+            "force_prev": self.force_prev_json(),
+        })
+    }
+
+    /// The force the stored distributions of every level carry (levels 0 to the finest),
+    /// as checkpoint headers keep it (docs/spec/force.md 3); every device has the same.
+    fn force_prev_json(&self) -> serde_json::Value {
+        let mut out = Vec::new();
+        if let Some(d) = self.devs.first() {
+            on_pool!(d, p => {
+                for l in 0..=p.dev.ms.finest() as usize {
+                    out.push(crate::checkpoint::force_bits(&p.dev.ms.force(l).prev));
+                }
+            });
+        }
+        serde_json::Value::Array(out)
+    }
+
+    /// The whole state into the rows of the patches' owners (`amr_pool.md` 14.16, 14.39). A
+    /// level at parity 1 holds the value of a cell in the slots of the cell's neighbours, and
+    /// what a device wrote there for its own cells after the last exchange (the covered
+    /// cells, the refluxing correction) lies in its copies of other devices' patches: only
+    /// that device reads it. The merge of the pushed values takes exactly the entries a
+    /// device holds for its own cells from its copies to the owners, so the owners' rows are
+    /// those of one device; no step reads them there, and the steps that follow are the
+    /// same. Nothing on one device or with every level at parity 0.
+    fn settle(&mut self) -> Result<(), SimError> {
+        if self.devs.len() < 2 {
+            return Ok(());
+        }
+        let parities = self.parities();
+        for (l, &p) in parities.iter().enumerate() {
+            if p == 1 {
+                comp_devices::exchange(&mut dyns(&mut self.devs), &self.links, Exchange::Push(l))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the present state through `store` (spec 18.7; the sections of every device
+    /// joined, 14.32 C-D42; after an odd step the owners take what their peers hold of their
+    /// patches first, [`CompPoolRun::settle`]).
+    pub fn write_checkpoint(&mut self, store: &CheckpointStore, config: &Config, diverged: bool) -> Result<CheckpointInfo, SimError> {
+        self.settle()?;
+        let snapshot = self.open_snapshot()?;
+        // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+        let wall_state = self.wall_state()?;
+        // ==================== compressible pool walls: end
+        let layout = self.layout.clone();
+        let n = layout.len();
+        let mut patches = Vec::with_capacity(3 * n);
+        for k in 0..n {
+            patches.extend([u64::from(layout.level[k]), layout.key[k], u64::from(layout.role[k])]);
+        }
+        let mut writer = store.begin(self.step, self.time(), self.meta(&config.case.name, diverged))?;
+        writer.write("pool/patches", &patches)?;
+        drop(patches);
+        // every section in list order, a piece of the list at a time from the patches' owners
+        // (14.39, C-D53: no host copy of the fields)
+        let all: Vec<usize> = (0..n).collect();
+        let cells = (n * PATCH_CELLS) as u64;
+        {
+            let mut s = writer.begin("pool/f", Dtype::U64, cells * Q as u64)?;
+            self.pieces(Read::rows(&[CompRows::F(0)]), &all, &mut |p| Ok(s.write(&p.host.f[0][..p.n * Q * PATCH_CELLS])?))?;
+            s.finish()?;
+        }
+        {
+            let mut s = writer.begin("pool/a", Dtype::F64, cells)?;
+            self.pieces(Read::rows(&[CompRows::A]), &all, &mut |p| Ok(s.write(&p.host.comp.a[..p.n * PATCH_CELLS])?))?;
+            s.finish()?;
+        }
+        {
+            let mut s = writer.begin("pool/e", Dtype::I64, cells)?;
+            self.pieces(Read::rows(&[CompRows::E]), &all, &mut |p| Ok(s.write(&p.host.comp.e[..p.n * PATCH_CELLS])?))?;
+            s.finish()?;
+        }
+        {
+            let mut s = writer.begin("pool/r", Dtype::U32, cells)?;
+            self.pieces(Read::rows(&[CompRows::R]), &all, &mut |p| Ok(s.write(&p.host.comp.r[..p.n * PATCH_CELLS])?))?;
+            s.finish()?;
+        }
+        let t: Vec<f64> = self.previous.map(|t| vec![t.refine, t.coarsen, t.acoustic]).unwrap_or_default();
+        writer.write("pool/thresholds", &t)?;
+        // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+        if let Some(w) = &wall_state {
+            writer.write("pool/wall/f", &w.f)?;
+            writer.write("pool/wall/a", &w.a)?;
+            writer.write("pool/wall/e", &w.e)?;
+        }
+        // ==================== compressible pool walls: end
+        if let Some(s) = &snapshot {
+            for (name, values) in snapshot_f64(s) {
+                if !values.is_empty() {
+                    writer.write(&format!("pool/open/{name}"), values)?;
+                }
+            }
+            for (name, values) in snapshot_i64(s) {
+                if !values.is_empty() {
+                    writer.write(&format!("pool/open/{name}"), values)?;
+                }
+            }
+        }
+        writer.write_text("config.toml", &config.to_toml_string()?)?;
+        let keep = if diverged { usize::MAX } else { config.checkpoint.keep as usize };
+        Ok(store.commit(writer, keep)?)
+    }
+
+    /// Replaces the state by the checkpoint at `path` (spec 18.7, P-D6): the tree from its
+    /// leaves on the same devices and pools, placed anew by Rule P (14.39, C-D51), every
+    /// patch's raw slots at its position on every device that holds it, the parities, the open
+    /// boundaries' state, the table nodes and the last thresholds (14.32, C-D42: whatever
+    /// devices wrote the file). The sections are read a piece of the patch list at a time
+    /// (C-D53). A case with another box, faces, gas, time step, storage or finest level is
+    /// refused and the state stays as it was. The devices of the state that is replaced leave
+    /// before the new ones are made, because the memory does not hold both (C-D49): a file
+    /// whose patches are refused after that (another patch list than its leaves give, stored
+    /// values the integer path cannot continue, a grid that does not fit the pools) leaves the
+    /// run without a state.
+    pub fn restore(&mut self, path: &Path) -> Result<(), SimError> {
+        let mismatch = |reason: String| SimError::CheckpointMismatch {
+            path: path.to_path_buf(),
+            reason,
+        };
+        let mut reader = CheckpointReader::open(path)?;
+        let meta = reader.meta().clone();
+        if meta["writer"] != WRITER || meta["content"] != POOL_CONTENT_VERSION {
+            return Err(mismatch(format!(
+                "written by `{}` with content version {}, this build reads {WRITER} version {POOL_CONTENT_VERSION}",
+                meta["writer"], meta["content"]
+            )));
+        }
+        if meta["diverged"] == true {
+            return Err(mismatch(
+                "it holds a state that had diverged; delete the file to continue from the checkpoint before it".into(),
+            ));
+        }
+        let now = self.meta("", false);
+        for (key, what) in [
+            ("layout", "distribution layout"),
+            ("storage", "storage format"),
+            ("dt0_bits", "time step"),
+            ("theta_bits", "reference temperature ratio (compressible.theta)"),
+            ("gamma_bits", "ratio of specific heats"),
+            ("cells", "cells of the box"),
+            ("periodic", "periodic axes"),
+            ("tree_box", "level-0 patches"),
+            ("max_level", "finest level (amr.max_level)"),
+            // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+            ("wall_nodes", "table nodes of the bodies ([[geometry]])"),
+            // ==================== compressible pool walls: end
+        ] {
+            if meta[key] != now[key] {
+                return Err(mismatch(format!("its {what} is {}, the case has {}", meta[key], now[key])));
+            }
+        }
+        let parities: Vec<u8> = meta["parities"]
+            .as_array()
+            .map(|v| v.iter().filter_map(|p| p.as_u64().map(|p| p as u8)).collect())
+            .unwrap_or_default();
+        let patches: Vec<u64> = reader.read_vec("pool/patches")?;
+        if patches.len() % 3 != 0 {
+            return Err(mismatch(format!("`pool/patches` holds {} values", patches.len())));
+        }
+        let n = patches.len() / 3;
+        for (name, per) in [("pool/f", Q * PATCH_CELLS), ("pool/a", PATCH_CELLS), ("pool/e", PATCH_CELLS), ("pool/r", PATCH_CELLS)] {
+            let count = reader.section(name)?.count;
+            if count != (n * per) as u64 {
+                return Err(mismatch(format!("`{name}` holds {count} values, not those of {n} patches")));
+            }
+        }
+        let t: Vec<f64> = reader.read_vec("pool/thresholds")?;
+        // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+        let wall_state = match self.setup.walls {
+            Some(_) => Some(WallState {
+                f: reader.read_vec("pool/wall/f")?,
+                a: reader.read_vec("pool/wall/a")?,
+                e: reader.read_vec("pool/wall/e")?,
+            }),
+            None => None,
+        };
+        if let Some(ws) = &wall_state {
+            let nodes = self.wall_nodes().unwrap_or(0);
+            let want = [nodes * Q, nodes, nodes];
+            let have = [ws.f.len(), ws.a.len(), ws.e.len()];
+            if have != want {
+                return Err(mismatch(format!(
+                    "its table nodes hold {have:?} populations, A and E, the bodies of the configuration {want:?}"
+                )));
+            }
+        }
+        // ==================== compressible pool walls: end
+        // the leaves of every level and the place of every patch in the file
+        let mut leaves: Vec<Vec<u64>> = Vec::new();
+        let mut at: BTreeMap<(u8, u64, u8), usize> = BTreeMap::new();
+        for k in 0..n {
+            let (l, key, role) = (patches[3 * k] as u8, patches[3 * k + 1], patches[3 * k + 2] as u8);
+            if role == REAL {
+                if leaves.len() <= usize::from(l) {
+                    leaves.resize(usize::from(l) + 1, Vec::new());
+                }
+                leaves[usize::from(l)].push(key);
+            }
+            at.insert((l, key, role), k);
+        }
+        drop(patches);
+        if leaves.len() > usize::from(self.setup.finest) + 1 || parities.len() != leaves.len() {
+            return Err(mismatch(format!(
+                "{} levels with parities {parities:?} for the finest level {}",
+                leaves.len(),
+                self.setup.finest
+            )));
+        }
+        for l in &mut leaves {
+            l.sort_unstable();
+        }
+        // ==================== wall band: begin (amr_pool.md 14.36, C-D46)
+        // the positions inside the bodies stay absent
+        let holes = self.setup.walls.as_ref().map_or(&[][..], |w| w.holes());
+        let forest = Forest::from_leaves(self.setup.tbox, &leaves, holes).map_err(|err| mismatch(err.to_string()))?;
+        // ==================== wall band: end
+        drop(leaves);
+        // the open boundaries' state, sized by the present tables
+        let mut snapshot = self.open_snapshot()?;
+        if let Some(s) = &mut snapshot {
+            for (name, values) in snapshot_f64_mut(s) {
+                if !values.is_empty() {
+                    reader.read_into(&format!("pool/open/{name}"), values)?;
+                }
+            }
+            for (name, values) in snapshot_i64_mut(s) {
+                if !values.is_empty() {
+                    reader.read_into(&format!("pool/open/{name}"), values)?;
+                }
+            }
+        }
+        // the force the stored distributions of each level carry (docs/spec/force.md 3): the
+        // header's per level, or the commanded one for a file without them
+        let mut notes = Vec::new();
+        let step = reader.step();
+        let commanded = Force::uniform(self.commands.accel_before(step)?);
+        let mut prevs = Vec::new();
+        for l in 0..=self.setup.finest as usize {
+            let stored = meta.get("force_prev").map(|v| v.get(l));
+            let stored = match stored {
+                Some(None) => return Err(mismatch(format!("its header holds no body force for level {l}"))),
+                Some(Some(v)) => Some(v),
+                None => None,
+            };
+            let want = commanded.at_level(l);
+            prevs.push(crate::checkpoint::checkpoint_force_prev(stored, &want, &format!("level {l}"), &mut notes).map_err(mismatch)?);
+        }
+        let now = Force::uniform(self.commands.accel_of(step)?);
+        // ==================== placement: begin (amr_pool.md 14.39, C-D49, C-D53)
+        // the old devices leave; the new ones on the same pools, placed anew
+        // ==================== load movement: begin (amr_pool.md 14.40)
+        if let Some(t) = &mut self.transit {
+            for lane in &mut t.lanes {
+                lane.release();
+            }
+            t.timed = None;
+        }
+        // ==================== load movement: end
+        self.devs.clear();
+        let (mut raws, outline, _) = load_devs(&self.setup, self.threads, &self.kinds, forest)?;
+        let mut rule = self.rule.clone();
+        size_trees(&mut raws, &rule)?;
+        let cuts = first_cuts(&self.setup, &mut raws, &outline, &rule)?;
+        let (derived, layout) = derive_devs(&self.setup, &mut raws, &cuts, outline)?;
+        rule.overhead = layout.copies();
+        // the list position of every patch of the file
+        if layout.len() != n {
+            return Err(mismatch(format!("it holds {n} patches, the tree of its leaves {}", layout.len())));
+        }
+        let mut order = vec![usize::MAX; n];
+        for k in 0..n {
+            let Some(&j) = at.get(&(layout.level[k], layout.key[k], layout.role[k])) else {
+                return Err(mismatch(format!(
+                    "the rebuilt tree has a patch at level {} key {} that the file does not",
+                    layout.level[k], layout.key[k]
+                )));
+            };
+            order[j] = k;
+        }
+        drop(at);
+        if order.contains(&usize::MAX) {
+            return Err(mismatch("it holds a patch twice".into()));
+        }
+        // every section in the order of the file, a piece at a time
+        let int = self.int_arithmetic();
+        let mut outside = 0u64;
+        {
+            let mut s = reader.stream("pool/f")?;
+            fill_pieces(&mut raws, &layout, &order, &[CompRows::F(0)], &mut |piece, host| {
+                let f = &mut host.f[0][..piece.len() * Q * PATCH_CELLS];
+                s.read(f)?;
+                if int {
+                    // the values written into F between steps (fixedpoint.md 9, spec 17.10)
+                    for (j, &k) in piece.iter().enumerate() {
+                        if layout.role[k] != REAL {
+                            continue;
+                        }
+                        for q in 0..Q {
+                            let limit = r5_limit(q);
+                            let row = &f[(j * Q + q) * PATCH_CELLS..(j * Q + q + 1) * PATCH_CELLS];
+                            outside += row.iter().filter(|&&raw| (raw as i64 as f64 * (-60f64).exp2()).abs() > limit).count() as u64;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            s.finish()?;
+        }
+        if outside > 0 {
+            return Err(mismatch(format!(
+                "{outside} of its stored values are above their R5 limits; the integer path cannot continue it (spec 17.10)"
+            )));
+        }
+        {
+            let mut s = reader.stream("pool/a")?;
+            fill_pieces(&mut raws, &layout, &order, &[CompRows::A], &mut |piece, host| {
+                Ok(s.read(&mut host.comp.a[..piece.len() * PATCH_CELLS])?)
+            })?;
+            s.finish()?;
+        }
+        {
+            let mut s = reader.stream("pool/e")?;
+            fill_pieces(&mut raws, &layout, &order, &[CompRows::E], &mut |piece, host| {
+                Ok(s.read(&mut host.comp.e[..piece.len() * PATCH_CELLS])?)
+            })?;
+            s.finish()?;
+        }
+        {
+            let mut s = reader.stream("pool/r")?;
+            fill_pieces(&mut raws, &layout, &order, &[CompRows::R], &mut |piece, host| {
+                Ok(s.read(&mut host.comp.r[..piece.len() * PATCH_CELLS])?)
+            })?;
+            s.finish()?;
+        }
+        drop(order);
+        let (mut devs, links) = start_devs(&self.setup, raws, &derived, Some(&parities))?;
+        // ==================== placement: end
+        // before anything that reads the levels' forces (the table nodes' state)
+        for d in devs.iter_mut() {
+            on_pool!(d, p => {
+                p.dev.ms.set_force_prev(&prevs)?;
+                p.dev.ms.set_force(&now)?;
+            });
+        }
+        if let Some(s) = &snapshot {
+            for d in devs.iter_mut() {
+                on_pool!(d, p => if let Some(o) = &mut p.dev.hook.0 {
+                    o.restore_whole(&mut p.dev.ex, &mut p.dev.f, s)?;
+                });
+            }
+        }
+        // ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
+        if let Some(ws) = &wall_state {
+            for d in devs.iter_mut() {
+                on_pool!(d, p => {
+                    let CompDevice { ex, f, ms, hook } = &mut p.dev;
+                    if let Some(w) = &mut hook.1 {
+                        w.set_state(ex, f, ms, ws)?;
+                    }
+                });
+            }
+        }
+        // ==================== compressible pool walls: end
+        // the record belonged to the state that was replaced
+        comp_devices::clear_range_record(&mut dyns(&mut devs))?;
+        self.slots = devs
+            .iter_mut()
+            .map(|d| on_pool!(d, p => p.dev.ex.capacity(PoolKind::Slots)))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.devs = devs;
+        self.links = links;
+        self.rule = rule;
+        self.cuts = cuts;
+        self.real_patches = layout.real_patches(&self.geo);
+        self.layout = Arc::new(layout);
+        self.previous = (t.len() == 3).then(|| PlanThresholds {
+            refine: t[0],
+            coarsen: t[1],
+            acoustic: t[2],
+        });
+        self.regrids = meta["regrids"].as_u64().unwrap_or(0);
+        self.step = reader.step();
+        self.notes.extend(notes);
+        // the ramp and the schedule of the configuration, brought to the step (spec 19.3)
+        self.commands.rewind();
+        self.apply_commands()?;
+        // ==================== load movement: begin (amr_pool.md 14.40)
+        if let Some(line) = self.plan_transit()? {
+            self.notes.push(line);
+        }
+        // ==================== load movement: end
+        Ok(())
+    }
+
+    /// Bytes of the fields of the devices of one kind.
+    fn memory_bytes(&self, gpu: bool) -> u64 {
+        self.kinds
+            .iter()
+            .zip(&self.slots)
+            .filter(|(k, _)| matches!(k, PoolDevice::Gpu(_)) == gpu)
+            .map(|(_, &s)| s * PATCH_CELLS as u64 * POOL_BYTES_PER_CELL)
+            .sum()
+    }
+
+    fn host_memory_bytes(&self) -> u64 {
+        self.memory_bytes(false)
+    }
+
+    fn gpu_memory_bytes(&self) -> u64 {
+        self.memory_bytes(true)
+    }
+
+    /// One line on the devices for the log (`amr_pool.md` 14.39): each device's speed, its
+    /// pool, and the patches of the present list it owns and holds.
+    pub fn devices_summary(&self) -> String {
+        let total: f64 = self.rule.speed.iter().sum();
+        let owned = self.owned_patches();
+        let held = self.held_patches();
+        let parts: Vec<String> = self
+            .kinds
+            .iter()
+            .enumerate()
+            .map(|(d, k)| {
+                let speed = if self.rule.measured {
+                    format!("{:.1} M cell updates/s on a box of one level", self.rule.speed[d] * 1e-6)
+                } else {
+                    format!("share {:.1} %", 100.0 * self.rule.speed[d] / total)
+                };
+                let pool = match self.rule.caps[d] {
+                    NO_CAP => "a pool that grows".to_string(),
+                    cap if self.rule.fixed[d] => format!("a pool of {cap} data slots"),
+                    cap => format!("memory for {cap} data slots"),
+                };
+                format!("{} ({speed}; {pool}; owns {} patches, holds {})", k.name(self.threads), owned[d], held[d])
+            })
+            .collect();
+        // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
+        if self.rule.fine_by_pools {
+            return format!(
+                "devices: {}; the patches are placed at every regrid: the levels >= 1 by the pools alone, the faster device first (devices.fine_levels = \"pools\", amr_pool.md 14.48, C-D77), level 0 by the pools and speeds (C-D51)",
+                parts.join(", ")
+            );
+        }
+        // ==================== fine levels by the pools: end
+        format!(
+            "devices: {}; the patches are placed by the pools and speeds at every regrid, levels >= 1 by one cut (amr_pool.md 14.39, C-D51, C-D56)",
+            parts.join(", ")
+        )
+    }
+
+    // ==================== device timers: begin (amr_pool.md 14.33)
+    /// One line on the host time of the level-0 steps since the last call, device by device
+    /// (`lbm_pool::comp_devices::take_times`): seconds per level-0 step in the passes (a GPU
+    /// only queues there), the waits for each device's queued work, its hooks (walls, open
+    /// boundaries), packing and unpacking of the exchanges, the waits for the rows of other
+    /// devices (14.38); then the seconds per level-0 step of
+    /// each level. The exchanges of samples between the steps count too; those of a regrid do
+    /// not (`between_steps` logs the times before every regrid and the time of the regrid).
+    pub fn step_times(&mut self) -> Option<String> {
+        let t = lbm_pool::comp_devices::take_times();
+        if t.steps == 0 {
+            return None;
+        }
+        let n = t.steps as f64;
+        let get = |v: &[f64], d: usize| v.get(d).copied().unwrap_or(0.0) / n;
+        let devices: Vec<String> = self
+            .kinds
+            .iter()
+            .enumerate()
+            .map(|(d, k)| {
+                format!(
+                    "{}: pass {:.3}, sync {:.3}, hooks {:.3}, pack {:.3}, unpack {:.3}, waits for other devices {:.3}",
+                    k.name(self.threads),
+                    get(&t.run, d),
+                    get(&t.sync, d),
+                    get(&t.hooks, d),
+                    get(&t.gather, d),
+                    get(&t.scatter, d),
+                    get(&t.wait, d)
+                )
+            })
+            .collect();
+        let levels: Vec<String> = t.level.iter().enumerate().map(|(l, s)| format!("{l}: {:.3}", s / n)).collect();
+        // ==================== load movement: begin (amr_pool.md 14.40)
+        // the windows of the lane: what the next plan reads (C-D62), and a part of the line
+        let mut lane = String::new();
+        if let Some(tr) = &mut self.transit {
+            let w = &t.transit;
+            if w.windows > 0 {
+                let nw = w.windows as f64;
+                tr.timed = Some(Timed {
+                    moved: w.moved as f64 / nw,
+                    open: w.open / nw,
+                    busy: (w.fill + w.load + w.compute + w.back) / nw,
+                });
+                lane = format!(
+                    "; load movement (14.40): {:.0} windows, {:.0} patches a window ({:.0} loaded), {:.1} MB to the buffer and {:.1} MB back; {}: rows kept {:.3}, windows open {:.3}, waits for the buffer {:.3}, rows put back {:.3}; the buffer on {}: rows packed {:.3}, loaded {:.3}, passes and the way back {:.3}, rows put home {:.3}",
+                    nw / n,
+                    w.moved as f64 / nw,
+                    w.loaded as f64 / nw,
+                    w.bytes_up as f64 / n * 1e-6,
+                    w.bytes_down as f64 / n * 1e-6,
+                    self.kinds[tr.lanes[0].home].name(self.threads),
+                    w.snapshot / n,
+                    w.open / n,
+                    w.wait / n,
+                    w.commit / n,
+                    self.kinds[tr.buffer].name(self.threads),
+                    w.fill / n,
+                    w.load / n,
+                    w.compute / n,
+                    w.back / n
+                );
+            }
+        }
+        // ==================== load movement: end
+        Some(format!(
+            "step times (s per level-0 step over {} steps, amr_pool.md 14.33): {:.3} in all; {}; {} exchanges ({:.1} MB); by level {}{lane}",
+            t.steps,
+            t.total / n,
+            devices.join("; "),
+            (t.messages as f64 / n).round(),
+            t.bytes as f64 / n * 1e-6,
+            levels.join(", ")
+        ))
+    }
+    // ==================== device timers: end
+
+    // ==================== wall forces: begin (amr_pool.md 14.34)
+    /// The wall values of every table node in table order, each from the device that owns it
+    /// (`None` without bodies).
+    pub fn wall_values(&mut self) -> Result<Option<Vec<(NodeWall, NodeWallValues)>>, SimError> {
+        let mut all = Vec::new();
+        let mut nodes = None;
+        for d in self.devs.iter_mut() {
+            if let Some((n, own)) = on_pool!(d, p => own_walls(p))? {
+                nodes = Some(n);
+                all.extend(own);
+            }
+        }
+        let Some(n) = nodes else {
+            return Ok(None);
+        };
+        all.sort_by_key(|x| x.0);
+        if all.len() != n || all.iter().enumerate().any(|(i, x)| x.0 as usize != i) {
+            return Err(SimError::Invalid(format!("the devices own {} of the {n} table nodes, not each once", all.len())));
+        }
+        Ok(Some(all.into_iter().map(|(_, g, v)| (g, v)).collect()))
+    }
+
+    /// The force on the bodies after the last step (`[output.forces]`): the momentum the table
+    /// nodes gave their walls in the last step of ℓ_w (`wall.md` 6), summed in table order,
+    /// per unit time; the moment of each node's part at the centroid of its wall. `None`
+    /// without bodies.
+    pub fn forces(&mut self, config: &Config) -> Result<Option<BodyForces>, SimError> {
+        let Some(nodes) = self.wall_values()? else {
+            return Ok(None);
+        };
+        let u = &self.units;
+        // momentum per step of ℓ_w in the lattice units of ℓ_w, to N: rho dx^4 / dt^2 of ℓ_w
+        let lw = i32::from(self.setup.finest);
+        let scale = u.density * u.dx0.powi(4) / (u.dt0 * u.dt0) / 4f64.powi(lw);
+        let p = config.output.forces.moment_point;
+        let mut f = [CompensatedSum::default(); 3];
+        let mut m = [CompensatedSum::default(); 3];
+        for (g, v) in &nodes {
+            let fb = v.exchange.map(|x| x * scale);
+            let r = [0, 1, 2].map(|a| g.centroid[a] - p[a]);
+            let mo = cross(r, fb);
+            for a in 0..3 {
+                f[a].add(fb[a]);
+                m[a].add(mo[a]);
+            }
+        }
+        let (force, moment) = (f.map(|s| s.value()), m.map(|s| s.value()));
+        let (along, lift, q, area) = coefficient_frame(config);
+        Ok(Some(BodyForces {
+            force,
+            moment,
+            drag: dot(force, along) / (q * area),
+            lift: dot(force, lift) / (q * area),
+            pitch: -moment[2] / (q * area * config.reference.length),
+        }))
+    }
+
+    /// The wall of the bodies to `path` (`[output.surface]`, a `.vtp` file): one triangle per
+    /// table node with wall, equilateral, of the node's wall area, in the plane normal to its
+    /// wall area vector at the centroid of its wall, counter-clockwise seen from the fluid; the
+    /// fields of `output.surface.fields` per triangle. `heat_flux` is not computed (the walls
+    /// are adiabatic) and is left out. Returns the triangles written, `None` without bodies.
+    pub fn write_surface(&mut self, config: &Config, path: &Path) -> Result<Option<(usize, Vec<SurfaceField>)>, SimError> {
+        let Some(nodes) = self.wall_values()? else {
+            return Ok(None);
+        };
+        let u = &self.units;
+        let lw = i32::from(self.setup.finest);
+        let dx = u.dx0 / 2f64.powi(lw);
+        let nu_ref = u.lattice_viscosity0 * 2f64.powi(lw);
+        let (along, _, q, _) = coefficient_frame(config);
+        let mut points: Vec<[f64; 3]> = Vec::new();
+        let mut pressure = Vec::new();
+        let mut shear: Vec<[f64; 3]> = Vec::new();
+        let mut cf = Vec::new();
+        let mut y_plus = Vec::new();
+        let mut temperature = Vec::new();
+        let mut wall_y = Vec::new();
+        let mut area_vector: Vec<[f64; 3]> = Vec::new();
+        let mut element: Vec<i32> = Vec::new();
+        for (k, (g, v)) in nodes.iter().enumerate() {
+            let a = dot(g.area_vector, g.area_vector).sqrt();
+            if !(a > 0.0) {
+                continue;
+            }
+            let n = g.area_vector.map(|x| x / a);
+            // two directions in the wall: e1 x e2 = n
+            let helper = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let e1 = {
+                let c = cross(helper, n);
+                let l = dot(c, c).sqrt();
+                c.map(|x| x / l)
+            };
+            let e2 = cross(n, e1);
+            // an equilateral triangle of area a: circumradius sqrt(4 a / sqrt 3) / sqrt 3
+            let r = (4.0 * a / 3f64.sqrt()).sqrt() / 3f64.sqrt();
+            for j in 0..3 {
+                let t = 2.0 * std::f64::consts::PI * j as f64 / 3.0;
+                points.push([0, 1, 2].map(|i| g.centroid[i] + r * (t.cos() * e1[i] + t.sin() * e2[i])));
+            }
+            let p = u.pressure_to_pa(v.rho * v.theta / 3.0);
+            pressure.push(p);
+            let tau = v.tau_w * u.pressure_scale();
+            shear.push(v.t_dir.map(|x| x * tau));
+            let sign = if dot(v.t_dir, along) < 0.0 { -1.0 } else { 1.0 };
+            cf.push(sign * tau.abs() / q);
+            let nu = if v.nu_w > 0.0 { v.nu_w } else { nu_ref };
+            y_plus.push(g.wall_y / dx * v.u_tau / nu);
+            temperature.push(u.temperature_of(if v.theta_w > 0.0 { v.theta_w } else { v.theta }));
+            wall_y.push(g.wall_y);
+            area_vector.push(g.area_vector);
+            element.push(i32::try_from(k).unwrap_or(i32::MAX));
+        }
+        let level = vec![f64::from(lw); pressure.len()];
+        let cp: Vec<f64> = pressure.iter().map(|p| p / q).collect();
+        let mesh = SurfaceMesh::new(&points);
+        let mut arrays = Vec::new();
+        let mut written = Vec::new();
+        for &field in &config.output.surface.fields {
+            let name = field.name();
+            let array = match field {
+                SurfaceField::Pressure => SurfaceArray::per_triangle(name, &pressure),
+                SurfaceField::PressureCoefficient => SurfaceArray::per_triangle(name, &cp),
+                SurfaceField::WallShearStress => SurfaceArray::per_triangle_vectors(name, &shear),
+                SurfaceField::SkinFrictionCoefficient => SurfaceArray::per_triangle(name, &cf),
+                SurfaceField::YPlus => SurfaceArray::per_triangle(name, &y_plus),
+                SurfaceField::Temperature => SurfaceArray::per_triangle(name, &temperature),
+                SurfaceField::WallDistance => SurfaceArray::per_triangle(name, &wall_y),
+                SurfaceField::AreaVector => SurfaceArray::per_triangle_vectors(name, &area_vector),
+                SurfaceField::Level => SurfaceArray::per_triangle(name, &level),
+                SurfaceField::Element => SurfaceArray::per_triangle(name, &element),
+                SurfaceField::HeatFlux => continue,
+            };
+            arrays.push(array);
+            written.push(field);
+        }
+        let options = VtpOptions {
+            compression: config.output.surface.compress.then_some(1),
+            time: Some(self.time()),
+            step: Some(self.step),
+            ..VtpOptions::default()
+        };
+        write_vtp(path, &mesh, &arrays, &options).map_err(|e| SimError::Invalid(format!("{}: {e}", path.display())))?;
+        Ok(Some((pressure.len(), written)))
+    }
+    // ==================== wall forces: end
+
+    // ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
+    /// The populations, A and E of the table nodes of the bodies, in table order, each from
+    /// the device that owns it (`None` without bodies).
+    pub fn wall_state(&mut self) -> Result<Option<WallState>, SimError> {
+        let mut parts = Vec::with_capacity(self.devs.len());
+        let mut nodes = 0;
+        for d in self.devs.iter_mut() {
+            if let Some((n, own)) = on_pool!(d, p => own_state(p))? {
+                nodes = n;
+                parts.push(own);
+            }
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(join_state(nodes, &parts)?))
+    }
+
+    // ==================== own exchange peers: begin (amr_pool.md 14.45, C-D75)
+    /// `[from][to]`: the hooks of device `from` have rows of their own exchanges (the walls')
+    /// for device `to` ([`CompStepDevice::hook_sends`]): the devices that wait for each other
+    /// at the walls' exchange of the next step.
+    pub fn hook_peers(&mut self) -> Vec<Vec<bool>> {
+        let devs = dyns(&mut self.devs);
+        let n = devs.len();
+        devs.iter().map(|d| (0..n).map(|to| d.hook_sends(to as u32)).collect()).collect()
+    }
+    // ==================== own exchange peers: end
+
+    /// One line on the bodies for the log, `None` without bodies.
+    pub fn bodies_summary(&self) -> Option<String> {
+        let lines: Vec<String> = self
+            .devs
+            .iter()
+            .filter_map(|d| on_pool!(d, p => p.dev.hook.1.as_ref().map(|w| w.describe())))
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("; "))
+    }
+
+    // ==================== wall band: begin (amr_pool.md 14.36, C-D46)
+    /// The absent positions of the tree of device 0, per level: the inside of the bodies beyond
+    /// their band.
+    pub fn absent_positions(&mut self) -> Result<Vec<u64>, SimError> {
+        on_pool!(&mut self.devs[0], p => {
+            let mut out: Vec<u64> = Vec::new();
+            tree::for_nodes(&mut p.dev.ex, |_, nodes| {
+                for i in 0..nodes.state.len() {
+                    if nodes.state[i] == tree::ABSENT {
+                        let l = usize::from(nodes.level[i]);
+                        if out.len() <= l {
+                            out.resize(l + 1, 0);
+                        }
+                        out[l] += 1;
+                    }
+                }
+                Ok(false)
+            })?;
+            Ok(out)
+        })
+    }
+    // ==================== wall band: end
+
+    /// Table nodes of the bodies, `None` without bodies.
+    fn wall_nodes(&self) -> Option<usize> {
+        on_pool!(&self.devs[0], p => p.dev.hook.1.as_ref().map(|w| w.nodes()))
+    }
+    // ==================== compressible pool walls: end
+}
+
+/// The first `n` slots of `host` at the free stream of raw slots `bits` and entropy variable
+/// `a_inf` (spec 18.2): the rows F and A of a piece of real patches of the box. E and the
+/// remainders stay as the fields were made (none, zero).
+fn fill_free_stream(bits: &[u64; Q], a_inf: f64, n: usize, host: &mut CompStepFields) {
+    for s in 0..n {
+        for c in 0..PATCH_CELLS {
+            for (q, &b) in bits.iter().enumerate() {
+                host.f[0][(s * Q + q) * PATCH_CELLS + c] = b;
+            }
+            host.comp.a[s * PATCH_CELLS + c] = a_inf;
+        }
+    }
+}
+
+// ==================== compressible initial: begin (spec 20.3)
+/// Writes the state of `[initial]` over the free stream `fill_free_stream` left in a piece:
+/// slot `j` of `host` holds the real patch `piece[j]` of the list, and every patch gets the
+/// file's fit at its own spacing ([`super::initial::InitialSource::fit`], the differences of
+/// its first collision at that spacing, which reads the neighbours of the cells from the file,
+/// not from the piece); the start then makes the covered patches from their children
+/// (`restrict_all`) and the walls take their cells (`amr_pool.md` 14.26). Cells outside the
+/// box (`n0 2^l` cells of level `l`) keep the free stream. E stays unset: the first
+/// macroscopic pass makes it from A (spec 20.2). `totals` gathers what the log says.
+#[allow(clippy::too_many_arguments)]
+fn fill_initial(
+    geo: &Geo,
+    storage: Storage,
+    int: bool,
+    src: &super::initial::InitialSource,
+    reference: &RefParams,
+    layout: &Layout,
+    piece: &[usize],
+    host: &mut CompStepFields,
+    totals: &mut super::initial::FitTotals,
+) -> Result<(), SimError> {
+    let mut levels: Vec<u8> = piece.iter().map(|&k| layout.level[k]).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    let mut bits = [0u64; Q];
+    for l in levels {
+        let scale = 1i64 << l;
+        let size: [i64; 3] = std::array::from_fn(|a| geo.n[a] as i64 * scale);
+        let mut cells = Vec::new();
+        let mut at = Vec::new();
+        for (s, &k) in piece.iter().enumerate() {
+            if layout.level[k] != l {
+                continue;
+            }
+            let c0 = Geo::coords(l, layout.key[k]);
+            for c in 0..PATCH_CELLS {
+                let x: [i64; 3] = std::array::from_fn(|ax| {
+                    i64::from(c0[ax]) * PATCH_N + ((c >> (2 * ax)) & 3) as i64 - geo.pad[ax] * scale
+                });
+                if (0..3).any(|ax| x[ax] < 0 || x[ax] >= size[ax]) {
+                    continue;
+                }
+                cells.push(x.map(|v| v as i32));
+                at.push((s, c));
+            }
+        }
+        if cells.is_empty() {
+            continue;
+        }
+        let fit = src.fit(l, &cells, &super::initial::level_params(reference, l))?;
+        for (i, &(s, c)) in at.iter().enumerate() {
+            if int {
+                if let Some(q) = (0..Q).find(|&q| fit.df[i][q].abs() > r5_limit(q)) {
+                    return Err(SimError::Invalid(format!(
+                        "compressible.arithmetic = \"int64\": the state of [initial] in cell {:?} of level {l} has a stored value {:.4} in direction {q}, above its limit {} (R5, spec 17.9); use arithmetic = \"fp64\" for this start",
+                        cells[i],
+                        fit.df[i][q],
+                        r5_limit(q)
+                    )));
+                }
+            }
+            cell::encode(storage, &fit.df[i], &mut bits)?;
+            for (q, &b) in bits.iter().enumerate() {
+                host.f[0][(s * Q + q) * PATCH_CELLS + c] = b;
+            }
+            host.comp.a[s * PATCH_CELLS + c] = fit.a[i];
+        }
+        totals.merge(&fit.totals);
+    }
+    Ok(())
+}
+// ==================== compressible initial: end
+
+impl CompCase for CompPoolRun {
+    fn step(&mut self) -> Result<(), SimError> {
+        CompPoolRun::step(self)
+    }
+    fn step_count(&self) -> u64 {
+        self.step
+    }
+    fn time(&self) -> f64 {
+        CompPoolRun::time(self)
+    }
+    fn units(&self) -> &CompUnits {
+        &self.units
+    }
+    fn cells_per_level(&self) -> Vec<u64> {
+        self.real_patches.iter().map(|p| p * PATCH_CELLS as u64).collect()
+    }
+    fn cell_updates(&self) -> f64 {
+        self.real_patches
+            .iter()
+            .enumerate()
+            .map(|(l, p)| (p * PATCH_CELLS as u64) as f64 * (l as f64).exp2())
+            .sum()
+    }
+    fn device_name(&self) -> String {
+        CompPoolRun::device_name(self)
+    }
+    fn host_memory_bytes(&self) -> u64 {
+        CompPoolRun::host_memory_bytes(self)
+    }
+    fn gpu_memory_bytes(&self) -> Result<u64, SimError> {
+        Ok(CompPoolRun::gpu_memory_bytes(self))
+    }
+    fn int_arithmetic(&self) -> bool {
+        CompPoolRun::int_arithmetic(self)
+    }
+    fn range_record(&mut self) -> Result<u32, SimError> {
+        CompPoolRun::range_record(self)
+    }
+    fn sample(&mut self) -> Result<CompSample, SimError> {
+        CompPoolRun::sample(self)
+    }
+    fn counters(&mut self) -> Result<Counters, SimError> {
+        CompPoolRun::counters(self)
+    }
+    fn write_volume(&mut self, config: &Config, path: &Path) -> Result<Vec<Field>, SimError> {
+        CompPoolRun::write_volume(self, config, path)
+    }
+    fn render_slice(&mut self, slice: &SliceConfig, config: &Config) -> Result<SliceImage, SimError> {
+        CompPoolRun::render_slice(self, slice, config)
+    }
+    fn write_checkpoint(&mut self, store: &CheckpointStore, config: &Config, diverged: bool) -> Result<CheckpointInfo, SimError> {
+        CompPoolRun::write_checkpoint(self, store, config, diverged)
+    }
+    fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+    fn step_times(&mut self) -> Option<String> {
+        CompPoolRun::step_times(self)
+    }
+    fn forces(&mut self, config: &Config) -> Result<Option<BodyForces>, SimError> {
+        CompPoolRun::forces(self, config)
+    }
+    fn write_surface(&mut self, config: &Config, path: &Path) -> Result<Option<(usize, Vec<SurfaceField>)>, SimError> {
+        CompPoolRun::write_surface(self, config, path)
+    }
+    fn restore(&mut self, path: &Path) -> Result<(), SimError> {
+        CompPoolRun::restore(self, path)
+    }
+    fn flush(&mut self) -> Result<(), SimError> {
+        Ok(())
+    }
+    fn describe(&self, config: &Config) -> Vec<String> {
+        let units = &self.units;
+        let n = self.geo.n;
+        let mut lines = vec![format!(
+            "compressible case `{}` on the AMR pool: {} x {} x {} level-0 cells, levels 0 to {}, on the {}, dx0 = {} m, dt0 = {:e} s",
+            config.case.name,
+            n[0],
+            n[1],
+            n[2],
+            self.setup.finest,
+            self.device_name(),
+            units.dx0,
+            units.dt0
+        )];
+        if self.kinds.len() > 1 || self.rule.fixed.iter().any(|&f| f) {
+            lines.push(self.devices_summary());
+        }
+        lines.push(describe_gas(config, units));
+        let interval = Self::regrid_interval(config);
+        let ind = self.indicator_params(config);
+        // ==================== placement: begin (amr_pool.md 14.39, C-D50)
+        let budget = config.cell_limit(POOL_BYTES_PER_CELL);
+        let pools = self.rule.total().map(|s| s.saturating_mul(PATCH_CELLS as u64));
+        let bound = match (budget, pools) {
+            (Some(b), Some(p)) if p < b => format!(" (the pools of the devices hold {p} cells: every regrid plans for what they hold, amr_pool.md 14.39)"),
+            _ => String::new(),
+        };
+        // ==================== placement: end
+        lines.push(format!(
+            "regrids every {} level-0 steps, cell budget {}{}, acoustic threshold {} of the dynamic pressure at {} cells per wavelength (spec 18.4, 18.5)",
+            interval,
+            budget.map_or("none".to_string(), |b| b.to_string()),
+            bound,
+            config.compressible.as_ref().map_or(0.0, |c| c.amr.acoustic_threshold),
+            ind.cells_per_wave
+        ));
+        // ==================== compressible pool walls: begin (amr_pool.md 14.26)
+        if let Some(b) = self.bodies_summary() {
+            lines.push(format!("bodies: {b}"));
+        }
+        // ==================== compressible pool walls: end
+        lines
+    }
+    fn between_steps(&mut self, config: &Config, layout: &OutputLayout, log: &mut dyn FnMut(String)) -> Result<(), SimError> {
+        let interval = Self::regrid_interval(config);
+        if interval > 0 && due(self.step, interval) {
+            // the device times of the steps since the last regrid or sample (amr_pool.md 14.33)
+            if let Some(times) = self.step_times() {
+                log(times);
+            }
+            let started = std::time::Instant::now();
+            let path = layout.root().join("amr_indicator.csv");
+            let line = self.regrid(config, Some(&path))?;
+            log(line);
+            // ==================== regrid times: begin (amr_pool.md 14.44)
+            let stages: Vec<String> = self.regrid_stages.iter().map(|(n, t)| format!("{n} {t:.2}")).collect();
+            log(format!("regrid {} took {:.1} s ({})", self.regrids, started.elapsed().as_secs_f64(), stages.join(", ")));
+            if self.walls_why.iter().any(|&w| w != (0, 0)) {
+                let why: Vec<String> = self
+                    .walls_why
+                    .iter()
+                    .enumerate()
+                    .map(|(d, &(s, o))| format!("device {d}: {s} region patches with another slot, {o} with another owner"))
+                    .collect();
+                log(format!("regrid {}: the walls were made anew ({})", self.regrids, why.join("; ")));
+            }
+            // ==================== regrid times: end
+            // its exchanges are not those of a step
+            lbm_pool::comp_devices::take_times();
+        }
+        Ok(())
+    }
+}
+
+// ==================== placement: begin (amr_pool.md 14.39, C-D51)
+#[cfg(test)]
+mod placement_tests {
+    use super::place::LevelLoad;
+    use super::{COVERED, Cuts, GHOST, Level0, Outline, REAL, rule_p};
+
+    fn listed(patches: &[(u8, u64, u8)], finest: u8) -> Outline {
+        let mut list = (Vec::new(), Vec::new(), Vec::new());
+        for &(l, key, role) in patches {
+            list.0.push(l);
+            list.1.push(key);
+            list.2.push(role);
+        }
+        Outline::of(list, Vec::new(), finest)
+    }
+
+    /// The patch list of a tree whose finest level is 2: level 0 with the real keys 0 to 7
+    /// without key 3, which is covered; level 1 with the eight children of key 3 and four
+    /// ghosts; no patch on level 2.
+    fn outline() -> Outline {
+        let mut patches: Vec<(u8, u64, u8)> = [0, 1, 2, 4, 5, 6, 7].iter().map(|&k| (0, k, REAL)).collect();
+        patches.push((0, 3, COVERED));
+        patches.extend((24..32).map(|k| (1, k, REAL)));
+        patches.extend([16, 17, 32, 33].iter().map(|&k| (1, k, GHOST)));
+        listed(&patches, 2)
+    }
+
+    /// Three levels with patches: level 0 as in [`outline`], level 1 with the children of key
+    /// 3, two of them (26, 27) covered by their children on level 2.
+    fn deep() -> Outline {
+        let mut patches: Vec<(u8, u64, u8)> = [0, 1, 2, 4, 5, 6, 7].iter().map(|&k| (0, k, REAL)).collect();
+        patches.push((0, 3, COVERED));
+        patches.extend((24..32).map(|k| (1, k, if k == 26 || k == 27 { COVERED } else { REAL })));
+        patches.extend((208..224).map(|k| (2, k, REAL)));
+        listed(&patches, 2)
+    }
+
+    fn cut(o: &Outline, caps: &[u64], speed: &[f64], level0: Level0<'_>) -> Option<(Cuts, Vec<u64>)> {
+        rule_p(o, caps, speed, level0, false).expect("rule P").map(|s| (s.cuts, s.owned))
+    }
+
+    // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
+    fn cut_by_pools(o: &Outline, caps: &[u64], speed: &[f64], level0: Level0<'_>) -> Option<(Cuts, Vec<u64>)> {
+        rule_p(o, caps, speed, level0, true).expect("rule P").map(|s| (s.cuts, s.owned))
+    }
+
+    /// C-D77: by the pools alone the faster end of the devices takes every patch above level
+    /// 0 that its pool holds, whatever the speeds say of the work, and level 0 keeps its
+    /// cuts; a pool too small for them leaves the rest of the curve to the other device.
+    #[test]
+    fn by_the_pools_the_levels_above_0_stay_on_the_faster_end() {
+        let o = deep();
+        // level 0: three real patches and the covered one on device 0, four on device 1
+        let (kept, _) = cut(&o, &[100, 100], &[1.0, 1.0], Level0::Given(&[3, 4])).expect("the patches fit");
+        // by speed the cut goes through level 2 (`the_levels_above_0_share_one_cut`)
+        let (by_speed, _) = cut(&o, &[100, 100], &[3.0, 1.0], Level0::Kept(&kept)).expect("the patches fit");
+        assert!(by_speed.level(2)[0] > 208 && by_speed.level(2)[0] < 224);
+        // device 0 the faster: all 24 patches above level 0 on it
+        let (cuts, owned) = cut_by_pools(&o, &[100, 100], &[3.0, 1.0], Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!(cuts.level(0), &[4]);
+        assert_eq!((cuts.level(1), cuts.level(2)), (&[u64::MAX][..], &[u64::MAX][..]));
+        assert_eq!(owned, vec![4 + 24, 4]);
+        // device 1 the faster: all on device 1
+        let (cuts, owned) = cut_by_pools(&o, &[100, 100], &[1.0, 3.0], Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!((cuts.level(1), cuts.level(2)), (&[0u64][..], &[0u64][..]));
+        assert_eq!(owned, vec![4, 4 + 24]);
+        // the pool of the faster device holds 4 + 10 patches. Device 0 takes the first nine of
+        // the curve (24, 25 and seven children of 26: the last child and 26 itself end at the
+        // same place, and the two would make eleven); device 1 the last ten (the patches 28 to
+        // 31, 27 covered, the last five children of 27)
+        let (cuts, owned) = cut_by_pools(&o, &[14, 100], &[3.0, 1.0], Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!(owned, vec![4 + 9, 4 + 15]);
+        assert_eq!(cuts.level(2), &[215]);
+        let (cuts, owned) = cut_by_pools(&o, &[100, 14], &[1.0, 3.0], Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!(owned, vec![4 + 14, 4 + 10]);
+        assert_eq!(cuts.owner(1, 28), 1);
+        assert_eq!(cuts.owner(1, 24), 0);
+        // neither pool holds them
+        assert!(cut_by_pools(&o, &[10, 10], &[3.0, 1.0], Level0::Kept(&kept)).is_none());
+    }
+    // ==================== fine levels by the pools: end
+
+    #[test]
+    fn the_outline_counts_every_level() {
+        let o = outline();
+        assert_eq!(
+            o.levels,
+            vec![LevelLoad { real: 7, listed: 8 }, LevelLoad { real: 8, listed: 12 }, LevelLoad { real: 0, listed: 0 }]
+        );
+        assert_eq!(o.real[0], vec![0, 1, 2, 4, 5, 6, 7]);
+        assert_eq!(o.listed(), 20);
+        // the levels above 0 on the curve of level 2: the ghosts 16 and 17, the real 24 to 31
+        // (two steps each in a step of level 0), the ghosts 32 and 33
+        let c = o.curve();
+        assert_eq!(c.ends, vec![136, 144, 200, 208, 216, 224, 232, 240, 248, 256, 264, 272]);
+        assert_eq!(c.slots, (0..=12).collect::<Vec<u64>>());
+        assert_eq!(c.work, vec![0, 0, 0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16]);
+        assert_eq!(o.level0_by(&[4], 2), (vec![3, 4], vec![4, 4]));
+        assert_eq!(o.level0_cuts(&[5, 2]), vec![6]);
+        assert_eq!(o.level0_cuts(&[0, 7]), vec![0]);
+        assert_eq!(o.level0_cuts(&[7, 0]), vec![u64::MAX]);
+    }
+
+    /// Rule P (C-D51, C-D56): the device three times as fast takes three quarters of the work
+    /// above level 0 (12 of 16 steps: the real patches 24 to 29) and of level 0.
+    #[test]
+    fn the_work_is_split_by_speed() {
+        let o = outline();
+        let (cuts, owned) = cut(&o, &[100, 100], &[3.0, 1.0], Level0::Free).expect("the patches fit");
+        assert_eq!(cuts.level(0), &[6]);
+        assert_eq!(cuts.level(1), &[30]);
+        assert_eq!(cuts.level(2), &[240]);
+        // the patches 0, 1, 2, 4, 5 and the covered 3; the ghosts 16, 17 and six real patches
+        assert_eq!(owned, vec![6 + 8, 2 + 4]);
+    }
+
+    /// One cut for the levels above 0 (C-D56): a patch and those that cover it are on the same
+    /// device, but for the one patch of a level the cut goes through.
+    #[test]
+    fn the_levels_above_0_share_one_cut() {
+        let o = deep();
+        // 76 steps above level 0; device 0 takes the first 40: the patches 24 and 25, the
+        // children of 26 and the first child of 27
+        let (cuts, owned) = cut(&o, &[100, 100], &[1.0, 1.0], Level0::Free).expect("the patches fit");
+        assert_eq!(cuts.level(2), &[217]);
+        assert_eq!(cuts.level(1), &[27]);
+        assert_eq!(cuts.level(0), &[5]);
+        assert_eq!(owned, vec![5 + 12, 3 + 12]);
+        for child in 208..224u64 {
+            let same = cuts.owner(2, child) == cuts.owner(1, child >> 3);
+            assert_eq!(same, child != 216, "child {child}");
+        }
+    }
+
+    /// A device at its pool takes what the pool holds and no more, and the other the rest.
+    #[test]
+    fn a_pool_bounds_the_run_of_its_device() {
+        let o = outline();
+        let (cuts, owned) = cut(&o, &[5, 20], &[3.0, 1.0], Level0::Free).expect("the patches fit");
+        assert_eq!(cuts.level(1), &[27]);
+        assert_eq!(cuts.level(2), &[216]);
+        // no slot is left for level 0
+        assert_eq!(cuts.level(0), &[0]);
+        assert_eq!(owned, vec![5, 8 + 7]);
+        assert!(cut(&o, &[3, 3], &[3.0, 1.0], Level0::Free).is_none());
+    }
+
+    /// Level 0 keeps its cuts when asked (C-D36), and its work counts in the time of a step:
+    /// 3 and 4 steps on level 0, so 8 and 8 of the 16 above give 11 and 12.
+    #[test]
+    fn level_0_keeps_its_cuts_when_asked() {
+        let o = outline();
+        let (kept, _) = cut(&o, &[100, 100], &[1.0, 5.0], Level0::Given(&[3, 4])).expect("the patches fit");
+        assert_eq!(kept.level(0), &[4]);
+        let (cuts, owned) = cut(&o, &[100, 100], &[1.0, 1.0], Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!(cuts.level(0), &[4]);
+        assert_eq!(cuts.level(1), &[28]);
+        assert_eq!(cuts.level(2), &[224]);
+        assert_eq!(owned, vec![4 + 6, 4 + 6]);
+        // a pool that does not hold the level-0 patches of its device
+        assert!(cut(&o, &[3, 100], &[1.0, 1.0], Level0::Kept(&kept)).is_none());
+    }
+
+    #[test]
+    fn a_device_without_speed_owns_nothing() {
+        let o = outline();
+        let (cuts, owned) = cut(&o, &[100, 100], &[0.0, 1.0], Level0::Free).expect("the patches fit");
+        assert_eq!((cuts.level(0), cuts.level(1), cuts.level(2)), (&[0u64][..], &[0u64][..], &[0u64][..]));
+        assert_eq!(owned, vec![0, 20]);
+        // whatever patches the regrids make there
+        assert_eq!(cuts.owner(0, 3), 1);
+        let (cuts, owned) = cut(&o, &[100, 100], &[1.0, 0.0], Level0::Free).expect("the patches fit");
+        assert_eq!(owned, vec![20, 0]);
+        assert_eq!((cuts.level(0), cuts.level(1), cuts.level(2)), (&[u64::MAX][..], &[u64::MAX][..], &[u64::MAX][..]));
+        assert_eq!(cuts.owner(1, 63), 0);
+    }
+
+    /// A tree of level 0 alone: the levels the regrids make follow its cuts.
+    #[test]
+    fn the_levels_without_patches_follow_level_0() {
+        let patches: Vec<(u8, u64, u8)> = (0..8).map(|k| (0, k, REAL)).collect();
+        let o = listed(&patches, 2);
+        let (cuts, owned) = cut(&o, &[100, 100], &[1.0, 1.0], Level0::Free).expect("the patches fit");
+        assert_eq!(cuts.level(0), &[4]);
+        assert_eq!(cuts.level(1), &[32]);
+        assert_eq!(cuts.level(2), &[256]);
+        assert_eq!(owned, vec![4, 4]);
+    }
+
+    #[test]
+    fn one_device_has_no_cuts() {
+        let o = outline();
+        assert_eq!(cut(&o, &[20], &[1.0], Level0::Free), Some((Cuts::single(), vec![20])));
+        assert!(cut(&o, &[19], &[1.0], Level0::Free).is_none());
+    }
+
+    /// A plane wave that enters through an open face: the regrids follow it.
+    const WAVE: &str = r#"
+[case]
+name = "comp_wave_hold"
+output_dir = "runs/place/hold_unit"
+[reference]
+length = 0.16
+velocity = 100.0
+sound_speed = 340.0
+[fluid]
+viscosity = 1.5e-5
+[domain]
+min = [0.0, 0.0, 0.0]
+max = [0.48, 0.16, 0.16]
+dx0 = 0.01
+periodic = [false, true, true]
+[frame]
+free_stream = [100.0, 0.0, 0.0]
+[boundary.xmin]
+type = "far_field"
+[boundary.xmin.layer]
+kind = "sponge"
+thickness = 0.04
+attenuation = 1.25
+[boundary.xmax]
+type = "pressure_outlet"
+pressure = 0.0
+[[schedule]]
+key = "boundary.xmax.pressure"
+start = 2.0e-5
+value = 3000.0
+duration = 0.0
+[amr]
+max_level = 2
+max_cells = 400000
+regrid_interval = [4]
+[run]
+max_steps = 1000
+[compressible]
+theta = 0.55
+"#;
+
+    /// The last resort of a regrid whose patches fit no placement (C-D52): after the cell
+    /// budget was lowered [`BACK_OFFS`](super::BACK_OFFS) times no request is made, the mesh
+    /// stays as it is and the run goes on. The pools of the test hold every mesh of the case;
+    /// after the first regrid the test halves what the placement counts of them
+    /// (`Rule::caps`), below what the devices hold, so that every regrid that changes the
+    /// mesh comes out short.
+    #[test]
+    fn a_regrid_that_fits_no_placement_holds_the_mesh() {
+        use super::{CompPoolRun, Config, Placing, PoolDevice};
+        let config = Config::from_toml_str(WAVE).expect("valid case");
+        let slots = [900u64, 900];
+        let placing = Placing::Given {
+            speeds: &[1.0, 1.0],
+            slots: &slots,
+        };
+        let mut run = CompPoolRun::new_placed(&config, &[PoolDevice::Cpu; 2], placing, Some(2), std::path::Path::new(".")).expect("devices");
+        let mut quarter = |run: &mut CompPoolRun| {
+            for _ in 0..4 {
+                run.step().expect("step");
+            }
+            run.regrid(&config, None).expect("regrid")
+        };
+        let line = quarter(&mut run);
+        let refined = run.real_patches().to_vec();
+        assert!(refined.len() > 1 && refined[1] > 0, "the first regrid refines: {line}");
+        assert_eq!(run.back_offs(), (0, 0), "{line}");
+        let (held, recuts) = (run.held_patches(), run.recuts());
+        for (cap, h) in run.rule.caps.iter_mut().zip(&held) {
+            *cap = h / 2;
+        }
+        for k in 1..=2u64 {
+            let line = quarter(&mut run);
+            assert!(line.contains("the mesh stays as it is"), "{line}");
+            assert!(line.contains(&format!("lowered {} times", super::BACK_OFFS)), "{line}");
+            assert_eq!(run.real_patches(), refined, "{line}");
+            assert_eq!(run.held_patches(), held, "{line}");
+            assert_eq!(run.back_offs(), (k, k), "{line}");
+            assert_eq!(run.recuts(), recuts, "{line}");
+        }
+        let sample = run.sample().expect("sample");
+        assert!(sample.mass.is_finite() && sample.mass > 0.0, "mass {}", sample.mass);
+    }
+
+    /// The rate at which the state of patches leaves a device for the host and comes back
+    /// (`amr_pool.md` 14.39.3): the rows F, E, A and r of pieces of patches, gathered on each
+    /// device and scattered there again, as the exchanges and the recut move them. `--ignored`:
+    /// a measurement, not a check; it needs the GPU.
+    #[test]
+    #[ignore]
+    fn the_rate_of_patches_between_a_device_and_the_host() {
+        use super::{CompPoolRun, CompRows, Config, PoolDevice, dyns};
+        use std::time::Instant;
+        if !lbm_kernels::gpu_count().is_ok_and(|n| n > 0) {
+            println!("no GPU");
+            return;
+        }
+        let text = WAVE.replace("dx0 = 0.01", "dx0 = 0.002").replace("max_cells = 400000", "max_cells = 4000000");
+        let config = Config::from_toml_str(&text).expect("valid case");
+        let devices = [PoolDevice::Gpu(0), PoolDevice::Cpu];
+        let mut run = CompPoolRun::new_on(&config, &devices, Some(&[0.5, 0.5]), Some(48), std::path::Path::new(".")).expect("devices");
+        let held = run.held_patches();
+        println!("patches held: {held:?}");
+        let rows = [CompRows::F(0), CompRows::State];
+        let mib = (1u64 << 20) as f64;
+        for (d, name) in ["GPU", "CPU"].into_iter().enumerate() {
+            for n in [512u64, 2048, 8192] {
+                if n > held[d] {
+                    continue;
+                }
+                let slots: Vec<u64> = (0..n).collect();
+                let mut dy = dyns(&mut run.devs);
+                dy[d].sync().expect("sync");
+                let reps = (65536 / n).max(4);
+                let mut packed = dy[d].gather(&rows, &slots).expect("gather");
+                let t0 = Instant::now();
+                for _ in 0..reps {
+                    packed = dy[d].gather(&rows, &slots).expect("gather");
+                }
+                let out = t0.elapsed().as_secs_f64() / reps as f64;
+                let t1 = Instant::now();
+                for _ in 0..reps {
+                    dy[d].scatter(&rows, &slots, &packed).expect("scatter");
+                }
+                dy[d].sync().expect("sync");
+                let back = t1.elapsed().as_secs_f64() / reps as f64;
+                let bytes = packed.len() as f64;
+                println!(
+                    "RATE {name}: {n} patches ({:.1} MiB, {:.0} B per patch): out {:.2} ms ({:.0} MiB/s, {:.2} us per patch), back {:.2} ms ({:.0} MiB/s, {:.2} us per patch)",
+                    bytes / mib,
+                    bytes / n as f64,
+                    out * 1e3,
+                    bytes / mib / out,
+                    out * 1e6 / n as f64,
+                    back * 1e3,
+                    bytes / mib / back,
+                    back * 1e6 / n as f64
+                );
+            }
+        }
+    }
+}
+// ==================== placement: end

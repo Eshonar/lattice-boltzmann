@@ -1,0 +1,21 @@
+[package]
+name = "lbm-pool"
+description = "Patch pool of device-resident AMR: slot allocator by scans and integer sums, the same bits on the CPU and the GPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lbm-kernels = { path = "../lbm-kernels" }
+
+[dev-dependencies]
+# The reference for the node pool's tables (tests only): the host topology of the same leaves.
+lbm-mesh = { path = "../lbm-mesh" }
+# The reference of the multi-level step (tests only, amr_pool.md 13.10).
+lbm-amr = { path = "../lbm-amr" }
+# The bodies, wall nodes and kernel tables of the compressible wall stages (tests only,
+# amr_pool.md 14.21).
+lbm-wall = { path = "../lbm-wall" }
+lbm-geom = { path = "../lbm-geom" }
+lbm-comp = { path = "../lbm-comp" }

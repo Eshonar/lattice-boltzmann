@@ -1,0 +1,66 @@
+# Plane channel with a velocity inlet and a pressure outlet, quasi-two-dimensional:
+# uniform inflow develops into the parabolic profile of Poiseuille flow. Walls at y = 0
+# and y = 1 m, inlet at x = 0, outlet at x = 6 m.
+#
+#   lbm run cases/channel_inlet_outlet.toml
+#
+# The mass that entered and left through each face is in runs/channel_inlet_outlet/faces.csv
+# (docs/spec/boundary.md section 9). The walls own the edges they share with the inlet
+# (spec section 6), so the inlet carries about 1.4 % less than rho u A: the counters give
+# the actual flow (docs/reports/boundary.md 4.5, docs/reports/farfield.md).
+
+[case]
+name = "channel_inlet_outlet"
+output_dir = "runs/channel_inlet_outlet"
+
+[reference]
+length = 1.0               # m, channel height
+velocity = 1.0             # m/s, mean inflow
+lattice_velocity = 0.02
+
+[fluid]
+density = 1.0
+viscosity = 2.0e-2         # m^2/s: Re = 50 on the height and the mean velocity
+bulk_viscosity_ratio = 0.6
+
+[domain]
+min = [0.0, 0.0, 0.0]
+max = [6.0, 1.0, 0.125]    # 192 x 32 x 4 cells
+dx0 = 0.03125              # 1/32 m
+periodic = [false, false, true]
+
+[boundary.xmin]
+type = "velocity_inlet"
+velocity = [1.0, 0.0, 0.0] # m/s, uniform over the face                                     [runtime]
+
+[boundary.xmax]
+type = "pressure_outlet"
+pressure = 0.0             # Pa                                                             [runtime]
+
+[boundary.ymin]
+type = "wall"
+
+[boundary.ymax]
+type = "wall"
+
+[collision]
+sigma = 0.98
+wale_constant = 0.0
+
+[startup]
+ramp_time = 2.0            # s: the inflow rises smoothly over 2 convective times            [runtime]
+
+[output.vtk]
+interval = 0
+
+[checkpoint]
+interval = 0
+keep = 1
+
+[control]
+tcp = false
+
+[run]
+max_steps = 40000
+steady_tolerance = 1.0e-4
+restart = "never"

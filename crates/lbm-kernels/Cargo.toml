@@ -1,0 +1,29 @@
+[package]
+name = "lbm-kernels"
+description = "CUDA C++ / CPU C++ lattice-Boltzmann kernels behind a C ABI, plus the Rust FFI declarations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+links = "lbm_kernels"
+
+[dependencies]
+lbm-core = { path = "../lbm-core" }
+
+[dev-dependencies]
+rayon = "1"
+# the Rust reference of the integer arithmetic, for the bit comparison
+lbm-fxexp = { path = "../lbm-fxexp" }
+lbm-ref = { path = "../lbm-ref" }
+# ==================== cut-cell wall and wall model: begin (docs/spec/wall_kernel.md)
+# the Rust reference of the wall model, for the bit comparison
+lbm-wall = { path = "../lbm-wall" }
+# test geometries of the wall kernels (bodies in a periodic box)
+lbm-geom = { path = "../lbm-geom" }
+# the compressible model's parameters, for the compressible wall stages (tests/wall_comp.rs)
+lbm-comp = { path = "../lbm-comp" }
+# ==================== cut-cell wall and wall model: end
+
+[build-dependencies]
+cc = "1"

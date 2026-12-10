@@ -1,0 +1,18 @@
+[package]
+name = "lbm-fxgpu"
+description = "Experiment: the all-integer collision kernel in C++ for the CPU and the GPU, timed against the fp64 kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+lbm-core = { path = "../lbm-core" }
+lbm-fxexp = { path = "../lbm-fxexp" }
+lbm-kernels = { path = "../lbm-kernels" }
+lbm-ref = { path = "../lbm-ref" }
+rayon = "1"
+
+[build-dependencies]
+cc = "1"

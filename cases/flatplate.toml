@@ -1,0 +1,285 @@
+# Flat-plate boundary layer in air.
+#
+# The plate is the bottom face of the box (z = 0) in a free stream of 10 m/s along +x.
+# Re = 10 * 1 / 1.5e-5 = 6.7e5 at x = 1 m. The grid is refined towards the plate. All
+# quantities are in SI units; step counts are steps of the coarsest grid level unless a
+# key says otherwise.
+#
+# Keys marked [runtime] may be edited while the run is in progress.
+#
+# This file shows the keys of an external flow: the free stream ([frame]), open faces
+# with absorbing layers ([boundary.*]), planned changes ([[schedule]]) and a start from
+# another solution ([initial]). The solver does not act on all of them yet: see section
+# 2.5 of docs/reports/io_control.md.
+
+[case]
+name = "flatplate"
+output_dir = "runs/flatplate"
+
+[reference]
+length = 1.0               # m, distance from the leading edge used for the Reynolds number
+velocity = 10.0            # m/s, free stream
+lattice_velocity = 0.1     # free stream in lattice units (lattice Mach 0.17): dt0 = 1e-4 s
+# For an acoustic run give the physical speed of sound instead; the time step then
+# makes the lattice speed of sound equal to it:
+# sound_speed = 340.0
+
+[fluid]
+density = 1.2                  # kg/m^3
+viscosity = 1.5e-5             # m^2/s, kinematic shear viscosity of air                      [runtime]
+bulk_viscosity_ratio = 0.6     # bulk viscosity / shear viscosity of air                      [runtime]
+
+[domain]
+min = [0.0, 0.0, 0.0]
+max = [1.28, 0.08, 0.32]
+dx0 = 0.01                     # 128 x 8 x 32 cells on level 0
+periodic = [false, true, false]    # periodic across the span
+
+# The free stream. The air far from the plate moves at this velocity as the domain, and
+# the plate fixed in it, see it. That is the same as the plate moving at -10 m/s through
+# air at rest, and this is how the solver treats it: the frame of the domain moves, the
+# whole fluid is accelerated at once by a uniform body force over startup.ramp_time, and
+# no pressure wave comes in from the boundaries.
+[frame]
+free_stream = [10.0, 0.0, 0.0]     # m/s                                                       [runtime]
+# The frame may also turn about a fixed axis (a domain that rotates as a whole):
+# axis = [0.0, 0.0, 1.0]           # direction of the axis
+# origin = [0.0, 0.0, 0.0]         # a point on it, m
+# omega = 0.0                      # rad/s, right-handed about the axis                        [runtime]
+
+# The faces. The values of open faces are those of the inertial frame, in which the air
+# is at rest: velocity 0 and pressure 0 (the defaults) are the undisturbed air, which the
+# plate sees as the free stream. Do not repeat the free stream here.
+[boundary.xmin]
+type = "far_field"             # velocity and pressure prescribed
+velocity = [0.0, 0.0, 0.0]     # m/s, inertial frame                                           [runtime]
+pressure = 0.0                 # Pa, relative to the reference state                           [runtime]
+
+[boundary.xmax]
+type = "outflow"               # neither prescribed: only their normal derivatives
+pressure_gradient = 0.0        # Pa/m along the outward normal                                 [runtime]
+velocity_gradient = [0.0, 0.0, 0.0]    # 1/s along the outward normal                          [runtime]
+
+# An absorbing layer in front of a face keeps waves and vortices that reach it from
+# coming back. Results inside the layer are not physical: here the last 0.16 m in front
+# of the outlet.
+[boundary.xmax.layer]
+kind = "sponge"                # the only kind so far
+thickness = 0.16               # m, from the face inwards (a good value: two wavelengths of the longest wave of interest)
+attenuation = 1.25             # strength (largest damping rate per step x thickness in cells); default 1.25
+# Raised viscosity in front of the layer weakens vortices before they reach it:
+# viscosity_thickness = 0.32   # m, from the face
+# viscosity_added = 0.1        # at the face, in lattice units (dx^2 / dt)
+
+[boundary.zmin]
+type = "wall"                  # the plate; a wall velocity is relative to the domain
+
+[boundary.zmax]
+type = "far_field"
+
+[boundary.zmax.layer]
+kind = "sponge"
+thickness = 0.08
+
+# The y faces are periodic because domain.periodic says so. The other types:
+#   "symmetry"         mirror plane
+#   "velocity_inlet"   velocity = [..] prescribed, pressure_gradient = 0.0 (Pa/m)
+#   "pressure_outlet"  pressure = 0.0 prescribed, velocity_gradient = [0, 0, 0] (1/s)
+# Both may have a layer. For a duct, with [frame] left out:
+# [boundary.xmin]
+# type = "velocity_inlet"
+# velocity = [10.0, 0.0, 0.0]
+# [boundary.xmax]
+# type = "pressure_outlet"
+# pressure = 0.0
+
+# A body from a surface file would be added like this (paths are relative to this file):
+# [[geometry]]
+# name = "plate"
+# file = "geometry/plate.stl"
+# scale = 0.001                # the file is in millimetres
+# rotate = [0.0, 0.0, 0.0]     # degrees about x, then y, then z
+# translate = [0.2, 0.0, 0.0]  # m, applied last
+# surface = "wall_model"       # no_slip | free_slip | wall_model
+
+[amr]
+max_level = 3                  # finest cells 0.01 / 2^3 = 1.25 mm (alternative: min_dx = 0.00125)
+max_cells = 20000000           # budget over all levels                                        [runtime]
+memory_gb = 12.0               # the cell data may use this much memory, GiB                   [runtime]
+quality = 0.5                  # 0 = fastest, 1 = best quality                                 [runtime]
+buffer_width = 1               # margin around refined regions, in patches                     [runtime]
+# Steps between two regrids of each level, counted in steps of that level; entry l
+# belongs to level l. 0 freezes a level.                                                       [runtime]
+regrid_interval = [64, 64, 64, 64]
+
+[amr.sensors]                  # weights; 0 switches a sensor off                              [runtime]
+vorticity = 1.0
+pressure_gradient = 0.5
+temperature_gradient = 0.0
+wall_distance = 2.0
+
+[collision]
+sigma = 0.98                   # blend factor of the stress, 0 to 1                            [runtime]
+wale_constant = 0.325          # WALE subgrid model                                            [runtime]
+
+[startup]
+# The run starts at rest and accelerates smoothly to the free stream, so that the start
+# sends no pressure wave through the domain. Leave the key out for the default, five
+# times reference.length / reference.velocity (0.5 s here, 5000 steps); 0 starts at the
+# free stream at once. Every commanded quantity (the free stream, velocities and
+# pressures of faces, angular velocities) moves this way, at the start and when its key
+# is changed during the run.
+ramp_time = 0.5                # s                                                             [runtime]
+
+# Planned changes of a commanded quantity. Each entry is one smooth transition: at
+# `start` the quantity leaves the value it has and reaches `value` after `duration`
+# (default: startup.ramp_time). The first transition, from rest to the value of the key
+# itself, starts at time 0. The keys that can have a schedule: frame.free_stream,
+# frame.omega, rotating[i].omega, rotating_wall[i].omega, and velocity, pressure,
+# pressure_gradient, velocity_gradient of boundary.<face>.
+[[schedule]]
+key = "frame.free_stream"      # the free stream drops to 8 m/s between t = 1.5 s and 1.7 s
+start = 1.5                    # s
+value = [8.0, 0.0, 0.0]        # in the unit of the key
+duration = 0.2                 # s
+
+# Start from a solution in a file instead of from rest: a coarser run of this solver, an
+# FVM solution, measured points. Only positions, velocity and pressure (or density) are
+# read; the run continues from a checkpoint instead if there is one (run.restart).
+# [initial]
+# file = "coarse/vtk/coarse_00012000.vtu"    # .vtu, .vtk, or a table (.csv, .txt, .dat) with a header line
+# data = "auto"                # VTK files: "cell", "point" or "auto" (whichever holds the velocity)
+# equilibrium_only = false     # true leaves the stresses out (for comparisons)
+# scale = 1.0                  # placement of the source, as for [[geometry]]:
+# rotate = [0.0, 0.0, 0.0]     #   degrees about x, then y, then z
+# translate = [0.0, 0.0, 0.0]  #   m, applied last
+#
+# [initial.columns]            # the defaults are the names in this solver's own files
+# velocity = "velocity"        # one three-component column, or ["Ux", "Uy", "Uz"]
+# pressure = "pressure"
+# density = "rho"              # used instead of the pressure when given
+# temperature = "T"
+# eddy_viscosity = "nut"
+# mask = "flags"               # take only the points where this column equals mask_value
+# mask_value = 0
+# coordinates = ["Points:0", "Points:1", "Points:2"]    # tables only; two names for a planar table
+#
+# [initial.source]             # units and reference state of the file
+# length_unit = 0.001          # m per unit of its coordinates (here: millimetres)
+# velocity_unit = 1.0          # m/s per unit of its velocities
+# pressure_unit = 1.0          # Pa per unit of its pressure
+# velocity = 8.0               # m/s, its reference velocity (default: reference.velocity);
+#                              # velocities are scaled by reference.velocity / this
+# pressure = 101325.0          # its reference pressure, in its own unit (default 0)
+# density = 1.2                # its reference density (default: fluid.density)
+#
+# [initial.frame]              # only for a source given in another frame than this run:
+# free_stream = [10.0, 0.0, 0.0]    # a solution in the laboratory frame repeats [frame] here
+#
+# [initial.interpolation]
+# neighbors = 32               # source points used at one cell centre
+# average_min_points = 8       # a cell with this many source points takes their average
+# cover_factor = 2.0           # a cell is covered when a source point is within this many point spacings
+# cover_distance = 0.05        # m; replaces cover_factor
+# blend_width = 0.1            # m; uncovered cells go over to the free stream across this width
+
+[storage]
+format = "fp64"
+# format = "fx64"              # 64-bit fixed point
+# frac_bits = 56               # fractional bits, 1 to 62
+
+# A rotating region (not used in this case) would be declared like this:
+# [[rotating]]
+# name = "rotor"
+# axis = [0.0, 0.0, 1.0]
+# origin = [0.5, 0.04, 0.16]
+# omega = 314.16               # rad/s, right-handed about the axis                            [runtime]
+# shape = { type = "cylinder", radius = 0.1, axial_min = -0.02, axial_max = 0.02 }
+# # or: shape = { type = "sphere", radius = 0.1 }
+
+# A wall that turns in itself, such as a wheel or a shaft: the shape and the grid stay,
+# only the velocity of the surface is omega x (r - origin). The wall is a [[geometry]]
+# (by name) or a domain face of type "wall" (face = "zmin"; the axis is then normal to
+# the face).
+# [[rotating_wall]]
+# geometry = "wheel"
+# axis = [0.0, 1.0, 0.0]
+# origin = [0.4, 0.04, 0.03]   # a point on the axis, m
+# omega = 333.3                # rad/s, right-handed about the axis                            [runtime]
+
+[output.vtk]
+interval = 5000                #                                                               [runtime]
+fields = ["density", "velocity", "pressure", "vorticity", "level"]
+compress = true
+solid_cells = false            # the files hold fluid cells only
+# float32 (default) or float64. A file that another run starts from ([initial]) should
+# be float64 or contain "pressure": in float32 "density" loses the small deviations.
+precision = "float32"          #                                                               [runtime]
+
+# The wall surface for ParaView: the triangles of the wall as the grid reconstructs it
+# (the surface the solver computes with), with one value per triangle. Written to
+# vtk/flatplate_wall_<step>.vtp and listed in flatplate_wall.pvd. Fields: pressure,
+# pressure_coefficient, wall_shear_stress, y_plus, temperature, heat_flux,
+# wall_distance, area_vector, level, element.
+[output.surface]
+interval = 5000                #                                                               [runtime]
+fields = ["pressure_coefficient", "wall_shear_stress", "y_plus", "level"]                   # [runtime]
+compress = true                #                                                               [runtime]
+
+[[output.slice]]               # every key of a slice is [runtime]
+name = "side_ux"
+plane = "y"
+position = 0.04
+field = "velocity_x"
+range = [0.0, 12.0]
+colormap = "viridis"
+interval = 1000
+outlines = true                # draw the patch outlines, which shows the refinement levels
+
+[[output.slice]]
+name = "side_vorticity"
+plane = "y"
+position = 0.04
+field = "vorticity_y"
+range = "auto"                 # with the diverging map the range is symmetric about zero
+colormap = "diverging"
+interval = 1000
+window = [0.0, 0.64, 0.0, 0.08]    # only this part of the plane: [x_min, x_max, z_min, z_max] in m
+scale = 2
+
+[[output.slice]]
+name = "levels"
+plane = "y"
+position = 0.04
+field = "level"
+colormap = "viridis"
+interval = 0                   # drawn only on request: python tools/lbmctl.py slice --name levels
+
+[checkpoint]
+interval = 20000               #                                                               [runtime]
+keep = 2                       #                                                               [runtime]
+
+[control]
+tcp = true
+port = 47800
+poll_file = true               #                                                               [runtime]
+
+[run]
+max_time = 2.0                 # s of simulated time                                           [runtime]
+# Stop, after a checkpoint, when the flow is steady: when the velocity changes by less
+# than this fraction of reference.velocity per convective time (length / velocity).
+# steady_tolerance = 1.0e-6    #                                                               [runtime]
+max_wall_hours = 12.0          #                                                               [runtime]
+stop = false                   #                                                               [runtime]
+restart = "auto"
+
+[devices]
+cpu_threads = 32               # threads of the CPU device
+gpus = [0]
+
+[devices.balance]              # every key is [runtime]
+enabled = true
+window = 20                    # steps
+tolerance = 0.1                # fraction of the step time
+max_patches = 4096
+gpu_memory_gb = 20.0

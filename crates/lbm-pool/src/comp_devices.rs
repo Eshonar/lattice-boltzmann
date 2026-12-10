@@ -1,0 +1,1439 @@
+//! Several devices stepping one mesh with the compressible step (`docs/spec/amr_pool.md` 14.14).
+//! As in [`crate::devices`], every device holds the whole tree and the slots of the patches it
+//! needs, runs each pass of the level-0 step ([`CompMultiStep::schedule`]) on the patches it
+//! owns, and between the passes the devices exchange what the next pass reads from patches
+//! another device owns:
+//!
+//! * [`Exchange::Macro`]: M (seven rows) of the level, owner to HALO and GSRC;
+//! * [`Exchange::Push`]: the `F_dst` a device pushed into its copies, back to the owner, which
+//!   takes each entry from the device that computed it (the isothermal merge, C-D14);
+//! * [`Exchange::Post`]: the merged `F_dst`, owner to HALO (the face fluxes read the
+//!   post-collision values next to a face);
+//! * [`Exchange::Faces`]: the face fluxes, owner to HALO (the energy pass and the coarse
+//!   refluxing pass read faces stored at a - neighbour);
+//! * [`Exchange::Reflux`]: F and the face fluxes of the fine level, owner to RFX;
+//! * [`Exchange::Children`]: F, E, A and r of the finer level, owner to CKID.
+//!
+//! With the AA layout (14.16) every exchange moves rows of the one buffer `F0`, and a step at
+//! parity 0 has no [`Exchange::Push`]: its collision writes only the device's own cells.
+//!
+//! The lists ([`CompLinks`]) are made once per tree from [`crate::devices::peer_slots`] by the
+//! sender and the receiver alike, so slot numbers never leave a device. A regrid adds
+//! [`regrid_begin`] (the M of every level and the ghosts rebuilt across devices) and
+//! [`move_sources`] (the old rows the moves read, 8.4).
+//!
+//! Hooks (14.29): the stages of the open boundaries and the walls run at points of the step
+//! ([`HookPoint`]: after a pass, after an exchange, at the end) in rounds, each round followed
+//! by the exchanges it asks for ([`HookExchange`]): exchanges of the step's lists, or of the
+//! hook's own rows. Every device asks the same rounds and exchanges.
+//!
+//! [`step`] runs every device in its own thread (14.38): at an exchange a device sends its rows
+//! and waits only for the rows it receives, so it runs ahead as far as its inputs allow. The
+//! drivers between steps ([`restrict_all`], [`regrid_begin`], [`current`], [`move_sources`])
+//! exchange with every device stopped ([`exchange`]).
+
+use lbm_kernels::KernelError;
+
+use crate::comp_step::{CompMultiStep, CompRows, CompStepExec};
+use crate::devices::{Link, peer_slots};
+use crate::multi::{NEED_CKID, NEED_GSRC, NEED_HALO, NEED_MSRC, NEED_RFX};
+use crate::step::{Exchange, StepOp};
+
+// ==================== device timers: begin (amr_pool.md 14.33)
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
+
+/// Host seconds of the parts of [`step`] since the last [`take_times`] (`amr_pool.md` 14.33):
+/// per device the passes it was given (`run`: the CPU computes in it, a GPU only queues its
+/// kernels), the waits for its queued work (`sync`: a GPU's own time beyond what ran beside
+/// the other devices' passes), its hooks (the wall and open-boundary stages, queued or
+/// computed like the passes), the packing of what it sends (`gather`) and the unpacking of
+/// what it receives (`scatter`), and the time it waited for the rows of other devices (`wait`,
+/// 14.38: each device steps in its own thread); per level the whole time of its passes,
+/// exchanges and hooks, as device 0's thread sees it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepTimes {
+    /// Level-0 steps counted.
+    pub steps: u64,
+    /// Seconds in all of [`step`].
+    pub total: f64,
+    pub run: Vec<f64>,
+    pub sync: Vec<f64>,
+    pub hooks: Vec<f64>,
+    pub gather: Vec<f64>,
+    pub scatter: Vec<f64>,
+    pub wait: Vec<f64>,
+    /// Seconds of the passes, exchanges and hooks of each level.
+    pub level: Vec<f64>,
+    /// Exchanges (one sender to one receiver) and the bytes they moved.
+    pub messages: u64,
+    pub bytes: u64,
+    /// The windows of load movement (14.40).
+    pub transit: crate::transit::TransitTimes,
+}
+
+impl StepTimes {
+    fn at(v: &mut Vec<f64>, i: usize) -> &mut f64 {
+        if v.len() <= i {
+            v.resize(i + 1, 0.0);
+        }
+        &mut v[i]
+    }
+}
+
+static TIMES: Mutex<StepTimes> = Mutex::new(StepTimes {
+    steps: 0,
+    total: 0.0,
+    run: Vec::new(),
+    sync: Vec::new(),
+    hooks: Vec::new(),
+    gather: Vec::new(),
+    scatter: Vec::new(),
+    wait: Vec::new(),
+    level: Vec::new(),
+    messages: 0,
+    bytes: 0,
+    transit: crate::transit::TransitTimes::ZERO,
+});
+
+fn timed<T>(f: impl FnOnce() -> T, add: impl FnOnce(&mut StepTimes, f64)) -> T {
+    let t0 = Instant::now();
+    let r = f();
+    let dt = t0.elapsed().as_secs_f64();
+    if let Ok(mut t) = TIMES.lock() {
+        add(&mut t, dt);
+    }
+    r
+}
+
+/// The times since the last call, and a fresh start.
+pub fn take_times() -> StepTimes {
+    TIMES.lock().map(|mut t| std::mem::take(&mut *t)).unwrap_or_default()
+}
+
+fn op_level(op: StepOp) -> usize {
+    match op {
+        StepOp::Macro(l)
+        | StepOp::Prolong(l)
+        | StepOp::Collide(l)
+        | StepOp::Flux(l)
+        | StepOp::Energy(l)
+        | StepOp::Flip(l)
+        | StepOp::Fine(l, _)
+        | StepOp::Coarse(l)
+        | StepOp::Restrict(l)
+        | StepOp::Apply(l) => l,
+        StepOp::Exchange(x) => x.level(),
+    }
+}
+// ==================== device timers: end
+
+/// What the drivers of this module need of one device; [`CompDevice`] gives it for a tree
+/// and its fields.
+pub trait CompStepDevice: Send {
+    /// The step state (parities, level structure, the patches this device owns).
+    fn state(&self) -> &CompMultiStep;
+    /// Whether the fields have one F buffer, the AA layout (14.16).
+    fn aa(&self) -> bool;
+    /// Queues one pass of the schedule on the patches this device owns.
+    fn run(&mut self, op: StepOp) -> Result<(), KernelError>;
+    /// Ends a level-0 step (waits, counts the step).
+    fn end_step(&mut self) -> Result<(), KernelError>;
+    /// Queues the owned covered patches of level `l`.
+    fn restrict_level(&mut self, l: usize) -> Result<(), KernelError>;
+    /// Waits for the queued passes.
+    fn sync(&mut self) -> Result<(), KernelError>;
+    /// This device's slots of the patches of the patch list `[begin, begin + n)` whose owner
+    /// is `from` and that `to` needs for a reason in `mask`.
+    fn peer_slots(&mut self, begin: u64, n: u64, from: u32, to: u32, mask: u8) -> Result<Vec<u64>, KernelError>;
+    fn gather(&mut self, rows: &[CompRows], slots: &[u64]) -> Result<Vec<u8>, KernelError>;
+    fn scatter(&mut self, rows: &[CompRows], slots: &[u64], packed: &[u8]) -> Result<(), KernelError>;
+    fn merge(&mut self, parity: u8, sender: u32, slots: &[u64], packed: &[u8]) -> Result<(), KernelError>;
+    /// The start of a regrid on this device: `align`, then M of every owned patch. Complete.
+    fn align_macro(&mut self) -> Result<(), KernelError>;
+    /// Queues M of every owned real and covered patch ([`CompMultiStep::macro_all`]).
+    fn macro_all(&mut self) -> Result<(), KernelError>;
+    /// Queues the owned ghosts of level `l` rebuilt, then their M ([`CompMultiStep::refresh_level`]).
+    fn refresh_level(&mut self, l: usize) -> Result<(), KernelError>;
+    /// The fields raised to the slot capacity (after `prepare_moves`).
+    fn fit(&mut self) -> Result<(), KernelError>;
+    /// The range record of the integer path after the queued passes (14.18).
+    fn range_record(&mut self) -> Result<u32, KernelError>;
+    /// Clears the range record.
+    fn clear_range_record(&mut self) -> Result<(), KernelError>;
+    /// This device's slots of the move sources whose (old) owner is `from` and that `to`
+    /// needs ([`crate::multi::peer_list`] with [`NEED_MSRC`] over the old patch list).
+    fn move_list(&mut self, n_patches: u64, from: u32, to: u32) -> Result<Vec<u64>, KernelError>;
+    // ==================== recut: begin (amr_pool.md 14.39)
+    /// This device's slots of the patches that change their owner from `from` (the placement's
+    /// old cuts) to `to` (its new ones) ([`crate::multi::peer_list`] with [`NEED_MIG`]).
+    fn recut_list(&mut self, n_patches: u64, from: u32, to: u32) -> Result<Vec<u64>, KernelError>;
+    // ==================== recut: end
+    // ==================== load movement: begin (amr_pool.md 14.40)
+    /// What [`crate::transit::plan`] needs of the real patches of level `l` this device owns
+    /// (after the queued passes).
+    fn transit_inputs(&mut self, l: usize) -> Result<crate::transit::TransitInputs, KernelError>;
+    /// The roles of the windows ([`CompStepExec::comp_window_roles`]).
+    fn window_roles(&mut self, ring: &[u64], away: &[u64]) -> Result<(), KernelError>;
+    /// Opens or closes a window ([`CompStepExec::comp_window`]).
+    fn window(&mut self, on: bool) -> Result<(), KernelError>;
+    /// The buffers of `rows` for the transit thread, after the queued passes.
+    fn rows_access(&mut self, rows: &[CompRows]) -> Result<crate::transit::RowsAccess, KernelError>;
+    /// `more` more data slots and the fields raised to them, when the pool is one that grows
+    /// (the new slots hold no patch). Returns whether it grew.
+    fn grow_slots(&mut self, more: u64) -> Result<bool, KernelError>;
+    /// `bits` OR-ed into the range record.
+    fn range_or(&mut self, bits: u32) -> Result<(), KernelError>;
+    // ==================== load movement: end
+    /// Refuses a step that does not fit the hooks' state.
+    fn check_hooks(&self, _who: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+    /// Rounds of hook stages at `at`.
+    fn hook_rounds(&self, _at: HookPoint) -> u32 {
+        0
+    }
+    /// Queues round `round` of the hook stages at `at`; what the devices exchange after it.
+    fn hook(&mut self, at: HookPoint, round: u32) -> Result<Vec<HookExchange>, KernelError> {
+        Err(KernelError::invalid(format!("hook {at:?} round {round}: no hooks")))
+    }
+    /// The packed rows of the hooks' own exchange `tag` from this device to device `to`
+    /// (after the queued work; empty: nothing).
+    fn hook_send(&mut self, _tag: u32, _to: u32) -> Result<Vec<u8>, KernelError> {
+        Ok(Vec::new())
+    }
+    /// Takes the rows device `from` sent for own exchange `tag`.
+    fn hook_receive(&mut self, tag: u32, from: u32, _packed: &[u8]) -> Result<(), KernelError> {
+        Err(KernelError::invalid(format!("hook exchange {tag} from device {from}: no hooks")))
+    }
+    // ==================== own exchange peers: begin (amr_pool.md 14.45, C-D75)
+    /// Whether the hooks of this device have rows of their own exchanges for device `to` at
+    /// all ([`CompDeviceHook::sends_to`]).
+    fn hook_sends(&self, _to: u32) -> bool {
+        false
+    }
+    // ==================== own exchange peers: end
+}
+
+/// A point of the step on several devices where hooks run stages (14.29).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookPoint {
+    /// After pass `op` on every device, before what follows it in the schedule.
+    Pass(StepOp),
+    /// After exchange `x` between the devices.
+    Exchanged(Exchange),
+    /// After the last pass and exchange of the step, before its end.
+    End,
+}
+
+/// What the devices exchange after a round of hook stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookExchange {
+    /// An exchange of the step's lists ([`exchange`]).
+    Pool(Exchange),
+    /// The hooks' own exchange `tag`: from every device to every other, the rows
+    /// [`CompStepDevice::hook_send`] gives.
+    Own(u32),
+}
+
+/// Stages a device runs at points of a step on several devices (the open boundaries, the
+/// walls), on its tree and fields.
+pub trait CompDeviceHook<E: CompStepExec> {
+    /// Refuses a step that does not fit the hook's state (`who` names the caller).
+    fn check_step(&self, ms: &CompMultiStep, who: &str) -> Result<(), KernelError>;
+    /// Rounds of stages at `at` (the same on every device).
+    fn rounds(&self, ms: &CompMultiStep, at: HookPoint) -> u32;
+    /// Queues round `round` at `at`; returns what the devices exchange after it (the same on
+    /// every device).
+    fn round(&mut self, ex: &mut E, f: &mut E::CompStepFields, ms: &CompMultiStep, at: HookPoint, round: u32) -> Result<Vec<HookExchange>, KernelError>;
+    /// The packed rows of own exchange `tag` for device `to` (empty: nothing).
+    fn send(&mut self, _ex: &mut E, _f: &mut E::CompStepFields, _tag: u32, _to: u32) -> Result<Vec<u8>, KernelError> {
+        Ok(Vec::new())
+    }
+    /// Takes the rows device `from` sent for own exchange `tag`.
+    fn receive(&mut self, _ex: &mut E, _f: &mut E::CompStepFields, tag: u32, from: u32, _packed: &[u8]) -> Result<(), KernelError> {
+        Err(KernelError::invalid(format!("own exchange {tag} from device {from}: the hook has none")))
+    }
+    // ==================== own exchange peers: begin (amr_pool.md 14.45, C-D75)
+    /// Whether the hook has rows of an own exchange for device `to` at all: the same answer
+    /// through a step (it may change at a regrid). `false` promises that [`send`](Self::send)
+    /// gives nothing for `to` whatever the tag, so neither device waits for the other at the
+    /// hook's own exchanges; a hook with own exchanges says `true` for the devices it sends to.
+    fn sends_to(&self, _to: u32) -> bool {
+        false
+    }
+    // ==================== own exchange peers: end
+}
+
+/// No hooks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoHook;
+
+impl<E: CompStepExec> CompDeviceHook<E> for NoHook {
+    fn check_step(&self, _ms: &CompMultiStep, _who: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    fn rounds(&self, _ms: &CompMultiStep, _at: HookPoint) -> u32 {
+        0
+    }
+
+    fn round(&mut self, _ex: &mut E, _f: &mut E::CompStepFields, _ms: &CompMultiStep, at: HookPoint, round: u32) -> Result<Vec<HookExchange>, KernelError> {
+        Err(KernelError::invalid(format!("NoHook: round {round} at {at:?}")))
+    }
+}
+
+/// A hook that may be absent.
+impl<E: CompStepExec, H: CompDeviceHook<E>> CompDeviceHook<E> for Option<H> {
+    fn check_step(&self, ms: &CompMultiStep, who: &str) -> Result<(), KernelError> {
+        self.as_ref().map_or(Ok(()), |h| h.check_step(ms, who))
+    }
+
+    fn rounds(&self, ms: &CompMultiStep, at: HookPoint) -> u32 {
+        self.as_ref().map_or(0, |h| h.rounds(ms, at))
+    }
+
+    fn round(&mut self, ex: &mut E, f: &mut E::CompStepFields, ms: &CompMultiStep, at: HookPoint, round: u32) -> Result<Vec<HookExchange>, KernelError> {
+        match self {
+            Some(h) => h.round(ex, f, ms, at, round),
+            None => Err(KernelError::invalid(format!("no hook: round {round} at {at:?}"))),
+        }
+    }
+
+    fn send(&mut self, ex: &mut E, f: &mut E::CompStepFields, tag: u32, to: u32) -> Result<Vec<u8>, KernelError> {
+        self.as_mut().map_or(Ok(Vec::new()), |h| h.send(ex, f, tag, to))
+    }
+
+    fn receive(&mut self, ex: &mut E, f: &mut E::CompStepFields, tag: u32, from: u32, packed: &[u8]) -> Result<(), KernelError> {
+        match self {
+            Some(h) => h.receive(ex, f, tag, from, packed),
+            None => Err(KernelError::invalid(format!("no hook: own exchange {tag} from device {from}"))),
+        }
+    }
+
+    fn sends_to(&self, to: u32) -> bool {
+        self.as_ref().is_some_and(|h| h.sends_to(to))
+    }
+}
+
+/// Two hooks: at every point the rounds of the first, then those of the second (the open
+/// boundaries before the walls, as on one device). Own exchange `tag` of the first is `2 tag`,
+/// of the second `2 tag + 1`.
+impl<E: CompStepExec, A: CompDeviceHook<E>, B: CompDeviceHook<E>> CompDeviceHook<E> for (A, B) {
+    fn check_step(&self, ms: &CompMultiStep, who: &str) -> Result<(), KernelError> {
+        self.0.check_step(ms, who)?;
+        self.1.check_step(ms, who)
+    }
+
+    fn rounds(&self, ms: &CompMultiStep, at: HookPoint) -> u32 {
+        self.0.rounds(ms, at) + self.1.rounds(ms, at)
+    }
+
+    fn round(&mut self, ex: &mut E, f: &mut E::CompStepFields, ms: &CompMultiStep, at: HookPoint, round: u32) -> Result<Vec<HookExchange>, KernelError> {
+        let first = self.0.rounds(ms, at);
+        let tagged = |x: Vec<HookExchange>, k: u32| -> Vec<HookExchange> {
+            x.into_iter()
+                .map(|e| match e {
+                    HookExchange::Own(t) => HookExchange::Own(2 * t + k),
+                    other => other,
+                })
+                .collect()
+        };
+        if round < first {
+            Ok(tagged(self.0.round(ex, f, ms, at, round)?, 0))
+        } else {
+            Ok(tagged(self.1.round(ex, f, ms, at, round - first)?, 1))
+        }
+    }
+
+    fn send(&mut self, ex: &mut E, f: &mut E::CompStepFields, tag: u32, to: u32) -> Result<Vec<u8>, KernelError> {
+        if tag % 2 == 0 { self.0.send(ex, f, tag / 2, to) } else { self.1.send(ex, f, tag / 2, to) }
+    }
+
+    fn receive(&mut self, ex: &mut E, f: &mut E::CompStepFields, tag: u32, from: u32, packed: &[u8]) -> Result<(), KernelError> {
+        if tag % 2 == 0 {
+            self.0.receive(ex, f, tag / 2, from, packed)
+        } else {
+            self.1.receive(ex, f, tag / 2, from, packed)
+        }
+    }
+
+    fn sends_to(&self, to: u32) -> bool {
+        self.0.sends_to(to) || self.1.sends_to(to)
+    }
+}
+
+/// A tree, its compressible step fields, its step state and its hooks.
+pub struct CompDevice<E: CompStepExec, H: CompDeviceHook<E> = NoHook> {
+    pub ex: E,
+    pub f: E::CompStepFields,
+    pub ms: CompMultiStep,
+    pub hook: H,
+}
+
+impl<E: CompStepExec + Send, H: CompDeviceHook<E> + Send> CompStepDevice for CompDevice<E, H>
+where
+    E::CompStepFields: Send,
+{
+    fn state(&self) -> &CompMultiStep {
+        &self.ms
+    }
+
+    fn aa(&self) -> bool {
+        E::comp_aa(&self.f)
+    }
+
+    fn run(&mut self, op: StepOp) -> Result<(), KernelError> {
+        self.ms.run(&mut self.ex, &mut self.f, op)
+    }
+
+    fn end_step(&mut self) -> Result<(), KernelError> {
+        self.ms.end_step(&mut self.ex, &mut self.f)
+    }
+
+    fn restrict_level(&mut self, l: usize) -> Result<(), KernelError> {
+        self.ms.restrict_level(&mut self.ex, &mut self.f, l)
+    }
+
+    fn sync(&mut self) -> Result<(), KernelError> {
+        self.ms.sync(&mut self.ex, &mut self.f)
+    }
+
+    fn peer_slots(&mut self, begin: u64, n: u64, from: u32, to: u32, mask: u8) -> Result<Vec<u64>, KernelError> {
+        peer_slots(&mut self.ex, begin, n, from, to, mask)
+    }
+
+    fn gather(&mut self, rows: &[CompRows], slots: &[u64]) -> Result<Vec<u8>, KernelError> {
+        self.ex.comp_gather(&mut self.f, rows, slots)
+    }
+
+    fn scatter(&mut self, rows: &[CompRows], slots: &[u64], packed: &[u8]) -> Result<(), KernelError> {
+        self.ex.comp_scatter(&mut self.f, rows, slots, packed)
+    }
+
+    fn merge(&mut self, parity: u8, sender: u32, slots: &[u64], packed: &[u8]) -> Result<(), KernelError> {
+        self.ex.comp_merge(&mut self.f, parity, sender, slots, packed)
+    }
+
+    fn align_macro(&mut self) -> Result<(), KernelError> {
+        self.ms.align(&mut self.ex, &mut self.f)?;
+        self.ms.macro_all(&mut self.ex, &mut self.f)
+    }
+
+    fn macro_all(&mut self) -> Result<(), KernelError> {
+        self.ms.macro_all(&mut self.ex, &mut self.f)
+    }
+
+    fn refresh_level(&mut self, l: usize) -> Result<(), KernelError> {
+        self.ms.refresh_level(&mut self.ex, &mut self.f, l)
+    }
+
+    fn fit(&mut self) -> Result<(), KernelError> {
+        self.ex.comp_fit(&mut self.f)
+    }
+
+    fn range_record(&mut self) -> Result<u32, KernelError> {
+        self.ex.comp_range(&mut self.f)
+    }
+
+    fn clear_range_record(&mut self) -> Result<(), KernelError> {
+        self.ex.comp_clear_range(&mut self.f)
+    }
+
+    fn move_list(&mut self, n_patches: u64, from: u32, to: u32) -> Result<Vec<u64>, KernelError> {
+        Ok(crate::multi::peer_list(&mut self.ex, n_patches, from, to, NEED_MSRC)?.1)
+    }
+
+    fn recut_list(&mut self, n_patches: u64, from: u32, to: u32) -> Result<Vec<u64>, KernelError> {
+        Ok(crate::multi::peer_list(&mut self.ex, n_patches, from, to, crate::multi::NEED_MIG)?.1)
+    }
+
+    fn transit_inputs(&mut self, l: usize) -> Result<crate::transit::TransitInputs, KernelError> {
+        self.ms.sync(&mut self.ex, &mut self.f)?;
+        crate::transit::inputs(&mut self.ex, &mut self.f, &self.ms, l)
+    }
+
+    fn window_roles(&mut self, ring: &[u64], away: &[u64]) -> Result<(), KernelError> {
+        self.ex.comp_window_roles(&mut self.f, ring, away)
+    }
+
+    fn window(&mut self, on: bool) -> Result<(), KernelError> {
+        self.ex.comp_window(&mut self.f, on)
+    }
+
+    fn rows_access(&mut self, rows: &[CompRows]) -> Result<crate::transit::RowsAccess, KernelError> {
+        self.ex.comp_rows_access(&mut self.f, rows)
+    }
+
+    fn grow_slots(&mut self, more: u64) -> Result<bool, KernelError> {
+        if more == 0 || self.ex.slots_fixed() {
+            return Ok(false);
+        }
+        let cap = self.ex.capacity(crate::tree::Pool::Slots)?;
+        self.ex.grow(crate::tree::Pool::Slots, cap + more)?;
+        self.ex.comp_fit(&mut self.f)?;
+        Ok(true)
+    }
+
+    fn range_or(&mut self, bits: u32) -> Result<(), KernelError> {
+        self.ex.comp_range_or(&mut self.f, bits)
+    }
+
+    fn check_hooks(&self, who: &str) -> Result<(), KernelError> {
+        self.hook.check_step(&self.ms, who)
+    }
+
+    fn hook_rounds(&self, at: HookPoint) -> u32 {
+        self.hook.rounds(&self.ms, at)
+    }
+
+    fn hook(&mut self, at: HookPoint, round: u32) -> Result<Vec<HookExchange>, KernelError> {
+        self.hook.round(&mut self.ex, &mut self.f, &self.ms, at, round)
+    }
+
+    fn hook_send(&mut self, tag: u32, to: u32) -> Result<Vec<u8>, KernelError> {
+        self.hook.send(&mut self.ex, &mut self.f, tag, to)
+    }
+
+    fn hook_receive(&mut self, tag: u32, from: u32, packed: &[u8]) -> Result<(), KernelError> {
+        self.hook.receive(&mut self.ex, &mut self.f, tag, from, packed)
+    }
+
+    fn hook_sends(&self, to: u32) -> bool {
+        self.hook.sends_to(to)
+    }
+}
+
+/// Exchanges of the compressible step, in list order.
+const KINDS: usize = 6;
+
+fn kind(x: Exchange) -> usize {
+    match x {
+        Exchange::Macro(_) => 0,
+        Exchange::Push(_) => 1,
+        Exchange::Post(_) => 2,
+        Exchange::Faces(_) => 3,
+        Exchange::Reflux(_) => 4,
+        Exchange::Children(_) => 5,
+    }
+}
+
+/// The rows of exchange `x` when its level holds its state in `F[parity]` (14.14); with the
+/// AA layout (`aa`) the same rows of `F0`, which holds every parity (14.16).
+pub fn rows_of(x: Exchange, parity: u8, aa: bool) -> Vec<CompRows> {
+    if aa {
+        return rows_of(x, 0, false).into_iter().map(|r| if let CompRows::F(_) = r { CompRows::F(0) } else { r }).collect();
+    }
+    match x {
+        Exchange::Macro(_) => vec![CompRows::M],
+        Exchange::Push(_) | Exchange::Post(_) => vec![CompRows::F(1 - parity)],
+        Exchange::Faces(_) => vec![CompRows::Flux],
+        Exchange::Reflux(_) => vec![CompRows::F(parity), CompRows::Flux],
+        Exchange::Children(_) => vec![CompRows::F(parity), CompRows::State],
+    }
+}
+
+/// The rows a move reads in the old slots of its sources (14.14, regrid step 3): F0, M, E, A
+/// and r.
+pub const MOVE_ROWS: [CompRows; 3] = [CompRows::F(0), CompRows::M, CompRows::State];
+
+/// The exchange lists of one tree (made after every derive): per level and exchange, the
+/// non-empty lists between pairs of devices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompLinks {
+    levels: Vec<[Vec<Link>; KINDS]>,
+}
+
+impl CompLinks {
+    /// The lists of exchange `x`.
+    pub fn of(&self, x: Exchange) -> &[Link] {
+        &self.levels[x.level()][kind(x)]
+    }
+
+    /// The rows of every list once (a size for logs).
+    pub fn rows(&self) -> u64 {
+        self.levels.iter().flatten().flatten().map(|k| k.send.len() as u64).sum()
+    }
+}
+
+fn check_devices(devs: &[&mut dyn CompStepDevice], who: &str) -> Result<(), KernelError> {
+    let Some(first) = devs.first() else {
+        return Err(KernelError::invalid(format!("{who}: no device")));
+    };
+    for (d, dev) in devs.iter().enumerate() {
+        if dev.state().device() != d as u32 {
+            return Err(KernelError::invalid(format!(
+                "{who}: entry {d} is device {}",
+                dev.state().device()
+            )));
+        }
+        if dev.state().derived() != first.state().derived() || dev.state().reflux() != first.state().reflux() {
+            return Err(KernelError::invalid(format!(
+                "{who}: device {d} has another level structure or refluxing"
+            )));
+        }
+        if dev.aa() != first.aa() {
+            return Err(KernelError::invalid(format!("{who}: device {d} has another F layout")));
+        }
+    }
+    Ok(())
+}
+
+/// The exchange lists of the devices' current tree; `devs[d]` must be device `d`, each
+/// prepared ([`CompMultiStep::prepare`]) for the same derive.
+pub fn links(devs: &mut [&mut dyn CompStepDevice]) -> Result<CompLinks, KernelError> {
+    check_devices(devs, "comp_devices::links")?;
+    let derived = devs[0].state().derived().clone();
+    let nd = devs.len();
+    let mut out = CompLinks::default();
+    for l in 0..derived.n_levels() {
+        let r = derived.ranges[l];
+        let (b, n) = (r[0], r[3] - r[0]);
+        let mut lv: [Vec<Link>; KINDS] = Default::default();
+        for owner in 0..nd {
+            for other in 0..nd {
+                if owner == other {
+                    continue;
+                }
+                let (o, h) = (owner as u32, other as u32);
+                // one pair of lists per need mask; Push, Post and Faces share the HALO lists
+                for (mask, kinds) in [
+                    (NEED_HALO | NEED_GSRC, &[Exchange::Macro(l)][..]),
+                    (NEED_HALO, &[Exchange::Push(l), Exchange::Post(l), Exchange::Faces(l)][..]),
+                    (NEED_RFX, &[Exchange::Reflux(l)][..]),
+                    (NEED_CKID, &[Exchange::Children(l)][..]),
+                ] {
+                    let at_owner = devs[owner].peer_slots(b, n, o, h, mask)?;
+                    let at_other = devs[other].peer_slots(b, n, o, h, mask)?;
+                    if at_owner.len() != at_other.len() {
+                        return Err(KernelError::invalid(format!(
+                            "comp_devices::links: level {l} mask {mask:#x}: device {owner} lists {} patches for {other}, which lists {}",
+                            at_owner.len(),
+                            at_other.len()
+                        )));
+                    }
+                    if at_owner.is_empty() {
+                        continue;
+                    }
+                    for &x in kinds {
+                        // the pushed rows go from the holder of the copies to the owner
+                        lv[kind(x)].push(match x {
+                            Exchange::Push(_) => Link {
+                                from: h,
+                                to: o,
+                                send: at_other.clone(),
+                                recv: at_owner.clone(),
+                            },
+                            _ => Link {
+                                from: o,
+                                to: h,
+                                send: at_owner.clone(),
+                                recv: at_other.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        out.levels.push(lv);
+    }
+    Ok(out)
+}
+
+/// Exchange `x` between the devices (every device's queued passes done first). With the AA
+/// layout a push at parity 0 is nothing: the collision wrote no copy (14.16).
+pub fn exchange(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, x: Exchange) -> Result<(), KernelError> {
+    let list = links.of(x);
+    if list.is_empty() {
+        return Ok(());
+    }
+    let parity = devs[0].state().parity(x.level());
+    let aa = devs[0].aa();
+    if aa && parity == 0 && matches!(x, Exchange::Push(_)) {
+        return Ok(());
+    }
+    for (i, d) in devs.iter_mut().enumerate() {
+        timed(|| d.sync(), |t, s| *StepTimes::at(&mut t.sync, i) += s)?;
+    }
+    let rows = rows_of(x, parity, aa);
+    let merge_into = if aa { 0 } else { 1 - parity };
+    for k in list {
+        let (from, to_i) = (k.from as usize, k.to as usize);
+        let packed = timed(|| devs[from].gather(&rows, &k.send), |t, s| *StepTimes::at(&mut t.gather, from) += s)?;
+        let to = &mut devs[to_i];
+        timed(
+            || match x {
+                Exchange::Push(_) => to.merge(merge_into, k.from, &k.recv, &packed),
+                _ => to.scatter(&rows, &k.recv, &packed),
+            },
+            |t, s| {
+                *StepTimes::at(&mut t.scatter, to_i) += s;
+                t.messages += 1;
+                t.bytes += packed.len() as u64;
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// One level-0 step on every device (14.38): each device in its own thread runs the passes of
+/// the schedule in order on the patches it owns, its hooks after every pass, every exchange and
+/// at the end (14.29), and at an exchange sends its rows and waits only for the rows it
+/// receives, so a device runs ahead as far as the rows it needs allow (a GPU with the finer
+/// levels steps them while the CPU steps level 0). Every device computes what [`exchange`]
+/// between the passes gives. `devs[d]` is device `d`; `links` the lists of the current tree
+/// ([`links`]). One device steps in the calling thread.
+pub fn step(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks) -> Result<(), KernelError> {
+    step_transit(devs, links, &mut [])
+}
+
+// ==================== load movement: begin (amr_pool.md 14.40)
+/// One lane of load movement: in every window, patches of device `home` are computed in a
+/// transit buffer (on any device) by a thread of its own and come back.
+pub struct Lane {
+    /// The device whose patches move.
+    pub home: usize,
+    /// The buffer.
+    pub exec: Box<dyn crate::transit::TransitExec>,
+    /// Threads of the row copies of the home's thread (before and after its passes).
+    pub threads: usize,
+    // ==================== async load movement: begin (amr_pool.md 14.42, C-D69)
+    /// Threads of the row copies of the buffer's thread, which run beside the passes of the
+    /// devices: `threads` unless set otherwise.
+    pub buffer_threads: usize,
+    // ==================== async load movement: end
+    plan: crate::transit::TransitPlan,
+    // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
+    /// Host memory for the rows of the plan that wait outside the home's fields.
+    side: Option<crate::transit::SideRows>,
+    /// Bytes of side rows the host did not give the last plan, which was then made anew
+    /// without side rows.
+    side_refused: u64,
+    // ==================== side rows: end
+}
+
+impl Lane {
+    /// A lane without a plan: nothing moves until [`plan_lane`].
+    pub fn new(home: usize, exec: Box<dyn crate::transit::TransitExec>, threads: usize) -> Self {
+        Lane {
+            home,
+            exec,
+            threads,
+            buffer_threads: threads,
+            plan: Default::default(),
+            side: None,
+            side_refused: 0,
+        }
+    }
+
+    /// The plan of the current patch list.
+    pub fn plan(&self) -> &crate::transit::TransitPlan {
+        &self.plan
+    }
+
+    /// Drops the plan (before a regrid, which takes the free slots its rows wait in) and
+    /// gives back the memory of its side rows: nothing moves until the next [`plan_lane`].
+    pub fn release(&mut self) {
+        self.plan = Default::default();
+        self.side = None;
+    }
+
+    // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
+    /// Bytes of host memory the lane holds for the rows that wait outside the home's fields.
+    pub fn side_bytes(&self) -> u64 {
+        self.side.as_ref().map_or(0, |s| s.bytes())
+    }
+
+    /// Bytes of side rows the host did not give the last plan (0: it gave them, or none were
+    /// asked for).
+    pub fn side_refused(&self) -> u64 {
+        self.side_refused
+    }
+    // ==================== side rows: end
+}
+
+/// Plans the lane for the current tree (after every derive, with its [`links`]): at most
+/// `max_moved` patches of the finest level that the home owns, in chunks that fit the lane's
+/// buffer, and their roles in the windows on the home. Nothing moves on a tree of one level,
+/// without the AA layout, or when no patch may move ([`crate::transit::plan`]). The rows that
+/// wait during a window lie in the slots of the home's fields that hold no patch now: the
+/// plan is good until the next derive. Those that find no slot lie in at most `side_bytes`
+/// bytes of host memory that the lane takes for them until [`Lane::release`] (14.50), when
+/// the home's rows are in host memory.
+pub fn plan_lane(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lane: &mut Lane, max_moved: u64, side_bytes: u64) -> Result<(), KernelError> {
+    let who = "comp_devices::plan_lane";
+    check_devices(devs, who)?;
+    if lane.home >= devs.len() {
+        return Err(KernelError::invalid(format!("{who}: home {} of {} devices", lane.home, devs.len())));
+    }
+    let dev = &mut *devs[lane.home];
+    let nl = dev.state().derived().n_levels();
+    if links.levels.len() != nl {
+        return Err(KernelError::invalid(format!("{who}: the lists are of another tree")));
+    }
+    lane.plan = Default::default();
+    lane.side = None;
+    lane.side_refused = 0;
+    dev.window_roles(&[], &[])?;
+    if nl < 2 || max_moved == 0 || !dev.aa() {
+        return Ok(());
+    }
+    let l = nl - 1;
+    let mut inp = dev.transit_inputs(l)?;
+    // side rows are host memory beside rows in host memory (14.50)
+    let side_bytes = if dev.rows_access(&crate::transit::DOWN_ROWS)?.in_host() { side_bytes } else { 0 };
+    // the slots of the home in the exchanges inside a window
+    let me = lane.home as u32;
+    let mut barred = Vec::new();
+    for x in [Exchange::Macro(l), Exchange::Push(l), Exchange::Post(l), Exchange::Faces(l), Exchange::Reflux(l)] {
+        for k in links.of(x) {
+            if k.from == me {
+                barred.extend_from_slice(&k.send);
+            }
+            if k.to == me {
+                barred.extend_from_slice(&k.recv);
+            }
+        }
+    }
+    let mut plan = crate::transit::plan(l, &inp, &barred, lane.exec.capacity(), max_moved, side_bytes)?;
+    if plan.short && dev.grow_slots(plan.wanted - plan.free)? {
+        // a pool that grows: it grows for the rows that wait as it does for a regrid
+        inp = dev.transit_inputs(l)?;
+        plan = crate::transit::plan(l, &inp, &barred, lane.exec.capacity(), max_moved, side_bytes)?;
+    }
+    // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
+    if plan.side_rows() > 0 {
+        match crate::transit::SideRows::new(plan.side_kept, plan.side_held) {
+            Ok(side) => lane.side = Some(side),
+            Err(_) => {
+                // the host does not give the memory: the plan the free slots alone allow
+                lane.side_refused = plan.side_bytes();
+                plan = crate::transit::plan(l, &inp, &barred, lane.exec.capacity(), max_moved, 0)?;
+            }
+        }
+    }
+    // ==================== side rows: end
+    dev.window_roles(&plan.ring, &plan.away)?;
+    lane.plan = plan;
+    Ok(())
+}
+
+/// The home's end of a lane during a step.
+struct HomeEnd<'a> {
+    plan: &'a crate::transit::TransitPlan,
+    /// The side rows of the plan (14.50).
+    side: Option<&'a crate::transit::SideRows>,
+    threads: usize,
+    tx: Sender<crate::transit::WindowJob>,
+    rx: Receiver<Result<WindowDone, KernelError>>,
+    open: bool,
+    /// When the open window began.
+    since: Instant,
+}
+
+/// What the buffer's thread hands back at the end of a window.
+struct WindowDone {
+    range: u32,
+}
+
+/// The buffer's thread of a lane: one window after the other until the home's thread ends.
+fn transit_thread(
+    exec: &mut dyn crate::transit::TransitExec,
+    plan: &crate::transit::TransitPlan,
+    threads: usize,
+    rx: Receiver<crate::transit::WindowJob>,
+    tx: Sender<Result<WindowDone, KernelError>>,
+) {
+    while let Ok(mut job) = rx.recv() {
+        let mut tt = crate::transit::TransitTimes::default();
+        // SAFETY: until it has this thread's answer, the home's thread runs only the passes
+        // and exchanges of the window with the plan's roles (window_begin, window_end).
+        let r = unsafe { crate::transit::window_work(exec, plan, &mut job, threads, &mut tt) };
+        if let Ok(mut t) = TIMES.lock() {
+            t.transit.add(&tt);
+        }
+        let failed = r.is_err();
+        let out = r.map(|range| WindowDone { range });
+        if tx.send(out).is_err() || failed {
+            break;
+        }
+    }
+}
+
+/// The start of a window on the home's thread: the rows the home's passes will change are
+/// kept, the buffer's thread starts, the home's passes take the window's roles.
+fn window_begin(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize) -> Result<(), KernelError> {
+    let who = "comp_devices::step_transit";
+    let l = h.plan.level;
+    if !dev.aa() || dev.state().parity(l) != 0 {
+        return Err(KernelError::invalid(format!(
+            "{who}: device {me}: a window of level {l} at parity {} (load movement needs the AA layout and windows that start at parity 0)",
+            dev.state().parity(l)
+        )));
+    }
+    h.since = Instant::now();
+    // the roles first: without them (a prepare since the plan) nothing may start
+    dev.window(true)?;
+    let access = dev.rows_access(&crate::transit::DOWN_ROWS)?.with_side(h.side)?;
+    // SAFETY: the fields of this device, whose passes are done (rows_access waited); no other
+    // thread uses them now, and the plan is of their patch list (a prepare drops the roles).
+    timed(
+        || unsafe { crate::transit::snapshot(&access, h.plan, h.threads) },
+        |t, s| t.transit.snapshot += s,
+    )?;
+    let prm = dev.state().window_params(l)?;
+    let job = crate::transit::WindowJob { access, prm };
+    h.tx.send(job).map_err(|_| KernelError::invalid(format!("{who}: the transit thread of device {me} stopped {PEER_STOPPED}")))?;
+    h.open = true;
+    Ok(())
+}
+
+/// The end of a window on the home's thread: waits for the buffer's thread, then puts back
+/// the results that waited for the home's passes.
+fn window_end(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize) -> Result<(), KernelError> {
+    let who = "comp_devices::step_transit";
+    // the home's own passes of the window are queued: they are done when the rows are asked
+    // for, which the time of the open window counts
+    let access = dev.rows_access(&crate::transit::DOWN_ROWS)?.with_side(h.side)?;
+    if let Ok(mut t) = TIMES.lock() {
+        t.transit.open += h.since.elapsed().as_secs_f64();
+    }
+    let done = timed(|| h.rx.recv(), |t, s| t.transit.wait += s)
+        .map_err(|_| KernelError::invalid(format!("{who}: the transit thread of device {me} stopped {PEER_STOPPED}")))??;
+    dev.window(false)?;
+    // SAFETY: the fields of this device; the buffer's thread is done with them, the passes too.
+    timed(
+        || unsafe { crate::transit::commit(&access, h.plan, h.threads) },
+        |t, s| t.transit.commit += s,
+    )?;
+    dev.range_or(done.range)?;
+    h.open = false;
+    Ok(())
+}
+
+/// [`step`] with load movement (14.40): in every window (the two sub-steps of the finest level
+/// between two steps of the level above) the patches of each lane's plan are computed in the
+/// lane's buffer instead of on their home, with the same bits. A lane without a plan moves
+/// nothing; a lane's plan is that of the current tree ([`plan_lane`] after every derive).
+pub fn step_transit(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lanes: &mut [Lane]) -> Result<(), KernelError> {
+    let who = "comp_devices::step";
+    check_devices(devs, who)?;
+    let nl = devs[0].state().derived().n_levels();
+    if links.levels.len() != nl {
+        return Err(KernelError::invalid("comp_devices::step: the lists are of another tree"));
+    }
+    for d in devs.iter() {
+        d.check_hooks(who)?;
+    }
+    let start = Instant::now();
+    let ops = devs[0].state().schedule();
+    // ==================== own exchange peers: begin (amr_pool.md 14.45, C-D75)
+    let nd = devs.len();
+    // LBM_OWN_EXCHANGE_ALL: every device passes every other a message at every own exchange,
+    // as before C-D75 (a measurement)
+    let all = std::env::var_os("LBM_OWN_EXCHANGE_ALL").is_some();
+    let own: Vec<Vec<bool>> = devs.iter().map(|d| (0..nd).map(|to| all || d.hook_sends(to as u32)).collect()).collect();
+    let mut wires = wires(&own);
+    // ==================== own exchange peers: end
+    let mut ends: Vec<Option<HomeEnd>> = (0..devs.len()).map(|_| None).collect();
+    let mut workers = Vec::new();
+    for lane in lanes.iter_mut().filter(|l| !l.plan.is_empty()) {
+        if lane.home >= devs.len() || ends[lane.home].is_some() || lane.plan.level + 1 != nl {
+            return Err(KernelError::invalid(format!(
+                "{who}: a lane of device {} with a plan of level {} ({} devices, {nl} levels, one lane per device)",
+                lane.home,
+                lane.plan.level,
+                devs.len()
+            )));
+        }
+        let (job_tx, job_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let Lane {
+            home,
+            exec,
+            threads,
+            buffer_threads,
+            plan,
+            side,
+            ..
+        } = lane;
+        // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
+        let held = side.as_ref().map_or((0, 0), |s| s.rows());
+        if held != (plan.side_kept, plan.side_held) {
+            return Err(KernelError::invalid(format!(
+                "{who}: the lane of device {home} holds memory for {held:?} side rows and its plan has {:?}",
+                (plan.side_kept, plan.side_held)
+            )));
+        }
+        // ==================== side rows: end
+        ends[*home] = Some(HomeEnd {
+            plan: &*plan,
+            side: side.as_ref(),
+            threads: *threads,
+            tx: job_tx,
+            rx: done_rx,
+            open: false,
+            since: Instant::now(),
+        });
+        workers.push((&mut **exec, &*plan, *buffer_threads, job_rx, done_tx));
+    }
+    let results: Vec<Result<(), KernelError>> = if devs.len() == 1 && workers.is_empty() {
+        vec![device_step(&mut *devs[0], links, &ops, &mut wires[0], None)]
+    } else {
+        std::thread::scope(|s| {
+            let transit: Vec<_> = workers
+                .into_iter()
+                .map(|(exec, plan, threads, rx, tx)| s.spawn(move || transit_thread(exec, plan, threads, rx, tx)))
+                .collect();
+            let handles: Vec<_> = devs
+                .iter_mut()
+                .zip(wires)
+                .zip(ends)
+                .map(|((dev, mut wire), mut end)| {
+                    let ops = &ops;
+                    // the wire goes with the thread: a device that stops drops its ends, and
+                    // a peer waiting for it stops too (the lane's end likewise)
+                    s.spawn(move || device_step(&mut **dev, links, ops, &mut wire, end.as_mut()))
+                })
+                .collect();
+            let mut out: Vec<Result<(), KernelError>> = handles
+                .into_iter()
+                .enumerate()
+                .map(|(d, h)| {
+                    h.join().unwrap_or_else(|_| Err(KernelError::invalid(format!("comp_devices::step: the thread of device {d} panicked"))))
+                })
+                .collect();
+            for h in transit {
+                if h.join().is_err() {
+                    out.push(Err(KernelError::invalid("comp_devices::step: a transit thread panicked")));
+                }
+            }
+            out
+        })
+    };
+    // the error of the device that stopped first, not of the peers that stopped after it
+    let mut first = None;
+    for r in results {
+        if let Err(e) = r {
+            if !e.message.contains(PEER_STOPPED) {
+                return Err(e);
+            }
+            first.get_or_insert(e);
+        }
+    }
+    if let Some(e) = first {
+        return Err(e);
+    }
+    if let Ok(mut t) = TIMES.lock() {
+        t.steps += 1;
+        t.total += start.elapsed().as_secs_f64();
+    }
+    Ok(())
+}
+// ==================== load movement: end
+
+// ==================== device threads: begin (amr_pool.md 14.38)
+/// A message between two device threads: the exchange it belongs to (its number in the
+/// step and what it is) and the packed rows.
+struct Msg {
+    seq: u64,
+    what: HookExchange,
+    packed: Vec<u8>,
+}
+
+/// One device's ends of the channels of a step: `tx[p]` to device `p`, `rx[p]` from it, and
+/// the number of the exchange the device is at (every device counts the same exchanges).
+struct Wire {
+    me: usize,
+    tx: Vec<Option<Sender<Msg>>>,
+    rx: Vec<Option<Receiver<Msg>>>,
+    seq: u64,
+    // ==================== own exchange peers: begin (amr_pool.md 14.45, C-D75)
+    /// `own_out[p]`: the hooks of this device have rows of their own exchanges for device `p`;
+    /// `own_in[p]`: those of device `p` have rows for this one
+    /// ([`CompStepDevice::hook_sends`], asked of every device before the step).
+    own_out: Vec<bool>,
+    own_in: Vec<bool>,
+    // ==================== own exchange peers: end
+}
+
+/// The mark of the error of a device whose peer stopped first.
+const PEER_STOPPED: &str = "(the peer stopped first)";
+
+/// The least wait [`Wire::recv`] reports (`LBM_STEP_WAITS`, seconds), if any.
+static WAIT_TRACE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+
+/// The channels of the devices, one wire per device; `own[from][to]`: the hooks of device
+/// `from` have rows of their own exchanges for device `to`.
+fn wires(own: &[Vec<bool>]) -> Vec<Wire> {
+    let n = own.len();
+    let mut out: Vec<Wire> = (0..n)
+        .map(|me| Wire {
+            me,
+            tx: (0..n).map(|_| None).collect(),
+            rx: (0..n).map(|_| None).collect(),
+            seq: 0,
+            own_out: own[me].clone(),
+            own_in: (0..n).map(|from| own[from][me]).collect(),
+        })
+        .collect();
+    for from in 0..n {
+        for to in 0..n {
+            if from != to {
+                let (tx, rx) = channel();
+                out[from].tx[to] = Some(tx);
+                out[to].rx[from] = Some(rx);
+            }
+        }
+    }
+    out
+}
+
+impl Wire {
+    fn send(&self, to: usize, what: HookExchange, packed: Vec<u8>) -> Result<(), KernelError> {
+        let me = self.me;
+        self.tx[to].as_ref().expect("a peer").send(Msg { seq: self.seq, what, packed }).map_err(|_| {
+            KernelError::invalid(format!("comp_devices: device {to} stopped before device {me} sent it {what:?} {PEER_STOPPED}"))
+        })
+    }
+
+    /// The rows device `from` sent for `what` (the time spent waiting for them counted).
+    fn recv(&self, from: usize, what: HookExchange) -> Result<Vec<u8>, KernelError> {
+        let me = self.me;
+        // LBM_STEP_WAITS=<seconds>: every wait at least that long, on stderr (a measurement)
+        let since = Instant::now();
+        let m = timed(
+            || self.rx[from].as_ref().expect("a peer").recv(),
+            |t, s| *StepTimes::at(&mut t.wait, me) += s,
+        );
+        if let Some(least) = *WAIT_TRACE.get_or_init(|| std::env::var("LBM_STEP_WAITS").ok().and_then(|v| v.parse::<f64>().ok())) {
+            let s = since.elapsed().as_secs_f64();
+            if s >= least {
+                eprintln!("comp_devices: device {me} waited {s:.3} s for {what:?} of device {from} (exchange {})", self.seq);
+            }
+        }
+        let m = m
+        .map_err(|_| KernelError::invalid(format!("comp_devices: device {from} stopped before sending {what:?} to device {me} {PEER_STOPPED}")))?;
+        if m.seq != self.seq || m.what != what {
+            return Err(KernelError::invalid(format!(
+                "comp_devices: device {from} sent {:?} (exchange {}) where device {me} waits for {what:?} (exchange {}): the devices ask for different exchanges",
+                m.what, m.seq, self.seq
+            )));
+        }
+        Ok(m.packed)
+    }
+}
+
+/// Exchange `x` of one device's thread: its rows to every receiver of the lists, then the rows
+/// of every sender in the order of the lists. A device sends its owned rows (its copies' pushed
+/// rows for [`Exchange::Push`]) and receives into others, so its sends and receives of one
+/// exchange do not touch the same rows, and the result is the one of [`exchange`].
+fn exchange_thread(dev: &mut dyn CompStepDevice, links: &CompLinks, x: Exchange, wire: &mut Wire) -> Result<(), KernelError> {
+    wire.seq += 1;
+    let list = links.of(x);
+    if list.is_empty() {
+        return Ok(());
+    }
+    let parity = dev.state().parity(x.level());
+    let aa = dev.aa();
+    if aa && parity == 0 && matches!(x, Exchange::Push(_)) {
+        return Ok(());
+    }
+    let me = wire.me;
+    let me32 = me as u32;
+    if !list.iter().any(|k| k.from == me32 || k.to == me32) {
+        return Ok(());
+    }
+    timed(|| dev.sync(), |t, s| *StepTimes::at(&mut t.sync, me) += s)?;
+    let rows = rows_of(x, parity, aa);
+    for k in list.iter().filter(|k| k.from == me32) {
+        let packed = timed(|| dev.gather(&rows, &k.send), |t, s| *StepTimes::at(&mut t.gather, me) += s)?;
+        if let Ok(mut t) = TIMES.lock() {
+            t.messages += 1;
+            t.bytes += packed.len() as u64;
+        }
+        wire.send(k.to as usize, HookExchange::Pool(x), packed)?;
+    }
+    let merge_into = if aa { 0 } else { 1 - parity };
+    for k in list.iter().filter(|k| k.to == me32) {
+        let packed = wire.recv(k.from as usize, HookExchange::Pool(x))?;
+        timed(
+            || match x {
+                Exchange::Push(_) => dev.merge(merge_into, k.from, &k.recv, &packed),
+                _ => dev.scatter(&rows, &k.recv, &packed),
+            },
+            |t, s| *StepTimes::at(&mut t.scatter, me) += s,
+        )?;
+    }
+    Ok(())
+}
+
+/// The hooks' own exchange `tag` of one device's thread: its rows for every device its hooks
+/// send to (an empty message too, so the receiver knows), then the rows of every device whose
+/// hooks send to this one, in device order. Two devices whose hooks have nothing for each
+/// other (C-D75: known before the step) pass no message, so neither waits for the other here:
+/// a device without walls steps its levels while the device with the walls runs ahead.
+fn own_exchange_thread(dev: &mut dyn CompStepDevice, tag: u32, wire: &mut Wire) -> Result<(), KernelError> {
+    wire.seq += 1;
+    let me = wire.me;
+    let nd = wire.tx.len();
+    // ==================== own exchange peers: begin (amr_pool.md 14.45, C-D75)
+    if (0..nd).any(|p| p != me && (wire.own_out[p] || wire.own_in[p])) {
+        timed(|| dev.sync(), |t, s| *StepTimes::at(&mut t.sync, me) += s)?;
+    }
+    // ==================== own exchange peers: end
+    for to in (0..nd).filter(|&to| to != me) {
+        let packed = timed(|| dev.hook_send(tag, to as u32), |t, s| *StepTimes::at(&mut t.gather, me) += s)?;
+        // ==================== own exchange peers: begin (amr_pool.md 14.45, C-D75)
+        if !wire.own_out[to] {
+            if !packed.is_empty() {
+                return Err(KernelError::invalid(format!(
+                    "comp_devices: the hooks of device {me} have rows of own exchange {tag} for device {to}, to which they said they send none"
+                )));
+            }
+            continue;
+        }
+        // ==================== own exchange peers: end
+        if !packed.is_empty() {
+            if let Ok(mut t) = TIMES.lock() {
+                t.messages += 1;
+                t.bytes += packed.len() as u64;
+            }
+        }
+        wire.send(to, HookExchange::Own(tag), packed)?;
+    }
+    for from in (0..nd).filter(|&from| from != me && wire.own_in[from]) {
+        let packed = wire.recv(from, HookExchange::Own(tag))?;
+        if !packed.is_empty() {
+            timed(|| dev.hook_receive(tag, from as u32, &packed), |t, s| *StepTimes::at(&mut t.scatter, me) += s)?;
+        }
+    }
+    Ok(())
+}
+
+/// The rounds of the hooks at `at` in one device's thread, each followed by its exchanges.
+fn hooks_thread(dev: &mut dyn CompStepDevice, links: &CompLinks, at: HookPoint, wire: &mut Wire) -> Result<(), KernelError> {
+    let me = wire.me;
+    for round in 0..dev.hook_rounds(at) {
+        let xs = timed(|| dev.hook(at, round), |t, s| *StepTimes::at(&mut t.hooks, me) += s)?;
+        for x in xs {
+            match x {
+                HookExchange::Pool(x) => exchange_thread(dev, links, x, wire)?,
+                HookExchange::Own(tag) => own_exchange_thread(dev, tag, wire)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One level-0 step of one device in its own thread: the schedule in order, each exchange
+/// waiting only for the rows this device receives.
+fn device_step(
+    dev: &mut dyn CompStepDevice,
+    links: &CompLinks,
+    ops: &[StepOp],
+    wire: &mut Wire,
+    mut home: Option<&mut HomeEnd>,
+) -> Result<(), KernelError> {
+    let me = wire.me;
+    for &op in ops {
+        let t0 = Instant::now();
+        // a window of load movement (14.40): from the first pass of the two sub-steps of the
+        // finest level to the exchange of its children
+        if let Some(h) = home.as_deref_mut() {
+            if !h.open && op == StepOp::Macro(h.plan.level) {
+                window_begin(dev, h, me)?;
+            } else if h.open && op == StepOp::Exchange(Exchange::Children(h.plan.level)) {
+                window_end(dev, h, me)?;
+            }
+        }
+        match op {
+            StepOp::Exchange(x) => {
+                exchange_thread(dev, links, x, wire)?;
+                hooks_thread(dev, links, HookPoint::Exchanged(x), wire)?;
+            }
+            _ => {
+                timed(|| dev.run(op), |t, s| *StepTimes::at(&mut t.run, me) += s)?;
+                hooks_thread(dev, links, HookPoint::Pass(op), wire)?;
+            }
+        }
+        if me == 0 {
+            if let Ok(mut t) = TIMES.lock() {
+                *StepTimes::at(&mut t.level, op_level(op)) += t0.elapsed().as_secs_f64();
+            }
+        }
+    }
+    if home.is_some_and(|h| h.open) {
+        return Err(KernelError::invalid(format!("comp_devices::step: device {me}: a window of load movement was left open")));
+    }
+    hooks_thread(dev, links, HookPoint::End, wire)?;
+    timed(|| dev.end_step(), |t, s| *StepTimes::at(&mut t.run, me) += s)
+}
+// ==================== device threads: end
+
+/// The range record of the integer path over the devices: the OR of every device's (14.18).
+pub fn range_record(devs: &mut [&mut dyn CompStepDevice]) -> Result<u32, KernelError> {
+    let mut r = 0;
+    for d in devs.iter_mut() {
+        r |= d.range_record()?;
+    }
+    Ok(r)
+}
+
+/// Clears the range record of every device.
+pub fn clear_range_record(devs: &mut [&mut dyn CompStepDevice]) -> Result<(), KernelError> {
+    for d in devs.iter_mut() {
+        d.clear_range_record()?;
+    }
+    Ok(())
+}
+
+/// The covered patches of every level from their children, finest pair first, with the
+/// children exchanged before each level (the start of a run, the end of a regrid after every
+/// device's [`CompMultiStep::prepare`] and new [`links`]).
+pub fn restrict_all(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks) -> Result<(), KernelError> {
+    check_devices(devs, "comp_devices::restrict_all")?;
+    let nl = devs[0].state().derived().n_levels();
+    for l in (0..nl.saturating_sub(1)).rev() {
+        exchange(devs, links, Exchange::Children(l + 1))?;
+        for d in devs.iter_mut() {
+            d.restrict_level(l)?;
+        }
+    }
+    for d in devs.iter_mut() {
+        d.sync()?;
+    }
+    Ok(())
+}
+
+/// The start of a regrid on every device (14.14, regrid steps 1 and 2): `align` and M of
+/// every owned patch, M exchanged, then level by level from level 1 the owned ghosts rebuilt
+/// with their M and M exchanged again (a ghost of level `l + 1` reads the ghosts of level `l`).
+/// Complete when it returns.
+pub fn regrid_begin(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks) -> Result<(), KernelError> {
+    macro_levels(devs, links, true, "comp_devices::regrid_begin")
+}
+
+/// M of the present state on every device (14.32, C-D40: outputs, samples, checkpoints):
+/// [`regrid_begin`] without the `align`, so at any parity. Complete when it returns.
+pub fn current(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks) -> Result<(), KernelError> {
+    macro_levels(devs, links, false, "comp_devices::current")
+}
+
+fn macro_levels(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, align: bool, who: &str) -> Result<(), KernelError> {
+    check_devices(devs, who)?;
+    let nl = devs[0].state().derived().n_levels();
+    if links.levels.len() != nl {
+        return Err(KernelError::invalid(format!("{who}: the lists are of another tree")));
+    }
+    for d in devs.iter_mut() {
+        if align {
+            d.align_macro()?;
+        } else {
+            d.macro_all()?;
+        }
+    }
+    if nl > 0 {
+        exchange(devs, links, Exchange::Macro(0))?;
+    }
+    for l in 1..nl {
+        for d in devs.iter_mut() {
+            d.refresh_level(l)?;
+        }
+        exchange(devs, links, Exchange::Macro(l))?;
+    }
+    for d in devs.iter_mut() {
+        d.sync()?;
+    }
+    Ok(())
+}
+
+/// The old rows the moves read (regrid step 3, 8.4): after the decision, `prepare_moves`,
+/// [`CompStepDevice::fit`] and `save_rows` on every device, F0, M, E, A and r of every move
+/// source from its owner to every device that needs it. `n_patches` is the old patch count.
+pub fn move_sources(devs: &mut [&mut dyn CompStepDevice], n_patches: u64) -> Result<u64, KernelError> {
+    let nd = devs.len();
+    let mut rows = 0u64;
+    for from in 0..nd {
+        for to in 0..nd {
+            if from == to {
+                continue;
+            }
+            let (a, b) = (from as u32, to as u32);
+            let send = devs[from].move_list(n_patches, a, b)?;
+            let recv = devs[to].move_list(n_patches, a, b)?;
+            if send.len() != recv.len() {
+                return Err(KernelError::invalid(format!(
+                    "comp_devices::move_sources: device {from} lists {} move sources for {to}, which lists {}",
+                    send.len(),
+                    recv.len()
+                )));
+            }
+            if send.is_empty() {
+                continue;
+            }
+            let packed = devs[from].gather(&MOVE_ROWS, &send)?;
+            devs[to].scatter(&MOVE_ROWS, &recv, &packed)?;
+            rows += send.len() as u64;
+        }
+    }
+    Ok(rows)
+}
+
+// ==================== recut: begin (amr_pool.md 14.39)
+/// The rows a patch takes along when it changes its owner (8.7): the state between two steps
+/// (F in the one buffer, M, E, A, r) and the cell flags.
+pub const RECUT_ROWS: [CompRows; 4] = [CompRows::F(0), CompRows::M, CompRows::State, CompRows::Flags];
+
+/// Step 3 of a recut (8.7), after `prepare_recut` on every device (the placements hold the new
+/// cuts and the old ones): every patch whose owner changes goes from its old owner to its new
+/// one, `piece` patches at a time, so that no buffer holds more than a piece. `n_patches` is
+/// the patch count of the tree. Returns the patches moved.
+pub fn recut_rows(devs: &mut [&mut dyn CompStepDevice], n_patches: u64, piece: usize) -> Result<u64, KernelError> {
+    let nd = devs.len();
+    let piece = piece.max(1);
+    let mut rows = 0u64;
+    for from in 0..nd {
+        for to in 0..nd {
+            if from == to {
+                continue;
+            }
+            let (a, b) = (from as u32, to as u32);
+            let send = devs[from].recut_list(n_patches, a, b)?;
+            let recv = devs[to].recut_list(n_patches, a, b)?;
+            if send.len() != recv.len() {
+                return Err(KernelError::invalid(format!(
+                    "comp_devices::recut_rows: device {from} lists {} patches for {to}, which lists {}",
+                    send.len(),
+                    recv.len()
+                )));
+            }
+            for (s, r) in send.chunks(piece).zip(recv.chunks(piece)) {
+                let packed = devs[from].gather(&RECUT_ROWS, s)?;
+                devs[to].scatter(&RECUT_ROWS, r, &packed)?;
+            }
+            rows += send.len() as u64;
+        }
+    }
+    Ok(rows)
+}
+// ==================== recut: end
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_follow_the_parity() {
+        assert_eq!(rows_of(Exchange::Push(1), 0, false), vec![CompRows::F(1)]);
+        assert_eq!(rows_of(Exchange::Post(1), 1, false), vec![CompRows::F(0)]);
+        assert_eq!(rows_of(Exchange::Reflux(2), 1, false), vec![CompRows::F(1), CompRows::Flux]);
+        assert_eq!(rows_of(Exchange::Children(1), 0, false), vec![CompRows::F(0), CompRows::State]);
+        // the AA layout: every parity in F0
+        assert_eq!(rows_of(Exchange::Push(1), 0, true), vec![CompRows::F(0)]);
+        assert_eq!(rows_of(Exchange::Reflux(2), 1, true), vec![CompRows::F(0), CompRows::Flux]);
+        assert_eq!(rows_of(Exchange::Macro(0), 1, true), vec![CompRows::M]);
+        assert_eq!(Exchange::Faces(0).mask(), NEED_HALO);
+    }
+}

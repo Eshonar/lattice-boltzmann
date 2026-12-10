@@ -1,0 +1,147 @@
+# Lid-driven cavity, Re = 1000.
+#
+# A cube of 1 m whose top wall (the lid, z = 1) slides in +x at 1 m/s. All quantities are
+# in SI units. Step counts are steps of the coarsest grid level.
+#
+# Keys marked [runtime] may be edited while the run is in progress: the solver re-reads
+# this file when it changes and applies them at the next step boundary. Changes to all
+# other keys are reported in the log and take effect when the run is started again.
+
+[case]
+name = "cavity3d"
+# Everything the run writes goes here (default: runs/<name>).
+output_dir = "runs/cavity3d"
+
+[reference]
+length = 1.0               # m, edge of the cavity
+velocity = 1.0             # m/s, speed of the lid
+# The time step follows from one of these two keys (give exactly one):
+lattice_velocity = 0.05    # lid speed in lattice units: dt0 = 0.05 * dx0 / velocity
+# sound_speed = 340.0      # m/s: dt0 = dx0 / (sqrt(3) * sound_speed)
+
+[fluid]
+# Physical properties of the fluid. They are not numerical knobs: use the values of the
+# fluid you want to simulate.
+density = 1.0                  # kg/m^3
+viscosity = 1.0e-3             # m^2/s, kinematic shear viscosity -> Re = 1 * 1 / 1e-3 = 1000   [runtime]
+bulk_viscosity_ratio = 0.6     # bulk viscosity / shear viscosity; 0.6 is air                  [runtime]
+
+[domain]
+min = [0.0, 0.0, 0.0]
+max = [1.0, 1.0, 1.0]
+dx0 = 0.015625                 # 1/64 m: 64 cells (16 patches of 4 cells) along each edge
+periodic = [false, false, false]
+
+# The six faces of the box. A face that is not listed is a wall at rest (or periodic
+# when its axis is periodic), so only the lid needs an entry; the others are written
+# out here to show the form.
+[boundary.xmin]
+type = "wall"
+[boundary.xmax]
+type = "wall"
+[boundary.ymin]
+type = "wall"
+[boundary.ymax]
+type = "wall"
+[boundary.zmin]
+type = "wall"
+[boundary.zmax]
+type = "wall"
+velocity = [1.0, 0.0, 0.0]     # m/s, in the plane of the wall                                [runtime]
+
+# A lid that spins about the vertical axis through its centre, instead of or on top of
+# sliding, would be declared like this (the surface velocity is omega x (r - origin)):
+# [[rotating_wall]]
+# face = "zmax"                  # a face of type "wall"; or geometry = "<name of a [[geometry]]>"
+# axis = [0.0, 0.0, 1.0]         # normal to the face
+# origin = [0.5, 0.5, 1.0]       # a point on the axis, m
+# omega = 1.0                    # rad/s, right-handed about the axis                         [runtime]
+
+[collision]
+sigma = 0.98                   # blend factor of the stress, 0 to 1                           [runtime]
+wale_constant = 0.0            # laminar flow: subgrid model off (0.325 switches it on)       [runtime]
+
+[startup]
+# The flow starts at rest and the lid is brought up to its speed smoothly, so that no
+# pressure wave is sent through the cavity. Leave the key out for the default, five
+# times reference.length / reference.velocity (5 s here); 0 starts at full speed.
+ramp_time = 5.0                # s                                                            [runtime]
+
+# Planned changes of the lid speed. Each entry is one smooth transition: at `start` the
+# lid leaves the speed it has and reaches `value` after `duration` (default:
+# startup.ramp_time). Here the lid would slow down to half speed from t = 40 s to 42 s.
+# [[schedule]]
+# key = "boundary.zmax.velocity"
+# start = 40.0                   # s
+# value = [0.5, 0.0, 0.0]        # m/s
+# duration = 2.0                 # s
+
+[storage]
+format = "fp64"                # "fp64", or "fx64" together with frac_bits
+# frac_bits = 56
+
+[output.vtk]
+interval = 2000                # steps between .vtu files; 0 = none                           [runtime]
+fields = ["density", "velocity"]                                                            # [runtime]
+compress = true                                                                             # [runtime]
+solid_cells = false            # false: fluid cells only; true: solid cells as well           [runtime]
+precision = "float32"          # or "float64": the values as the solver holds them, twice the size   [runtime]
+
+# The wall as the grid reconstructs it, as triangles with values on them (.vtp files).
+[output.surface]
+interval = 0                   # steps between .vtp files; 0 = none                           [runtime]
+fields = ["pressure", "wall_shear_stress"]                                                  # [runtime]
+compress = true                                                                             # [runtime]
+
+# PNG slices. Any number of [[output.slice]] blocks; all of their keys are [runtime].
+[[output.slice]]
+name = "mid_speed"
+plane = "y"                    # normal of the cutting plane
+position = 0.5                 # m
+field = "velocity_magnitude"
+range = "auto"                 # or [min, max]
+colormap = "viridis"           # viridis | diverging | grey
+interval = 500                 # steps between images; 0 = only when asked for over TCP
+scale = 4                      # each cell becomes 4 x 4 pixels
+
+[[output.slice]]
+name = "mid_ux"
+plane = "y"
+position = 0.5
+field = "velocity_x"
+range = [-1.0, 1.0]
+colormap = "diverging"         # blue - white - red; white is the middle of the range
+interval = 500
+scale = 4
+
+[checkpoint]
+interval = 10000               # steps between checkpoints; 0 = only when the run stops       [runtime]
+keep = 2                       # newest checkpoints kept on disk                              [runtime]
+
+[control]
+tcp = true                     # accept commands on 127.0.0.1 (tools/lbmctl.py)
+port = 47800                   # 0 = let the system choose; see control.json in output_dir
+poll_file = true               # re-read this file when it changes                            [runtime]
+
+[run]
+max_steps = 100000             # about 78 s of simulated time                                 [runtime]
+# max_time = 60.0              # s of simulated time                                          [runtime]
+# max_wall_hours = 2.0         # hours of wall-clock time                                     [runtime]
+# Stop, after a checkpoint, when the flow is steady: when the velocity changes by less
+# than this fraction of the lid speed per convective time (reference.length / velocity).
+# steady_tolerance = 1.0e-6    #                                                              [runtime]
+stop = false                   # set to true to stop; a checkpoint is written first           [runtime]
+restart = "auto"               # auto: continue from the newest checkpoint if there is one | never | always
+
+[devices]
+# The CPU threads and the GPU always compute together; there is no GPU-only mode.
+cpu_threads = 0                # 0 = every logical core
+gpus = [0]                     # CUDA device numbers
+
+# Patches migrate between the CPU and the GPU from measured step times.
+[devices.balance]
+enabled = true                 #                                                               [runtime]
+window = 20                    # steps over which the step time of each device is measured    [runtime]
+tolerance = 0.1                # imbalance (fraction of the step time) that is left alone     [runtime]
+max_patches = 4096             # most patches moved in one rebalance                          [runtime]
+gpu_memory_gb = 20.0           # memory the solver may use on each GPU, GiB                   [runtime]

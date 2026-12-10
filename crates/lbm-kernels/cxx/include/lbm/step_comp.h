@@ -1,0 +1,618 @@
+// The three passes of one step of the compressible model on a single level of fluid patches
+// (docs/spec/compressible.md section 8 and 6.4), per cell. The CPU loops call these, and so
+// does each GPU thread. They follow lbm_comp::CompSim::step operation by operation:
+//
+//   macro_cell    density, velocity, theta and A into M; A and E synchronised (spec 6.4);
+//   collide_cell  gradients, sensor, blend factor and defect source from M, collision, push of
+//                 the 27 post-collision values into F_dst, the new A (semi-Lagrangian step
+//                 with conduction and dissipation);
+//   flux_cell     the total-energy fluxes through the cell's +x, +y, +z faces into the flux
+//                 buffer (spec 6.4, 13.4): every face is computed once;
+//   energy_cell   E minus the fluxes through the cell's six faces (the work of the body force
+//                 joined E in the collision pass, docs/spec/force.md 2.3, F-D1).
+//
+// Populations lie in one of the layouts of lbm_comp_layout (lbm_comp.h): two buffers, or one
+// buffer in the AA pattern with the parity of the step. The layout is a template parameter
+// L of the functions that touch F; pre_at and post_at give the element of a pre-collision
+// value and of a post-collision value. Every value of F that a pass reads belongs to a fluid
+// cell of this step (or to a wall cell whose values the wall stage wrote).
+//
+// Cells whose bit is set in the wall mask are skipped by the pass loops (CPU and GPU), not
+// by the functions here: the wall stage may call these functions for its own cells. It
+// writes the flux buffer entries of its cells (their +axis faces) between the flux pass and
+// the energy pass, and reads the entries of the ordinary cells next to them.
+//
+// Every read reaches at most two cells away on each axis; patches are 4 cells wide, so the
+// neighbour table of the cell's own patch covers it.
+#pragma once
+
+#include "comp.h"
+#include "storage.h"
+
+namespace lbm {
+namespace comp {
+
+// Buffers of one compressible level. Device pointers on the GPU.
+struct View {
+    const void* f_src;
+    void* f_dst;
+    double* m;     // [P][6][64]
+    double* a;     // [P][64]
+    int64_t* e;    // [P][64]
+    int64_t* flux; // [P][3][64]
+    const nbr_t* nbr; // [P][27]
+    const uint64_t* wall_mask; // [P] or null
+    // LBM_STORAGE_INT64: the range record, one word the passes OR their bits into
+    // (compressible.md 17.8); null records nothing. The fp64 passes do not touch it.
+    uint32_t* range = nullptr;
+    // [P][3]: patch coordinates at the level in the frame of the body force (docs/spec/
+    // force.md 2.4, F-D2); read only with LBM_FORCE_FIELD, may be null otherwise.
+    const int32_t* origin = nullptr;
+};
+
+// True when the wall stage takes cell c of patch p: the passes skip it.
+LBM_HD LBM_INLINE bool wall_cell(const View& v, patch_t p, uint32_t c) {
+    return v.wall_mask != nullptr && ((v.wall_mask[p] >> c) & 1u) != 0;
+}
+
+struct CellRef {
+    patch_t p;
+    uint32_t c;
+};
+
+// The cell at offset (dx, dy, dz) from cell c of patch p, each offset in -4..4.
+LBM_HD LBM_INLINE CellRef cell_at(const View& v, patch_t p, uint32_t c, int dx, int dy, int dz) {
+    const int x = (int)(c & 3u) + dx;
+    const int y = (int)((c >> 2) & 3u) + dy;
+    const int z = (int)(c >> 4) + dz;
+    const int slot = ((x >> 2) + 1) + 3 * ((y >> 2) + 1) + 9 * ((z >> 2) + 1);
+    CellRef r;
+    r.p = (patch_t)v.nbr[(size_t)p * NBR + slot];
+    r.c = (uint32_t)((x & 3) + 4 * (y & 3) + 16 * (z & 3));
+    return r;
+}
+
+LBM_HD LBM_INLINE CellRef shifted(const View& v, CellRef r, const int* d) {
+    return cell_at(v, r.p, r.c, d[0], d[1], d[2]);
+}
+
+// The neighbour of r at distance `dir` along `axis`.
+LBM_HD LBM_INLINE CellRef along(const View& v, CellRef r, int axis, int dir) {
+    return cell_at(v, r.p, r.c, axis == 0 ? dir : 0, axis == 1 ? dir : 0, axis == 2 ? dir : 0);
+}
+
+// The centre of cell r in level-0 cells (docs/spec/force.md 2.4, F-D2): from the patch
+// origin and the cell width of the level with LBM_FORCE_FIELD, zero otherwise (not read then).
+LBM_HD LBM_INLINE void centre_of(const View& v, const lbm_comp_params& prm, CellRef r,
+                                 double* x) {
+    if ((prm.force.kind & LBM_FORCE_FIELD) != 0 && v.origin != nullptr) {
+        force::centre(prm.force, v.origin + 3 * (size_t)r.p, r.c, x);
+    } else {
+        x[0] = 0.0;
+        x[1] = 0.0;
+        x[2] = 0.0;
+    }
+}
+
+LBM_HD LBM_INLINE double mval(const View& v, CellRef r, int k) {
+    return v.m[(size_t)r.p * MC_PER_PATCH + (size_t)k * PATCH_CELLS + r.c];
+}
+
+// Stored values of a cell.
+struct Mac {
+    double drho;
+    double u[3];
+    double theta;
+    double a;
+    double rpow; // rho^(gamma - 1)
+};
+
+LBM_HD LBM_INLINE Mac load_mac(const View& v, CellRef r) {
+    const double* m = v.m + (size_t)r.p * MC_PER_PATCH + r.c;
+    Mac s;
+    s.drho = m[0];
+    s.u[0] = m[PATCH_CELLS];
+    s.u[1] = m[2 * PATCH_CELLS];
+    s.u[2] = m[3 * PATCH_CELLS];
+    s.theta = m[4 * PATCH_CELLS];
+    s.a = m[5 * PATCH_CELLS];
+    s.rpow = m[6 * PATCH_CELLS];
+    return s;
+}
+
+LBM_HD LBM_INLINE void load_velocity(const View& v, CellRef r, double* u) {
+    u[0] = mval(v, r, 1);
+    u[1] = mval(v, r, 2);
+    u[2] = mval(v, r, 3);
+}
+
+// Layouts of lbm_comp_layout.
+constexpr int LAYOUT_TWO = LBM_COMP_LAYOUT_TWO;
+constexpr int LAYOUT_AA_EVEN = LBM_COMP_LAYOUT_AA_EVEN;
+constexpr int LAYOUT_AA_ODD = LBM_COMP_LAYOUT_AA_ODD;
+
+LBM_HD LBM_INLINE size_t f_elem(CellRef r, int q) {
+    return ((size_t)r.p * Q + (size_t)q) * PATCH_CELLS + r.c;
+}
+
+// Element of F_src that holds the pre-collision value of direction q of cell r.
+template <int L>
+LBM_HD LBM_INLINE size_t pre_at(const View& v, CellRef r, int q) {
+    if constexpr (L == LAYOUT_AA_ODD) {
+        const CellRef s = cell_at(v, r.p, r.c, -dir_cx(q), -dir_cy(q), -dir_cz(q));
+        return f_elem(s, Q - 1 - q);
+    } else {
+        return f_elem(r, q);
+    }
+}
+
+// Element of F_dst that receives the post-collision value of direction q of cell r.
+template <int L>
+LBM_HD LBM_INLINE size_t post_at(const View& v, CellRef r, int q) {
+    if constexpr (L == LAYOUT_AA_EVEN) {
+        return f_elem(r, Q - 1 - q);
+    } else {
+        return f_elem(cell_at(v, r.p, r.c, dir_cx(q), dir_cy(q), dir_cz(q)), q);
+    }
+}
+
+template <int L, class S>
+LBM_HD LBM_INLINE void load_f(const View& v, const S& st, CellRef r, double* f) {
+    for (int q = 0; q < Q; ++q) f[q] = st.load(v.f_src, pre_at<L>(v, r, q));
+}
+
+// --------------------------------------------------------------------- macroscopic pass
+
+// M of the cell from its populations and stored A and E (lbm_comp::CompSim::select): the
+// temperature from E where E is valid and E - rho |u|^2 / 2 > 0 (A rewritten from it), else
+// from A (E rewritten from it). With `sync` the rewritten A and E are stored.
+template <int L, class S>
+LBM_HD LBM_INLINE void macro_cell(const View& v, const S& st, const lbm_comp_params& prm,
+                                  patch_t p, uint32_t c, bool sync) {
+    const CellRef self{p, c};
+    double f[Q];
+    load_f<L>(v, st, self, f);
+    double drho, j[3];
+    mass_and_momentum(f, drho, j);
+    const double rho = 1.0 + drho;
+    // E pairs with the stored velocity w = j / rho, M takes u = kick(w) (force.md 2.1, 2.3)
+    double vk[3], u[3], x[3];
+    raw_velocity(j, rho, vk);
+    centre_of(v, prm, self, x);
+    kick_velocity(prm, x, vk, u);
+    const size_t ic = (size_t)p * PATCH_CELLS + c;
+    // rho^(gamma - 1) once; theta_of and entropy_of with it give the same bits
+    const double rpow = prm.gamma == 1.0 ? 1.0 : rho_pow(rho, prm);
+    double theta = 0.0, a = 0.0;
+    int64_t e = ENERGY_NONE;
+    bool from_e = false;
+    if (dual(prm) && v.e[ic] != ENERGY_NONE) {
+        e = v.e[ic];
+        const double rho_e = energy_to_f64(e) - kinetic_energy(rho, vk);
+        if (rho_e > 0.0) {
+            theta = theta_from_internal(rho, rho_e, prm.gamma);
+            a = prm.gamma == 1.0 ? theta : theta / rpow;
+            from_e = true;
+        }
+    }
+    if (!from_e) {
+        a = v.a[ic];
+        theta = prm.gamma == 1.0 ? a : a * rpow;
+        e = ENERGY_NONE;
+        if (dual(prm)) {
+            int64_t fixed;
+            if (energy_to_fix(internal_energy(rho, theta, prm.gamma) + kinetic_energy(rho, vk),
+                              fixed)) {
+                e = fixed;
+            }
+        }
+    }
+    double* m = v.m + (size_t)p * MC_PER_PATCH + c;
+    m[0] = drho;
+    m[PATCH_CELLS] = u[0];
+    m[2 * PATCH_CELLS] = u[1];
+    m[3 * PATCH_CELLS] = u[2];
+    m[4 * PATCH_CELLS] = theta;
+    m[5 * PATCH_CELLS] = a;
+    m[6 * PATCH_CELLS] = rpow;
+    if (sync) {
+        v.a[ic] = a;
+        v.e[ic] = e;
+    }
+}
+
+// --------------------------------------------------------------------- collision pass
+
+// Velocity and density gradients by central differences: G[3 a + b] = d u_b / d x_a.
+LBM_HD LBM_INLINE void gradients(const View& v, CellRef r, double* G, double* grho) {
+    for (int axis = 0; axis < 3; ++axis) {
+        const CellRef mi = along(v, r, axis, -1);
+        const CellRef pl = along(v, r, axis, 1);
+        for (int b = 0; b < 3; ++b) {
+            G[3 * axis + b] = (mval(v, pl, 1 + b) - mval(v, mi, 1 + b)) * 0.5;
+        }
+        grho[axis] = (mval(v, pl, MC_DRHO) - mval(v, mi, MC_DRHO)) * 0.5;
+    }
+}
+
+// Gamma_a of a cell: rho u_a (1 - theta), with cubic_fd also - rho u_a^3.
+LBM_HD LBM_INLINE double defect_flux(const View& v, CellRef r, int axis,
+                                     const lbm_comp_params& prm) {
+    const double rho = 1.0 + mval(v, r, MC_DRHO);
+    const double u = mval(v, r, 1 + axis);
+    double g = 1.0 - mval(v, r, MC_THETA);
+    if (has(prm, LBM_COMP_CUBIC_FD)) g = g - u * u;
+    return rho * u * g;
+}
+
+// Defect source S_a = d_a Gamma_a (spec 4.2).
+LBM_HD LBM_INLINE void defect_source(const View& v, CellRef r, const Mac& m,
+                                     const lbm_comp_params& prm, double* s) {
+    s[0] = 0.0;
+    s[1] = 0.0;
+    s[2] = 0.0;
+    const bool thermal = has(prm, LBM_COMP_CUBIC_FD) || prm.gamma != 1.0;
+    if (prm.defect == LBM_COMP_DEFECT_OFF || !thermal) return;
+    const double speed = sqrt(m.u[0] * m.u[0] + m.u[1] * m.u[1] + m.u[2] * m.u[2]);
+    double beta = 0.0;
+    if (prm.defect == LBM_COMP_DEFECT_CHARACTERISTIC) {
+        const double mach = speed / sound_speed(m.theta, prm.gamma);
+        const double lo = prm.upwind_lo, hi = prm.upwind_hi;
+        if (hi > lo) {
+            beta = clamp01((mach - lo) / (hi - lo));
+        } else if (mach >= lo) {
+            beta = 1.0;
+        }
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        const double gm = defect_flux(v, along(v, r, axis, -1), axis, prm);
+        const double g0 = defect_flux(v, r, axis, prm);
+        const double gp = defect_flux(v, along(v, r, axis, 1), axis, prm);
+        const double central = (gp - gm) * 0.5;
+        const double u = m.u[axis];
+        if (prm.defect == LBM_COMP_DEFECT_CENTRAL) {
+            s[axis] = central;
+        } else if (prm.defect == LBM_COMP_DEFECT_UPWIND) {
+            s[axis] = u >= 0.0 ? g0 - gm : gp - g0;
+        } else if (beta > 0.0 && speed > 0.0) {
+            s[axis] = central - beta * (u / speed) * (gp - 2.0 * g0 + gm) * 0.5;
+        } else {
+            s[axis] = central;
+        }
+    }
+}
+
+// Interpolation stencil of the semi-Lagrangian step along one axis: nodes i0 - 1 .. i0 + 2
+// with cubic Lagrange weights, the departure clipped to the bracket [-1, 1].
+struct Stencil1 {
+    int i0;
+    double w[4];
+};
+
+LBM_HD LBM_INLINE Stencil1 axis_stencil(double d) {
+    double i0 = floor(d);
+    double t = d - i0;
+    if (i0 < -1.0) {
+        i0 = -1.0;
+        t = 0.0;
+    } else if (i0 > 0.0) {
+        i0 = 0.0;
+        t = 1.0;
+    }
+    Stencil1 s;
+    s.i0 = i0 == i0 ? (int)i0 : 0; // NaN becomes 0, as Rust's `as i32`
+    s.w[0] = -t * (t - 1.0) * (t - 2.0) / 6.0;
+    s.w[1] = (t + 1.0) * (t - 1.0) * (t - 2.0) * 0.5;
+    s.w[2] = -(t + 1.0) * t * (t - 2.0) * 0.5;
+    s.w[3] = (t + 1.0) * t * (t - 1.0) / 6.0;
+    return s;
+}
+
+// The new entropy variable of a cell (lbm_comp::CompSim::entropy_step): semi-Lagrangian
+// advection, clipped to the cells around the departure point, plus conduction and
+// dissipation.
+LBM_HD LBM_INLINE double entropy_step(const View& v, CellRef r, const Mac& m, const double* G,
+                                      bool has_grad, const lbm_comp_extras& ex,
+                                      const lbm_comp_collision& col, const lbm_comp_params& prm) {
+    const double a0 = m.a;
+    double d[3] = {-m.u[0], -m.u[1], -m.u[2]};
+    if (has(prm, LBM_COMP_SECOND_ORDER) && has_grad) {
+        for (int b = 0; b < 3; ++b) {
+            const double adv = m.u[0] * G[b] + m.u[1] * G[3 + b] + m.u[2] * G[6 + b];
+            d[b] += 0.5 * adv;
+        }
+    }
+    const Stencil1 sx = axis_stencil(d[0]);
+    const Stencil1 sy = axis_stencil(d[1]);
+    const Stencil1 sz = axis_stencil(d[2]);
+    double sum = 0.0;
+    double lo = INFINITY, hi = -INFINITY;
+    for (int kz = 0; kz < 4; ++kz) {
+        for (int ky = 0; ky < 4; ++ky) {
+            const double wyz = sy.w[ky] * sz.w[kz];
+            for (int kx = 0; kx < 4; ++kx) {
+                const CellRef n =
+                    cell_at(v, r.p, r.c, sx.i0 - 1 + kx, sy.i0 - 1 + ky, sz.i0 - 1 + kz);
+                const double aj = mval(v, n, MC_A);
+                sum += sx.w[kx] * wyz * (aj - a0);
+                const bool inner = (kx == 1 || kx == 2) && (ky == 1 || ky == 2) &&
+                                   (kz == 1 || kz == 2);
+                if (inner) {
+                    lo = fmin(lo, aj);
+                    hi = fmax(hi, aj);
+                }
+            }
+        }
+    }
+    double a = a0 + sum;
+    if (has(prm, LBM_COMP_CLIP) && lo <= hi) {
+        if (a < lo) a = lo;
+        if (a > hi) a = hi;
+    }
+    if (has(prm, LBM_COMP_HEAT) && has_grad) {
+        const double rho = 1.0 + m.drho;
+        const double theta = m.theta;
+        const double gamma = prm.gamma;
+        const double kappa_t = rho * col.nu_t / prm.prandtl_t;
+        const double kappa_c = rho * ex.nu / prm.prandtl + kappa_t;
+        double cond = 0.0;
+        for (int axis = 0; axis < 3; ++axis) {
+            for (int dir = -1; dir <= 1; dir += 2) {
+                const CellRef n = along(v, r, axis, dir);
+                const double rj = 1.0 + mval(v, n, MC_DRHO);
+                const double tj = mval(v, n, MC_THETA);
+                const double kj = rj * kinematic_viscosity(prm, rj, tj) / prm.prandtl + kappa_t;
+                cond += 0.5 * (kappa_c + kj) * (tj - theta);
+            }
+        }
+        const double div = G[0] + G[4] + G[8];
+        double ss = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            for (int k = 0; k < 3; ++k) {
+                const double s = 0.5 * (G[3 * i + k] + G[3 * k + i]);
+                ss += s * s;
+            }
+        }
+        const double mu = rho * (ex.nu + col.nu_t);
+        const double phi = 2.0 * mu * (ss - div * div / 3.0) + rho * col.zeta * div * div;
+        const double heat = a0 / (rho * theta) * (gamma * cond + 3.0 * (gamma - 1.0) * phi);
+        a += heat;
+    }
+    return a;
+}
+
+// The fp64 inputs of the collision of a cell besides its populations: the gradients (zero
+// without has_grad), and the temperature, viscosity, defect source, sensor viscosity and blend
+// factor in `ex`.
+LBM_HD LBM_INLINE void cell_inputs(const View& v, CellRef self, const Mac& m,
+                                   const lbm_comp_params& prm, bool has_grad, double* G,
+                                   double* grho, lbm_comp_extras& ex) {
+    const double rho = 1.0 + m.drho;
+    const double theta = m.theta;
+    for (int i = 0; i < 9; ++i) G[i] = 0.0;
+    for (int i = 0; i < 3; ++i) grho[i] = 0.0;
+    double psi = 0.0, zeta_a = 0.0;
+    if (has_grad) {
+        gradients(v, self, G, grho);
+        sensor_of(G, theta, prm, psi, zeta_a);
+    }
+    double sigma = prm.sigma;
+    if (has(prm, LBM_COMP_SCHEDULE)) {
+        const double speed = sqrt(m.u[0] * m.u[0] + m.u[1] * m.u[1] + m.u[2] * m.u[2]);
+        sigma = fmin(sigma, schedule_at(prm, speed / sound_speed(theta, prm.gamma)));
+    }
+    if (psi > 0.0) sigma -= (sigma - prm.sigma_shock) * psi;
+    ex.theta = theta;
+    ex.nu = kinematic_viscosity(prm, rho, theta);
+    ex.source[0] = 0.0;
+    ex.source[1] = 0.0;
+    ex.source[2] = 0.0;
+    if (has_grad) defect_source(v, self, m, prm, ex.source);
+    ex.zeta_a = zeta_a;
+    ex.sigma = sigma;
+}
+
+// Collision pass for one cell (lbm_comp::CompSim::update_cell, then the push).
+template <int L, class S>
+LBM_HD LBM_INLINE void collide_cell(const View& v, const S& st, const lbm_comp_params& prm,
+                                    patch_t p, uint32_t c) {
+    const CellRef self{p, c};
+    const Mac m = load_mac(v, self);
+    const bool has_grad = has(prm, LBM_COMP_USE_GRAD);
+    double G[9], grho[3];
+    lbm_comp_extras ex;
+    cell_inputs(v, self, m, prm, has_grad, G, grho, ex);
+
+    double f[Q], out[Q], x[3];
+    load_f<L>(v, st, self, f);
+    centre_of(v, prm, self, x);
+    lbm_comp_collision col;
+    collide(prm, f, ex, G, grho, has_grad, x, out, col);
+
+    const double a_new = (has(prm, LBM_COMP_ENTROPY) && prm.gamma != 1.0)
+                             ? entropy_step(v, self, m, G, has_grad, ex, col, prm)
+                             : m.a;
+
+    // in the AA pattern the cell writes exactly the elements it read: no other cell of the
+    // pass touches them
+    for (int q = 0; q < Q; ++q) st.store(v.f_dst, post_at<L>(v, self, q), out[q]);
+    v.a[(size_t)p * PATCH_CELLS + c] = a_new;
+    // the work of the body force joins E here, where w and u are those of the collision
+    // (force.md 2.3, F-D1); nothing reads E between this pass and the energy pass
+    if (forced(prm) && dual(prm)) add_work(v.e + (size_t)p * PATCH_CELLS + c, col.work_e);
+}
+
+// --------------------------------------------------------------------- energy pass
+
+// Share of the orders of its axes in which a population that changes k + 1 coordinates
+// crosses the face of one of them after s given others: s! (k - s)! / (k + 1)!.
+LBM_HD LBM_INLINE double path_weight(int k, int s) {
+    if (k == 0) return 1.0;
+    if (k == 1) return 0.5;
+    return s == 1 ? 1.0 / 6.0 : 1.0 / 3.0;
+}
+
+// Coefficients of the Gibbs relation dE = a drho + u . dj + c d(rho A) of a stored cell and
+// its pressure (lbm_comp::CompSim::gibbs).
+LBM_HD LBM_INLINE void gibbs(const Mac& m, const lbm_comp_params& prm, double& a, double& c,
+                             double& p) {
+    const double rho = 1.0 + m.drho;
+    p = rho * m.theta * (1.0 / 3.0);
+    a = p / rho - (m.u[0] * m.u[0] + m.u[1] * m.u[1] + m.u[2] * m.u[2]) * 0.5;
+    c = m.rpow / (3.0 * (prm.gamma - 1.0)); // rho_pow of the same rho, stored by the macro pass
+}
+
+// The fp64 terms of the energy flux through the face between cell l and its +axis neighbour
+// (spec 6.4): the Gibbs coefficients and the velocity of the face, which the carried sum
+// takes, and the terms added to that sum.
+struct FaceTerms {
+    double a;    // a_bar
+    double c;    // c_bar
+    double u[3]; // u_bar
+    double anti; // takes back the diffusion of A by the transport, c_bar (p/2) grad A
+    double pu;   // mean of p u_axis
+    double heat; // conduction
+};
+
+LBM_HD LBM_INLINE FaceTerms face_terms(const View& v, const lbm_comp_params& prm, CellRef l,
+                                       int axis) {
+    const double gamma = prm.gamma;
+    const CellRef r = along(v, l, axis, 1);
+    const Mac ml = load_mac(v, l);
+    const Mac mr = load_mac(v, r);
+    const double rho_f = 1.0 + (ml.drho + mr.drho) * 0.5;
+    const double theta_f = (ml.theta + mr.theta) * 0.5;
+    double u_f[3];
+    for (int k = 0; k < 3; ++k) u_f[k] = (ml.u[k] + mr.u[k]) * 0.5;
+    double nu_t = 0.0;
+    if (prm.c_wale != 0.0) {
+        // face gradient g[3 d + k] = d u_k / d x_d
+        double g[9];
+        for (int d = 0; d < 3; ++d) {
+            if (d == axis) {
+                for (int k = 0; k < 3; ++k) g[3 * d + k] = mr.u[k] - ml.u[k];
+            } else {
+                double lp[3], lm[3], rp[3], rm[3];
+                load_velocity(v, along(v, l, d, 1), lp);
+                load_velocity(v, along(v, l, d, -1), lm);
+                load_velocity(v, along(v, r, d, 1), rp);
+                load_velocity(v, along(v, r, d, -1), rm);
+                for (int k = 0; k < 3; ++k) {
+                    g[3 * d + k] = ((lp[k] - lm[k]) + (rp[k] - rm[k])) * 0.25;
+                }
+            }
+        }
+        nu_t = wale_ref(g, prm.c_wale);
+    }
+    const double nu = kinematic_viscosity(prm, rho_f, theta_f);
+    double a_l, c_l, p_l, a_r, c_r, p_r;
+    gibbs(ml, prm, a_l, c_l, p_l);
+    gibbs(mr, prm, a_r, c_r, p_r);
+    FaceTerms t;
+    t.a = (a_l + a_r) * 0.5;
+    t.c = (c_l + c_r) * 0.5;
+    for (int k = 0; k < 3; ++k) t.u[k] = u_f[k];
+    t.pu = (p_l * ml.u[axis] + p_r * mr.u[axis]) * 0.5;
+    // the transport of A in the carried sum diffuses it by (p / 2) grad A; take it back
+    const double a_ll = mval(v, along(v, l, axis, -1), MC_A);
+    const double a_rr = mval(v, along(v, r, axis, 1), MC_A);
+    const double j_l = p_l * ((mr.a - a_ll) * 0.5) * 0.5;
+    const double j_r = p_r * ((a_rr - ml.a) * 0.5) * 0.5;
+    t.anti = t.c * ((j_l + j_r) * 0.5);
+    const double kappa = rho_f * nu / prm.prandtl + rho_f * nu_t / prm.prandtl_t;
+    t.heat = -(gamma / (3.0 * (gamma - 1.0))) * kappa * (mr.theta - ml.theta);
+    return t;
+}
+
+// Total-energy flux through the face between cell l and its +axis neighbour, in units of
+// 2^-60 (lbm_comp::CompSim::face_flux, spec 6.4); false when it is not representable.
+// Needs M, A and the post-collision values of this step within two cells of l. The flux
+// pass stores it at l; the wall stage calls it for the +axis faces of its cells.
+template <int L, class S>
+LBM_HD LBM_INLINE bool face_flux(const View& v, const S& st, const lbm_comp_params& prm,
+                                 CellRef l, int axis, int64_t& out) {
+    const FaceTerms ft = face_terms(v, prm, l, axis);
+    const CellRef r = along(v, l, axis, 1);
+    const double a_f = ft.a;
+    const double c_f = ft.c;
+    const double* u_f = ft.u;
+
+    // populations across the face
+    double carried = 0.0;
+    for (int q = 0; q < Q; ++q) {
+        const int cq[3] = {dir_cx(q), dir_cy(q), dir_cz(q)};
+        if (cq[axis] == 0) continue;
+        const CellRef base = cq[axis] > 0 ? l : r;
+        const double sign = cq[axis] > 0 ? 1.0 : -1.0;
+        int others[2] = {0, 0};
+        int k = 0;
+        for (int b = 0; b < 3; ++b) {
+            if (b != axis && cq[b] != 0) others[k++] = b;
+        }
+        const double unit = a_f + (u_f[0] * (double)cq[0] + u_f[1] * (double)cq[1]) +
+                            u_f[2] * (double)cq[2];
+        const double wq = dir_weight(q);
+        // the axes crossed before `axis`: any subset, weighted by the share of orders
+        for (int subset = 0; subset < (1 << k); ++subset) {
+            int back[3] = {0, 0, 0};
+            int before = 0;
+            for (int i = 0; i < k; ++i) {
+                if (subset & (1 << i)) {
+                    back[others[i]] = -cq[others[i]];
+                    ++before;
+                }
+            }
+            const double weight = path_weight(k, before);
+            const CellRef x = shifted(v, base, back);
+            // post-collision value of x in direction q
+            const double post = st.load(v.f_dst, post_at<L>(v, x, q));
+            const double fx = wq + post;
+            carried += weight * sign * fx * (unit + c_f * mval(v, x, MC_A));
+        }
+    }
+    return energy_to_fix(carried + ft.anti - ft.pu + ft.heat, out);
+}
+
+LBM_HD LBM_INLINE size_t flux_at(CellRef r, int axis) {
+    return ((size_t)r.p * 3 + (size_t)axis) * PATCH_CELLS + r.c;
+}
+
+// Flux pass for one cell: the fluxes through its +x, +y, +z faces (FLUX_NONE where not
+// representable).
+template <int L, class S>
+LBM_HD LBM_INLINE void flux_cell(const View& v, const S& st, const lbm_comp_params& prm,
+                                 patch_t p, uint32_t c) {
+    const CellRef self{p, c};
+    for (int axis = 0; axis < 3; ++axis) {
+        int64_t f = 0;
+        v.flux[flux_at(self, axis)] = face_flux<L>(v, st, prm, self, axis, f) ? f : FLUX_NONE;
+    }
+}
+
+// Energy pass for one cell (lbm_comp::CompSim::energy_pass with the total energy): E minus
+// the fluxes through its six faces from the flux buffer. The body force's work is the
+// collision pass's (force.md 2.3, F-D1).
+LBM_HD LBM_INLINE void energy_cell(const View& v, const lbm_comp_params& prm, patch_t p,
+                                   uint32_t c) {
+    (void)prm;
+    const CellRef self{p, c};
+    int64_t sum = 0;
+    bool ok = true;
+    for (int axis = 0; axis < 3; ++axis) {
+        const int64_t fp = v.flux[flux_at(self, axis)];
+        const int64_t fm = v.flux[flux_at(along(v, self, axis, -1), axis)];
+        if (fp != FLUX_NONE && fm != FLUX_NONE) {
+            sum = wrap_sub(wrap_add(sum, fp), fm);
+        } else {
+            ok = false;
+        }
+    }
+    const size_t ic = (size_t)p * PATCH_CELLS + c;
+    int64_t e = v.e[ic];
+    const bool valid = ok && e != ENERGY_NONE;
+    if (valid) e = wrap_sub(e, sum);
+    v.e[ic] = valid ? e : ENERGY_NONE;
+}
+
+} // namespace comp
+} // namespace lbm

@@ -1,0 +1,13 @@
+[package]
+name = "lbm-stab"
+description = "Stability investigation of the wall-adjacent rows: a stepper with switchable ingredients, a linear stability tool and the experiments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lbm-core = { path = "../lbm-core" }
+lbm-ref = { path = "../lbm-ref" }
+lbm-bc = { path = "../lbm-bc" }
+rayon = "1"

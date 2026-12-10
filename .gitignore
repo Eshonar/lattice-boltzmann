@@ -1,0 +1,11 @@
+/target/
+/target-*/
+/out/
+/runs/
+*.vtu
+*.vtp
+*.pvd
+*.chk
+*.chk.tmp
+__pycache__/
+.venv/

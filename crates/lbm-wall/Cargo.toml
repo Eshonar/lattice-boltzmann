@@ -1,0 +1,20 @@
+[package]
+name = "lbm-wall"
+description = "Volumetric wall on cut cells and the wall model: Rust reference stepper on a box with bodies from lbm-geom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lbm-core = { path = "../lbm-core" }
+lbm-ref = { path = "../lbm-ref" }
+lbm-geom = { path = "../lbm-geom" }
+lbm-stab = { path = "../lbm-stab" }
+# the compressible model for the compressible walls (src/sim/comp.rs, docs/spec/wall_kernel.md 8)
+lbm-comp = { path = "../lbm-comp" }
+rayon = "1"
+
+[dev-dependencies]
+# PNG pictures of the wall_choices experiments (tests only)
+lbm-io = { path = "../lbm-io" }
