@@ -228,6 +228,7 @@ pub fn run_options(owner: Owner) -> RunOptions {
             interrupt: Interrupt::None,
             settle: Duration::from_millis(20),
             file_check_interval: Duration::ZERO,
+            ..ControlOptions::default()
         },
         steady: None,
         sample_interval: None,

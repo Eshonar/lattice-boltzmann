@@ -1,0 +1,3 @@
+# The edition `cargo fmt` takes from Cargo.toml, for rustfmt run on a file directly (an editor,
+# a hook). Without it such a run parses and formats in the style of the 2015 edition.
+edition = "2024"

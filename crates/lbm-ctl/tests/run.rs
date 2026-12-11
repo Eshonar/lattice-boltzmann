@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Client, config_text, error_code, result, rewrite, scratch};
+use common::{
+    Client, config_text, error_code, modified, result, rewrite, rewrite_keeping_the_stamp, scratch,
+};
 use lbm_ctl::{
     Action, ChangeSource, ConfigWatcher, ControlError, ControlOptions, FinaliseError, Interrupt,
     Progress, RunControl, SliceDone, StopReason,
@@ -20,11 +22,13 @@ use serde_json::{Value, json};
 
 /// No Ctrl+C handler, no file probe and no settle time: `poll` asks the file system
 /// itself at every call, so a test sees the effect of what it did at the next poll.
-/// The tests of the probe, at the end of this file, use `probed` instead.
+/// The tests of the probe, at the end of this file, use `probed` instead. No confirming
+/// read either (`stamp_resolution`): the tests count the reads their own edits cause.
 fn options() -> ControlOptions {
     ControlOptions {
         interrupt: Interrupt::None,
         settle: Duration::ZERO,
+        stamp_resolution: Duration::ZERO,
         file_check_interval: Duration::ZERO,
     }
 }
@@ -1013,12 +1017,15 @@ fn a_paused_run_wakes_up_when_a_command_arrives() {
     finalise(control, &now);
 }
 
-/// The options of a run as a user starts it, except that Ctrl+C is not handled: the
-/// file probe looks at the files every 20 ms, and `poll` only reads what it saw.
+/// The options of a run as a user starts it, except that Ctrl+C is not handled and
+/// that no version of the file is read a second time to confirm it (the tests count
+/// the reads their own edits cause): the file probe looks at the files every 20 ms, and
+/// `poll` only reads what it saw.
 fn probed(settle: Duration) -> ControlOptions {
     ControlOptions {
         interrupt: Interrupt::None,
         settle,
+        stamp_resolution: Duration::ZERO,
         ..ControlOptions::default()
     }
 }
@@ -1142,6 +1149,78 @@ fn a_poll_with_nothing_to_do_asks_the_file_system_nothing() {
         "a poll took {probe_bare} s with the probe and without the server"
     );
     assert!(direct < 5.0e-3, "a poll took {direct} s without the probe");
+}
+
+#[test]
+fn an_edit_that_keeps_the_time_and_the_size_reaches_the_solver() {
+    let resolution = Duration::from_millis(500);
+    for (label, name, options) in [
+        ("without the probe", "same_stamp_direct", options()),
+        (
+            "with the probe",
+            "same_stamp_probed",
+            probed(Duration::ZERO),
+        ),
+    ] {
+        let dir = scratch(name);
+        let path = dir.join("case.toml");
+        let text = config_text(&dir, "", "[collision]\nsigma = 0.98\n");
+        let options = ControlOptions {
+            stamp_resolution: resolution,
+            ..options
+        };
+        // The run starts right after the file is written, so that the version it read is
+        // to be read once more. Starts over if the machine was held up for longer than
+        // the resolution between the two.
+        let mut control = (0..5)
+            .find_map(|_| {
+                std::fs::write(&path, &text).unwrap();
+                let control = RunControl::start(&path, options.clone()).unwrap();
+                let pending = control.config_watcher().unwrap().retry_at().is_some();
+                pending.then_some(control)
+            })
+            .expect("a run started right after the file was written has a version to confirm");
+        control.poll(&progress(0));
+
+        // A second save of the same length within the clock tick of the first: neither
+        // the probe nor the watcher's metadata query can tell it from the first.
+        rewrite_keeping_the_stamp(&path, text.replace("sigma = 0.98", "sigma = 0.90"));
+        let due = modified(&path) + resolution;
+        let (actions, _) = spin_until(&mut control, &progress(1), |control, _| {
+            control.config().collision.sigma == 0.9
+        });
+        let applied = std::time::SystemTime::now();
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::ConfigChanged {
+                    source: ChangeSource::File,
+                    ..
+                }
+            )),
+            "{actions:?}"
+        );
+        let watcher = control.config_watcher().unwrap();
+        // Signed: after (+) or before (-) the time the second read was due, which is when
+        // the modification time of the file is one resolution old.
+        let late = match applied.duration_since(due) {
+            Ok(late) => late.as_secs_f64(),
+            Err(early) => -early.duration().as_secs_f64(),
+        };
+        println!(
+            "{label}: an edit that keeps the time and the size was applied {:.2} ms after the \
+             second read was due (resolution {} ms); {} read, {} of them the second read of a \
+             version",
+            late * 1.0e3,
+            resolution.as_millis(),
+            watcher.reads(),
+            watcher.confirmations()
+        );
+        assert_eq!((watcher.reads(), watcher.confirmations()), (1, 1));
+        // Nothing else brings the edit in, so it is not applied before that time.
+        assert!(late >= -0.02, "{late} s");
+        finalise(control, &progress(1));
+    }
 }
 
 #[test]
@@ -1425,6 +1504,7 @@ fn commands_the_interrupt_flag_and_the_limits_do_not_wait_for_the_probe() {
     let hourly = ControlOptions {
         interrupt: Interrupt::Flag(Arc::clone(&flag)),
         settle: Duration::ZERO,
+        stamp_resolution: Duration::ZERO,
         file_check_interval: Duration::from_secs(3600),
     };
     let mut control = RunControl::start(&path, hourly.clone()).unwrap();

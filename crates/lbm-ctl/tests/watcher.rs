@@ -6,16 +6,37 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{config_text, rewrite, scratch};
+use common::{config_text, modified, rewrite, rewrite_keeping_the_stamp, scratch, set_modified};
 use lbm_ctl::{ConfigWatcher, WatchEvent};
 use lbm_io::config::Config;
 
-/// Opens a watcher on a new file without the settle delay.
+/// Opens a watcher on a new file without the settle delay, and without a second read
+/// to confirm a version that was read right after it was written.
 fn open(dir: &Path, extra: &str) -> (ConfigWatcher, Config, std::path::PathBuf) {
     let path = dir.join("case.toml");
     std::fs::write(&path, config_text(dir, "", extra)).unwrap();
     let (watcher, config) = ConfigWatcher::open(&path).unwrap();
-    (watcher.with_settle(Duration::ZERO), config, path)
+    let watcher = watcher
+        .with_settle(Duration::ZERO)
+        .with_stamp_resolution(Duration::ZERO);
+    (watcher, config, path)
+}
+
+/// Writes `text` to `path` and opens a watcher on it at once, without the settle delay:
+/// the version it read is younger than `resolution`, so it is to be read once more.
+/// Starts over if the machine was held up for longer than that between the two.
+fn open_fresh(path: &Path, text: &str, resolution: Duration) -> (ConfigWatcher, Config) {
+    for _ in 0..5 {
+        std::fs::write(path, text).unwrap();
+        let (watcher, config) = ConfigWatcher::open(path).unwrap();
+        let watcher = watcher
+            .with_settle(Duration::ZERO)
+            .with_stamp_resolution(resolution);
+        if watcher.retry_at().is_some() {
+            return (watcher, config);
+        }
+    }
+    panic!("a file opened right after it was written is not to be read a second time");
 }
 
 /// Polls and unwraps a change.
@@ -132,7 +153,11 @@ fn a_poll_without_a_verdict_says_when_to_look_again() {
     std::fs::write(&path, &text).unwrap();
     let settle = Duration::from_millis(300);
     let (watcher, config) = ConfigWatcher::open(&path).unwrap();
-    let mut watcher = watcher.with_settle(settle);
+    // The second read of a version that was read right after it was written is pending
+    // too; it has its own test below.
+    let mut watcher = watcher
+        .with_settle(settle)
+        .with_stamp_resolution(Duration::ZERO);
     assert_eq!(watcher.poll(&config), WatchEvent::Unchanged);
     assert_eq!(
         watcher.retry_at(),
@@ -375,6 +400,183 @@ fn a_file_that_disappears_is_reported_once_and_read_when_it_is_back() {
     assert_eq!(effective.fluid.viscosity, 2.0e-3);
     assert_eq!(diff.applied.len(), 1);
     assert_eq!(patient.reads(), 1);
+}
+
+#[test]
+fn a_file_that_was_gone_for_a_moment_is_read_whatever_its_time_and_size() {
+    let dir = scratch("watch_back_same_stamp");
+    let path = dir.join("case.toml");
+    let text = config_text(&dir, "", "");
+    std::fs::write(&path, &text).unwrap();
+    // An old file, so that neither the settle time nor the second read is in the way.
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(10);
+    set_modified(&path, long_ago);
+    let (watcher, config) = ConfigWatcher::open(&path).unwrap();
+    let mut watcher = watcher.with_settle(Duration::from_millis(300));
+    assert_eq!(watcher.retry_at(), None);
+
+    // Deleted and written again with another content of the same length and the same
+    // modification time, as happens within one tick of the file system's clock. The
+    // watcher saw the file missing in between, too briefly to report it.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(watcher.poll(&config), WatchEvent::Unchanged);
+    let edited = text.replace("viscosity = 1.0e-3", "viscosity = 2.0e-3");
+    assert_eq!(edited.len(), text.len());
+    std::fs::write(&path, &edited).unwrap();
+    set_modified(&path, long_ago);
+
+    let (effective, diff) = changed(&mut watcher, &config);
+    assert_eq!(effective.fluid.viscosity, 2.0e-3);
+    assert_eq!(diff.applied.len(), 1);
+    assert_eq!((watcher.reads(), watcher.confirmations()), (1, 0));
+}
+
+#[test]
+fn an_edit_that_keeps_the_time_and_the_size_is_found_by_the_second_read() {
+    let dir = scratch("watch_same_stamp");
+    let path = dir.join("case.toml");
+    let text = config_text(&dir, "", "");
+    let resolution = Duration::from_millis(500);
+    // The file is read right after it is written, within the resolution of its
+    // modification time: it is to be read once more, when that time is one resolution
+    // old, however long opening it took.
+    let (mut watcher, config) = open_fresh(&path, &text, resolution);
+    let confirm = watcher.retry_at().expect("a version to confirm");
+    let (now, clock) = (std::time::Instant::now(), std::time::SystemTime::now());
+    let announced = clock + confirm.saturating_duration_since(now);
+    let due = modified(&path) + resolution;
+    let off = match announced.duration_since(due) {
+        Ok(late) => late,
+        Err(early) => early.duration(),
+    };
+    println!(
+        "the second read of a file opened right after it was written is announced {:.2} ms \
+         from the time its modification time is {} ms old",
+        off.as_secs_f64() * 1.0e3,
+        resolution.as_millis()
+    );
+    assert!(off <= Duration::from_millis(50), "{off:?}");
+
+    // An edit that changes neither the modification time nor the size.
+    rewrite_keeping_the_stamp(
+        &path,
+        text.replace("viscosity = 1.0e-3", "viscosity = 2.0e-3"),
+    );
+    // Nothing shows it...
+    for _ in 0..5 {
+        assert_eq!(watcher.poll(&config), WatchEvent::Unchanged);
+    }
+    assert_eq!(watcher.reads(), 0);
+    assert_eq!(watcher.retry_at(), Some(confirm));
+    // ...until the second read, which is the last of this version.
+    std::thread::sleep(confirm.saturating_duration_since(std::time::Instant::now()));
+    let (effective, diff) = changed(&mut watcher, &config);
+    assert_eq!(effective.fluid.viscosity, 2.0e-3);
+    assert_eq!(diff.applied.len(), 1);
+    assert_eq!(watcher.retry_at(), None);
+    for _ in 0..5 {
+        assert_eq!(watcher.poll(&effective), WatchEvent::Unchanged);
+    }
+    assert_eq!(
+        (
+            watcher.reads(),
+            watcher.parses(),
+            watcher.unchanged_saves(),
+            watcher.confirmations()
+        ),
+        (1, 1, 0, 1),
+        "(reads, parses, unchanged saves, confirmations)"
+    );
+}
+
+#[test]
+fn only_a_version_that_was_fresh_when_it_was_read_is_read_a_second_time() {
+    let dir = scratch("watch_confirm");
+    let path = dir.join("case.toml");
+    let (mut watcher, config) = open_fresh(
+        &path,
+        &config_text(&dir, "", ""),
+        Duration::from_millis(300),
+    );
+    let counters = |watcher: &ConfigWatcher| {
+        (
+            watcher.reads(),
+            watcher.parses(),
+            watcher.unchanged_saves(),
+            watcher.confirmations(),
+        )
+    };
+
+    // Fresh and not edited: the second read finds what the first found. Nothing is
+    // parsed or reported, and it does not count as a save without changes.
+    let confirm = watcher.retry_at().expect("a version to confirm");
+    std::thread::sleep(confirm.saturating_duration_since(std::time::Instant::now()));
+    assert_eq!(watcher.poll(&config), WatchEvent::Unchanged);
+    assert_eq!(counters(&watcher), (1, 0, 0, 1));
+    assert_eq!(watcher.retry_at(), None);
+    std::thread::sleep(Duration::from_millis(350));
+    for _ in 0..5 {
+        assert_eq!(watcher.poll(&config), WatchEvent::Unchanged);
+    }
+    assert_eq!(
+        counters(&watcher),
+        (1, 0, 0, 1),
+        "a version is confirmed once"
+    );
+
+    // A touch: a new time on the same content, read after the settle time (none here)
+    // and so within the resolution again.
+    set_modified(&path, std::time::SystemTime::now());
+    assert_eq!(watcher.poll(&config), WatchEvent::Unchanged);
+    assert_eq!(counters(&watcher), (2, 0, 1, 1));
+    assert!(watcher.retry_at().is_some());
+
+    // A modification time older than the resolution when the file is read: the time and
+    // the size tell this version from any later one, also with the default resolution.
+    set_modified(
+        &path,
+        std::time::SystemTime::now() - Duration::from_secs(10),
+    );
+    assert_eq!(watcher.poll(&config), WatchEvent::Unchanged);
+    assert_eq!(counters(&watcher), (3, 0, 2, 1));
+    assert_eq!(watcher.retry_at(), None);
+    let (old, _) = ConfigWatcher::open(&path).unwrap();
+    assert_eq!(old.retry_at(), None);
+}
+
+#[test]
+fn a_second_read_that_fails_is_tried_again_after_a_pause() {
+    let dir = scratch("watch_confirm_unreadable");
+    let path = dir.join("case.toml");
+    let text = config_text(&dir, "", "");
+    let (mut watcher, config) = open_fresh(&path, &text, Duration::from_millis(300));
+    // The same time and size, but bytes that are not text: the second read fails.
+    let mut bytes = text.into_bytes();
+    bytes[0] = 0xff;
+    rewrite_keeping_the_stamp(&path, &bytes);
+    let confirm = watcher.retry_at().expect("a version to confirm");
+    std::thread::sleep(confirm.saturating_duration_since(std::time::Instant::now()));
+
+    // Two attempts end without a verdict. Each asks for the next one a moment later,
+    // not at the time the second read was due, which is past.
+    for attempt in 1..=2 {
+        let before = std::time::Instant::now();
+        assert_eq!(watcher.poll(&config), WatchEvent::Unchanged);
+        let retry = watcher.retry_at().expect("another attempt");
+        let pause = retry.saturating_duration_since(before);
+        println!(
+            "attempt {attempt} of the second read failed: the next is {:.1} ms later",
+            pause.as_secs_f64() * 1.0e3
+        );
+        assert!(pause >= Duration::from_millis(10), "{pause:?}");
+        std::thread::sleep(retry.saturating_duration_since(std::time::Instant::now()));
+    }
+    // The third gives that version up, and nothing is pending any more.
+    let error = rejected(&mut watcher, &config);
+    assert!(error.contains("cannot read"), "{error}");
+    assert_eq!(watcher.retry_at(), None);
+    assert_eq!(watcher.poll(&config), WatchEvent::Unchanged);
+    assert_eq!((watcher.reads(), watcher.confirmations()), (3, 0));
 }
 
 #[test]
