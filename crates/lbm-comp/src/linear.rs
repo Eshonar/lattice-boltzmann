@@ -128,7 +128,9 @@ pub fn linearise(
     let mut cols: Vec<Vec<f64>> = vec![vec![0.0; order * order]; cells];
     for j in 0..order {
         let scale = if j < Q { 1.0 } else { theta.abs().max(1.0) };
-        let eps = 1e-7 * scale;
+        // 1e-6: the round-off of the difference is the machine precision over this step and
+        // reaches the moduli of the conserved sums at k = 0, which are exactly 1 (report 4.1)
+        let eps = 1e-6 * scale;
         let mut plus = base.clone();
         plus[ci * order + j] += eps;
         let mut minus = base.clone();
