@@ -249,10 +249,10 @@ impl ConfigWatcher {
     /// ([`ConfigWatcher::with_stamp_resolution`]). `None` when there is nothing to look
     /// at until the file changes again.
     pub fn retry_at(&self) -> Option<Instant> {
-        match (self.retry_at, self.confirm_at()) {
-            (Some(retry), Some(confirm)) => Some(retry.min(confirm)),
-            (retry, confirm) => retry.or(confirm),
-        }
+        // The time a poll without a verdict asked for comes first: the poll made then
+        // also makes the second read if it is due. The other way round, a second read
+        // that failed would be tried again at once, the time it was due being past.
+        self.retry_at.or_else(|| self.confirm_at())
     }
 
     /// When the version examined last is to be read once more because a later version

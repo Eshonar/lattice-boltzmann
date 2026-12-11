@@ -1,3 +1,6 @@
 # Shell scripts keep LF line endings in every checkout, also on Windows with
 # core.autocrlf = true: bash cannot source a file with CRLF line endings.
 *.sh text eol=lf
+# So do the Dockerfiles: tools/docker.sh reads the Rust version out of them, and a carriage
+# return would end up in the image name when a Windows checkout is used from a WSL shell.
+Dockerfile text eol=lf

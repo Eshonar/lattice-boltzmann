@@ -69,11 +69,19 @@ pub fn set_modified(path: &Path, time: std::time::SystemTime) {
     file.set_modified(time).expect("set the modification time");
 }
 
+/// The modification time of `path`.
+pub fn modified(path: &Path) -> std::time::SystemTime {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .expect("the modification time of the file")
+}
+
 /// Replaces the content of `path` by `text`, of the same length, and leaves the
 /// modification time as it was: what a second save within one tick of the file system's
 /// clock leaves behind. The file is replaced in one step, so that nobody sees another
 /// time or a missing file in between.
-pub fn rewrite_keeping_the_stamp(path: &Path, text: &str) {
+pub fn rewrite_keeping_the_stamp(path: &Path, text: impl AsRef<[u8]>) {
+    let text = text.as_ref();
     let before = std::fs::metadata(path).expect("the file to replace");
     assert_eq!(before.len(), text.len() as u64, "the edit keeps the length");
     let modified = before.modified().expect("a modification time");

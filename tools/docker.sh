@@ -46,7 +46,9 @@ MINGW* | MSYS*)
 esac
 
 dockerfile="$root/docker/$kind/Dockerfile"
-rust_version="$(sed -n 's/^ARG RUST_VERSION=//p' "$dockerfile")"
+# Without a carriage return: a checkout made with core.autocrlf before .gitattributes named
+# the Dockerfiles still has CRLF line endings.
+rust_version="$(sed -n 's/^ARG RUST_VERSION=//p' "$dockerfile" | tr -d '\r')"
 [ -n "$rust_version" ] || {
     echo "docker.sh: no 'ARG RUST_VERSION=' in $dockerfile" >&2
     exit 1

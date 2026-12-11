@@ -5,12 +5,12 @@ mod common;
 
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
-    Client, config_text, error_code, result, rewrite, rewrite_keeping_the_stamp, scratch,
+    config_text, error_code, modified, result, rewrite, rewrite_keeping_the_stamp, scratch, Client,
 };
 use lbm_ctl::{
     Action, ChangeSource, ConfigWatcher, ControlError, ControlOptions, FinaliseError, Interrupt,
@@ -18,7 +18,7 @@ use lbm_ctl::{
 };
 use lbm_io::config::FloatPrecision;
 use lbm_io::{CheckpointError, CheckpointInfo, CheckpointStore, OutputLayout};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// No Ctrl+C handler, no file probe and no settle time: `poll` asks the file system
 /// itself at every call, so a test sees the effect of what it did at the next poll.
@@ -121,12 +121,10 @@ fn finalise(control: RunControl, progress: &Progress) -> lbm_ctl::Finalised {
 fn every_stop_source_ends_in_one_reason_and_a_checkpoint() {
     // The STOP file.
     let (mut control, _, _) = start("stop_file", "", "");
-    assert!(
-        control
-            .poll(&progress(0))
-            .iter()
-            .all(|a| matches!(a, Action::Note(_)))
-    );
+    assert!(control
+        .poll(&progress(0))
+        .iter()
+        .all(|a| matches!(a, Action::Note(_))));
     assert_eq!(control.should_stop(), None);
     let stop_file = control.layout().stop_file();
     std::fs::write(&stop_file, "").unwrap();
@@ -323,12 +321,10 @@ fn a_run_is_not_finalised_without_a_usable_checkpoint() {
     ));
     let response = client.recv();
     assert_eq!(error_code(&response), "checkpoint_failed");
-    assert!(
-        response["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("the disk is full")
-    );
+    assert!(response["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("the disk is full"));
     assert!(!control_file.exists());
 
     // The writer reports a file that is not there.
@@ -789,12 +785,10 @@ fn edits_of_the_file_reach_the_solver_and_bad_files_do_not_stop_it() {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let [
-        Action::ConfigChanged {
-            source: ChangeSource::File,
-            diff,
-        },
-    ] = &actions[..]
+    let [Action::ConfigChanged {
+        source: ChangeSource::File,
+        diff,
+    }] = &actions[..]
     else {
         panic!("expected one change, got {actions:?}");
     };
@@ -844,11 +838,9 @@ fn what_is_left_from_an_earlier_run_does_not_disturb_the_start() {
         .map(Action::to_string)
         .collect();
     println!("{}", notes.join("\n"));
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.contains("STOP") && n.contains("removed"))
-    );
+    assert!(notes
+        .iter()
+        .any(|n| n.contains("STOP") && n.contains("removed")));
     assert!(notes.iter().any(|n| n.contains("listening on 127.0.0.1")));
     assert_eq!(first.should_stop(), None);
     assert!(
@@ -872,11 +864,9 @@ fn what_is_left_from_an_earlier_run_does_not_disturb_the_start() {
         .map(Action::to_string)
         .collect();
     println!("{}", notes.join("\n"));
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.contains(&format!("port {taken} is in use")))
-    );
+    assert!(notes
+        .iter()
+        .any(|n| n.contains(&format!("port {taken} is in use"))));
     let moved = second.port().unwrap();
     assert_ne!(moved, taken);
     let described: Value =
@@ -1165,22 +1155,31 @@ fn an_edit_that_keeps_the_time_and_the_size_reaches_the_solver() {
         let dir = scratch(name);
         let path = dir.join("case.toml");
         let text = config_text(&dir, "", "[collision]\nsigma = 0.98\n");
-        std::fs::write(&path, &text).unwrap();
         let options = ControlOptions {
             stamp_resolution: resolution,
             ..options
         };
-        let mut control = RunControl::start(&path, options).unwrap();
+        // The run starts right after the file is written, so that the version it read is
+        // to be read once more. Starts over if the machine was held up for longer than
+        // the resolution between the two.
+        let mut control = (0..5)
+            .find_map(|_| {
+                std::fs::write(&path, &text).unwrap();
+                let control = RunControl::start(&path, options.clone()).unwrap();
+                let pending = control.config_watcher().unwrap().retry_at().is_some();
+                pending.then_some(control)
+            })
+            .expect("a run started right after the file was written has a version to confirm");
         control.poll(&progress(0));
 
         // A second save of the same length within the clock tick of the first: neither
         // the probe nor the watcher's metadata query can tell it from the first.
-        rewrite_keeping_the_stamp(&path, &text.replace("sigma = 0.98", "sigma = 0.90"));
-        let written = Instant::now();
+        rewrite_keeping_the_stamp(&path, text.replace("sigma = 0.98", "sigma = 0.90"));
+        let due = modified(&path) + resolution;
         let (actions, _) = spin_until(&mut control, &progress(1), |control, _| {
             control.config().collision.sigma == 0.9
         });
-        let waited = written.elapsed();
+        let applied = std::time::SystemTime::now();
         assert!(
             actions.iter().any(|action| matches!(
                 action,
@@ -1192,18 +1191,24 @@ fn an_edit_that_keeps_the_time_and_the_size_reaches_the_solver() {
             "{actions:?}"
         );
         let watcher = control.config_watcher().unwrap();
+        // Signed: after (+) or before (-) the time the second read was due, which is when
+        // the modification time of the file is one resolution old.
+        let late = match applied.duration_since(due) {
+            Ok(late) => late.as_secs_f64(),
+            Err(early) => -early.duration().as_secs_f64(),
+        };
         println!(
-            "{label}: an edit that keeps the time and the size was applied {:.0} ms after it \
-             was written (resolution {} ms); {} read, {} of them the second read of a version",
-            waited.as_secs_f64() * 1.0e3,
+            "{label}: an edit that keeps the time and the size was applied {:.2} ms after the \
+             second read was due (resolution {} ms); {} read, {} of them the second read of a \
+             version",
+            late * 1.0e3,
             resolution.as_millis(),
             watcher.reads(),
             watcher.confirmations()
         );
         assert_eq!((watcher.reads(), watcher.confirmations()), (1, 1));
-        // The run started right after the file was written, so the second read is due
-        // about one resolution later; nothing else brings the edit in before that.
-        assert!(waited >= resolution / 2, "{waited:?}");
+        // Nothing else brings the edit in, so it is not applied before that time.
+        assert!(late >= -0.02, "{late} s");
         finalise(control, &progress(1));
     }
 }
