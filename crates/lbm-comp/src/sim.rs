@@ -1589,14 +1589,12 @@ impl CompSim {
         (energy_to_fix_checked(carried + anti - pu_f + heat), psi)
     }
 
-    /// Conservative update of the total energy (spec 6.4), after the collision pass that
-    /// wrote `post`: `E + W_e - sum of the outflows through the six faces`, with `W_e` the
-    /// work of the body force in the collision of the cell (`work`, force.md 2.3, F-D1). Also
-    /// the largest sensor value on the faces of every cell.
-    /// The checkerboard filter (spec 9.1) on the post-collision populations of the box's
-    /// cells, from the conserved values of time n (after the macroscopic pass). The change of
-    /// mass goes into the rest population and that of momentum into the two populations of each
-    /// axis, half each, so that they leave the mass alone. Every vertex is evaluated once and
+    /// The changes of the checkerboard filter (spec 9.1) for the box's cells, from the
+    /// conserved values of time n (after the macroscopic pass). [`CompSim::checkerboard_state`]
+    /// puts them into the state before the collision (the rule of the spec), the experiment
+    /// [`CompSim::checkerboard`] into the post-collision populations. The change of mass goes
+    /// into the rest population and that of momentum into the two populations of each axis,
+    /// half each, so that they leave the mass alone. Every vertex is evaluated once and
     /// its four cells take the same values: the total energy sum stays exact, the mass and
     /// momentum sums change by rounding only. A vertex needs its four cells inside the box (or
     /// across a periodic face). Returns the change of the stored total energy of every cell
@@ -1743,9 +1741,9 @@ impl CompSim {
             return;
         }
         let Some(delta) = self.checkerboard_deltas() else {
-        let total = self.par.energy == EnergyScheme::Total;
             return;
         };
+        let total = self.par.energy == EnergyScheme::Total;
         let mut changed = false;
         for (i, (dq, de)) in delta.iter().enumerate() {
             let mass = dq.iter().any(|&v| v != 0.0);
@@ -1780,6 +1778,10 @@ impl CompSim {
         }
     }
 
+    /// Conservative update of the total energy (spec 6.4), after the collision pass that
+    /// wrote `post`: `E + W_e - sum of the outflows through the six faces`, with `W_e` the
+    /// work of the body force in the collision of the cell (`work`, force.md 2.3, F-D1). Also
+    /// the largest sensor value on the faces of every cell.
     fn energy_pass(&mut self, post: &[[f64; Q]], work: &[i64]) -> (Vec<i64>, Vec<f64>) {
         let cells = self.cells();
         let ext_cells = self.mac.len();

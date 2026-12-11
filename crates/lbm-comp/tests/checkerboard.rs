@@ -291,6 +291,55 @@ fn a_supersonic_temperature_wave_is_carried_with_the_filter() {
     assert!(e45_on < 1.2 * e30_off);
 }
 
+/// Amplitude of the wave `sin(k (x + y))` in theta on an `n x n` box (its Fourier coefficient).
+fn wave_amplitude(sim: &CompSim, n: usize, th: f64) -> f64 {
+    let k = 2.0 * PI / n as f64;
+    let (mut c, mut s) = (0.0, 0.0);
+    for (i, m) in sim.macroscopic().iter().enumerate() {
+        let (x, y) = ((i % n) as f64, (i / n) as f64);
+        let d = m[M_THETA] - th;
+        c += d * (k * (x + y)).cos();
+        s += d * (k * (x + y)).sin();
+    }
+    2.0 * (c * c + s * s).sqrt() / (n * n) as f64
+}
+
+/// What the filter takes from a smooth wave is what its stencil says: a plane wave of the
+/// conserved values is multiplied by `1 - eps sin^2(k_a / 2) sin^2(k_b / 2)` per step (spec
+/// 9.1). A temperature wave `sin(k (x + y))` of 64, 32 and 16 cells per period, carried at Mach
+/// 1.35 along 30 degrees (stable without the filter, `eps` = 0.40) for 600 steps, keeps that
+/// factor to the power 600 of the amplitude it has without the filter: 0.9986 at 64 cells, but
+/// 0.978 at 32 and 0.70 at 16.
+#[test]
+fn the_filter_damps_a_wave_as_its_stencil_says() {
+    let (mach, angle, steps) = (1.35, 30.0, 600);
+    let th = theta_on_path(mach);
+    let u = velocity(th, mach, angle);
+    let f = Checkerboard::DEFAULT;
+    let eps = (f.strength * (u[0] * u[0] + u[1] * u[1] - f.onset * th / 3.0)).min(0.5);
+    for n in [64usize, 32, 16] {
+        let k = 2.0 * PI / n as f64;
+        let left = |filter: Option<Checkerboard>| {
+            let mut sim = CompSim::new(n, n, 1, params(filter));
+            sim.set_state(|x, y, _| {
+                let t = th * (1.0 + 0.01 * (k * (x as f64 + y as f64)).sin());
+                (th / t, u, t)
+            });
+            let start = wave_amplitude(&sim, n, th);
+            sim.run(steps);
+            assert!(sim.is_finite());
+            wave_amplitude(&sim, n, th) / start
+        };
+        let (off, on) = (left(None), left(Some(f)));
+        let stencil = (1.0 - eps * (k / 2.0).sin().powi(4)).powi(steps as i32);
+        println!(
+            "{n} cells per period, {steps} steps: amplitude left without {off:.4}, with {on:.4}, ratio {:.4}, the stencil gives {stencil:.4} (eps {eps:.3})",
+            on / off
+        );
+        assert!((on / off - stencil).abs() < 1e-3);
+    }
+}
+
 /// Report (section 4.6): the (pi, pi) growth of the operator against the closed form of the
 /// product equilibrium streamed alone, and the stability map of the two places of the filter.
 #[test]

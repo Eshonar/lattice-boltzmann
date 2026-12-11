@@ -149,7 +149,8 @@ impl SigmaSchedule {
 /// uniform along `a` or `b` as it is; on a smooth field the change is a fourth difference.
 /// `eps = min(strength * max(h), 1/2)` over the four cells, with the in-plane excess
 /// `h = u_a^2 + u_b^2 - onset * theta / 3`: zero where the in-plane Mach number is below
-/// `sqrt(onset / gamma)`, so a subsonic flow is not touched.
+/// `sqrt(onset / gamma)` (0.93 for the default onset in air), so a flow that stays below it is
+/// not touched. Above it the filter acts whatever the direction of the flow, also along an axis.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Checkerboard {
     /// `K`: the strength per unit of excess.
@@ -226,7 +227,8 @@ pub struct CompParams {
     /// Experiment only (not in the spec): widen the energy zone of [`EnergyScheme::Dual`] by
     /// this many cells (Chebyshev distance). 0 is the rule of the spec.
     pub zone_halo: usize,
-    /// Checkerboard filter after the collision (spec 9.1); `None` is off.
+    /// Checkerboard filter (spec 9.1), on the state before the collision unless its stage is
+    /// [`FilterStage::Post`]; `None` is off.
     pub checkerboard: Option<Checkerboard>,
 }
 
