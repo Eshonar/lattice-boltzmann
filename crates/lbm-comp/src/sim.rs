@@ -121,6 +121,24 @@ pub const M_LEN: usize = 6;
 /// Boxes with fewer cells run on the calling thread.
 const PARALLEL_MIN_CELLS: usize = 2048;
 
+/// The change `t` of (drho, j) and of the stored energy at a vertex of the checkerboard filter,
+/// or `None` where it does nothing.
+type Vertex = Option<([f64; 4], i64)>;
+
+/// Index of the rest population and of the populations `+e_a` and `-e_a` of each axis.
+fn rest_and_axes() -> (usize, [(usize, usize); 3]) {
+    let find = |c: [i32; 3]| (0..Q).find(|&q| C[q] == c).expect("a D3Q27 velocity");
+    let axis = |a: usize, s: i32| {
+        let mut c = [0; 3];
+        c[a] = s;
+        find(c)
+    };
+    (
+        find([0, 0, 0]),
+        [0, 1, 2].map(|a| (axis(a, 1), axis(a, -1))),
+    )
+}
+
 fn for_each_cell<T: Send>(buf: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
     if buf.len() < PARALLEL_MIN_CELLS {
         buf.iter_mut().enumerate().for_each(|(i, v)| f(i, v));
@@ -1575,6 +1593,181 @@ impl CompSim {
     /// wrote `post`: `E + W_e - sum of the outflows through the six faces`, with `W_e` the
     /// work of the body force in the collision of the cell (`work`, force.md 2.3, F-D1). Also
     /// the largest sensor value on the faces of every cell.
+    /// The checkerboard filter (spec 9.1) on the post-collision populations of the box's
+    /// cells, from the conserved values of time n (after the macroscopic pass). The change of
+    /// mass goes into the rest population and that of momentum into the two populations of each
+    /// axis, half each, so that they leave the mass alone. Every vertex is evaluated once and
+    /// its four cells take the same values: the total energy sum stays exact, the mass and
+    /// momentum sums change by rounding only. A vertex needs its four cells inside the box (or
+    /// across a periodic face). Returns the change of the stored total energy of every cell
+    /// (fixed point) when the box keeps one; a filter that is off, or a box with fewer than two
+    /// axes, changes nothing.
+    fn checkerboard_deltas(&self) -> Option<Vec<([f64; 4], i64)>> {
+        let cb = self.par.checkerboard?;
+        let planes: Vec<[usize; 2]> = [[0, 1], [0, 2], [1, 2]]
+            .into_iter()
+            .filter(|p| self.n[p[0]] > 1 && self.n[p[1]] > 1)
+            .collect();
+        if planes.is_empty() {
+            return None;
+        }
+        let energy = self.dual();
+        let cells = self.cells();
+        // the neighbour of cell i at dir along axis a, wrapped on a periodic axis
+        let next = |i: usize, a: usize, dir: i64| -> Option<usize> {
+            let mut c = self.coords(i).map(|v| v as i64);
+            c[a] += dir;
+            if c[a] < 0 || c[a] >= self.n[a] as i64 {
+                if self.halo[a] != 0 {
+                    return None;
+                }
+                c[a] = c[a].rem_euclid(self.n[a] as i64);
+            }
+            Some(self.index(c[0] as usize, c[1] as usize, c[2] as usize))
+        };
+        // (drho, j), the stored total energy and the in-plane excess h of each plane
+        let mut state = vec![([0.0f64; 4], ENERGY_NONE, [0.0f64; 3]); cells];
+        for_each_cell(&mut state, |i, st| {
+            let (drho, j) = mass_and_momentum(&self.f[i]);
+            let rho = 1.0 + drho;
+            let theta = self.mac[self.ext(i)][M_THETA];
+            let w = [0, 1, 2].map(|a| j[a] / rho);
+            let mut h = [0.0; 3];
+            for (k, p) in planes.iter().enumerate() {
+                h[k] = w[p[0]] * w[p[0]] + w[p[1]] * w[p[1]] - cb.onset * theta / 3.0;
+            }
+            *st = ([drho, j[0], j[1], j[2]], self.e[i], h);
+        });
+        // t of every vertex, indexed by plane and by its LL cell
+        let vertices: Vec<Vec<Vertex>> = (0..planes.len())
+            .map(|k| {
+                let [a, b] = planes[k];
+                let mut v = vec![None; cells];
+                for_each_cell(&mut v, |i, out| {
+                    let (Some(lr), Some(ul)) = (next(i, a, 1), next(i, b, 1)) else {
+                        return;
+                    };
+                    let Some(ur) = next(lr, b, 1) else {
+                        return;
+                    };
+                    let (ll, lr, ul, ur) = (&state[i], &state[lr], &state[ul], &state[ur]);
+                    let excess = ll.2[k].max(lr.2[k]).max(ul.2[k]).max(ur.2[k]);
+                    if excess.is_nan() || excess <= 0.0 {
+                        return;
+                    }
+                    let eps = (cb.strength * excess).min(0.5);
+                    let t = [0, 1, 2, 3]
+                        .map(|m| eps * ((ll.0[m] + ur.0[m]) - (lr.0[m] + ul.0[m])) / 16.0);
+                    let e = [ll.1, lr.1, ul.1, ur.1];
+                    let te = if energy && e.iter().all(|&x| x != ENERGY_NONE) {
+                        // the exact integer difference (the sums may wrap, the difference does not)
+                        let d = e[0]
+                            .wrapping_add(e[3])
+                            .wrapping_sub(e[1].wrapping_add(e[2]));
+                        (eps * d as f64 / 16.0).round_ties_even() as i64
+                    } else {
+                        0
+                    };
+                    *out = Some((t, te));
+                });
+                v
+            })
+            .collect();
+        // each cell: minus t of the vertices where it is LL or UR, plus t where it is LR or UL
+        let mut delta = vec![([0.0f64; 4], 0i64); cells];
+        for_each_cell(&mut delta, |i, out| {
+            for (k, &[a, b]) in planes.iter().enumerate() {
+                let below = next(i, b, -1);
+                let corners = [
+                    (Some(i), -1.0),
+                    (next(i, a, -1), 1.0),
+                    (below, 1.0),
+                    (below.and_then(|l| next(l, a, -1)), -1.0),
+                ];
+                for (ll, sign) in corners {
+                    if let Some((t, te)) = ll.and_then(|l| vertices[k][l]) {
+                        for m in 0..4 {
+                            out.0[m] += sign * t[m];
+                        }
+                        out.1 += if sign > 0.0 { te } else { -te };
+                    }
+                }
+            }
+        });
+        Some(delta)
+    }
+
+    /// Puts the change `dq` of (drho, j) into the populations `p` of one cell.
+    fn put_change(p: &mut [f64; Q], dq: &[f64; 4]) {
+        let (rest, axes) = rest_and_axes();
+        p[rest] += dq[0];
+        for (a, &(plus, minus)) in axes.iter().enumerate() {
+            let half = 0.5 * dq[1 + a];
+            if half != 0.0 {
+                p[plus] += half;
+                p[minus] -= half;
+            }
+        }
+    }
+
+    /// Experiment: the filter on the post-collision populations (the moving populations take
+    /// the momentum change to the neighbours). Returns the energy change of every cell.
+    fn checkerboard(&self, post: &mut [[f64; Q]]) -> Option<Vec<i64>> {
+        if self.par.checkerboard?.stage != crate::params::FilterStage::Post {
+            return None;
+        }
+        let delta = self.checkerboard_deltas()?;
+        for (i, (dq, _)) in delta.iter().enumerate() {
+            if dq.iter().any(|&v| v != 0.0) {
+                Self::put_change(&mut post[self.ext(i)], dq);
+            }
+        }
+        self.dual().then(|| delta.iter().map(|d| d.1).collect())
+    }
+
+    /// The filter on the state of time n, after the macroscopic pass: the populations and
+    /// the stored energy of the cells it changes, which then take their macroscopic values
+    /// again. The energy changes only where the temperature comes from it.
+    fn checkerboard_state(&mut self) {
+        let Some(cb) = self.par.checkerboard else {
+            return;
+        };
+        if cb.stage != crate::params::FilterStage::State {
+            return;
+        }
+        let Some(delta) = self.checkerboard_deltas() else {
+            return;
+        };
+        let mut changed = false;
+        for (i, (dq, de)) in delta.iter().enumerate() {
+            let mass = dq.iter().any(|&v| v != 0.0);
+            let energy = *de != 0 && self.source[i] == EnergySource::Energy;
+            if !mass && !energy {
+                continue;
+            }
+            changed = true;
+            if mass {
+                Self::put_change(&mut self.f[i], dq);
+            }
+            if energy {
+                self.e[i] += de;
+            }
+            // outside the zone the temperature comes from the entropy variable again
+            if self.source[i] != EnergySource::Energy {
+                self.e[i] = ENERGY_NONE;
+            }
+            let sel = self.select(i);
+            let x = self.ext(i);
+            self.mac[x] = sel.m;
+            self.a[i] = sel.a;
+            self.e[i] = sel.e;
+            self.source[i] = sel.source;
+        }
+        if changed && self.halo != [0; 3] {
+            self.fill_ghost_macro();
+        }
+    }
+
     fn energy_pass(&mut self, post: &[[f64; Q]], work: &[i64]) -> (Vec<i64>, Vec<f64>) {
         let cells = self.cells();
         let ext_cells = self.mac.len();
@@ -1851,6 +2044,7 @@ impl CompSim {
         if self.halo != [0; 3] {
             self.fill_ghost_macro();
         }
+        self.checkerboard_state();
         let mut post = std::mem::take(&mut self.scratch);
         let mut a_new = std::mem::take(&mut self.a_new);
         let mut diag = std::mem::take(&mut self.diag);
@@ -1871,6 +2065,9 @@ impl CompSim {
                 work[i] = we;
             }
         }
+        // the checkerboard filter (spec 9.1), on the box's cells before the boundary cells
+        // and the layers take their populations
+        let filtered_energy = self.checkerboard(&mut post);
         // the boundary cells of open faces take the populations of their images before the
         // layers act on them (spec 14.3), those of symmetry faces after
         if self.halo != [0; 3] {
@@ -1885,6 +2082,13 @@ impl CompSim {
         }
         if self.dual() {
             let (mut e_new, psi_face) = self.energy_pass(&post, &work);
+            if let Some(de) = &filtered_energy {
+                for (e, &d) in e_new.iter_mut().zip(de) {
+                    if d != 0 && *e != ENERGY_NONE {
+                        *e += d;
+                    }
+                }
+            }
             self.absorb_energy(&mut e_new, &work);
             self.pml_energy(Some(&mut e_new), &mut a_new, &work);
             let total = self.par.energy == EnergyScheme::Total;

@@ -140,6 +140,50 @@ impl SigmaSchedule {
     }
 }
 
+/// Filter of the checkerboard mode `k = (pi, pi)` of a plane (spec 9.1). Off by default.
+///
+/// At every vertex where four cells of a plane `(a, b)` meet, `t = eps d / 16` with the
+/// staggered difference `d = (q_LL + q_UR) - (q_LR + q_UL)` of the conserved values
+/// `q = (rho, j, E)` is taken from the cells LL and UR and given to LR and UL. A uniform `eps`
+/// multiplies the checkerboard of the plane by `1 - eps` per step and leaves every mode that is
+/// uniform along `a` or `b` as it is; on a smooth field the change is a fourth difference.
+/// `eps = min(strength * max(h), 1/2)` over the four cells, with the in-plane excess
+/// `h = u_a^2 + u_b^2 - onset * theta / 3`: zero where the in-plane Mach number is below
+/// `sqrt(onset / gamma)`, so a subsonic flow is not touched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Checkerboard {
+    /// `K`: the strength per unit of excess.
+    pub strength: f64,
+    /// `V`: the filter acts where the in-plane speed squared exceeds `V theta / 3`.
+    pub onset: f64,
+    /// Where the filter acts. [`FilterStage::Post`] is kept for the comparison of the report.
+    pub stage: FilterStage,
+}
+
+/// Where the checkerboard filter acts (report section 4.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterStage {
+    /// On the state of time n, after the macroscopic pass and before the collision: the
+    /// change stays in the cell. The rule of the spec.
+    State,
+    /// Experiment only (not in the spec): on the post-collision populations, before the
+    /// streaming, as airfoil3d_amr did. The streaming takes the momentum change of each cell
+    /// to its neighbours, so the momentum part acts with the opposite sign on a checkerboard.
+    Post,
+}
+
+impl Checkerboard {
+    /// The values of the measurements (report section 4.6): `K = 2`, `V = 1.2` (in-plane Mach
+    /// number 0.93 for air), on the state. airfoil3d_amr used `V = 1.7` (in-plane Mach 1.10) in
+    /// two dimensions; a flow along the body diagonal grows from an in-plane Mach number of
+    /// about 1.06 and needs the lower onset.
+    pub const DEFAULT: Checkerboard = Checkerboard {
+        strength: 2.0,
+        onset: 1.2,
+        stage: FilterStage::State,
+    };
+}
+
 /// All parameters of the compressible operator and stepper.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompParams {
@@ -182,6 +226,8 @@ pub struct CompParams {
     /// Experiment only (not in the spec): widen the energy zone of [`EnergyScheme::Dual`] by
     /// this many cells (Chebyshev distance). 0 is the rule of the spec.
     pub zone_halo: usize,
+    /// Checkerboard filter after the collision (spec 9.1); `None` is off.
+    pub checkerboard: Option<Checkerboard>,
 }
 
 impl CompParams {
@@ -206,6 +252,7 @@ impl CompParams {
             heat_sources: true,
             energy: EnergyScheme::Total,
             zone_halo: 0,
+            checkerboard: None,
         }
     }
 
@@ -229,6 +276,7 @@ impl CompParams {
             heat_sources: false,
             energy: EnergyScheme::Entropy,
             zone_halo: 0,
+            checkerboard: None,
         }
     }
 
