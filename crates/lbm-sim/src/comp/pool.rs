@@ -201,24 +201,38 @@ impl PoolDevice {
 
 /// The checks of the CPU devices on NUMA nodes at the start of a run (`amr_pool.md` 14.53): each
 /// node must be one of this machine with a CPU the process may use. Returns what the run tells
-/// about them: their CPUs, and whether the system lets their memory be placed.
-fn numa_notes(devices: &[PoolDevice]) -> Result<Vec<String>, SimError> {
-    let mut nodes: Vec<u32> = devices
+/// about them: their CPUs and the threads of their devices (`threads` each), and whether the
+/// system lets their memory be placed.
+fn numa_notes(devices: &[PoolDevice], threads: usize) -> Result<Vec<String>, SimError> {
+    let listed: Vec<u32> = devices
         .iter()
         .filter_map(|d| match d {
             PoolDevice::CpuNode(n) => Some(*n),
             _ => None,
         })
         .collect();
-    if nodes.is_empty() {
+    if listed.is_empty() {
         return Ok(Vec::new());
     }
+    // the list may name a node more than once, and in any order
+    let mut nodes = listed.clone();
+    nodes.sort_unstable();
     nodes.dedup();
     let mut parts = Vec::new();
     for &n in &nodes {
         let cpus = lbm_pool::numa::node_cpus(n)
             .map_err(|e| SimError::Invalid(format!("devices.cpu_nodes: {e}")))?;
-        parts.push(format!("node {n} {} CPUs", cpus.len()));
+        // the threads are not cut to the node's CPUs: more threads than CPUs share them
+        let on_node = threads * listed.iter().filter(|&&m| m == n).count();
+        let crowded = if on_node > cpus.len() {
+            ", more threads than CPUs"
+        } else {
+            ""
+        };
+        parts.push(format!(
+            "node {n} {} CPUs for {on_node} threads{crowded}",
+            cpus.len()
+        ));
     }
     let probe = vec![0u8; 2 * lbm_pool::numa::MIN_BIND_BYTES];
     let memory = match lbm_pool::numa::prefer_node(&probe, nodes[0]) {
@@ -2399,7 +2413,11 @@ impl CompPoolRun {
         if devices.is_empty() {
             return Err(SimError::Invalid("the pool has no devices".into()));
         }
-        let numa_notes = numa_notes(devices)?;
+        // the CPU devices on NUMA nodes share the threads (14.53)
+        let threads = cpu_threads.unwrap_or_else(|| config.devices.resolved_cpu_threads()).max(1);
+        let on_nodes = devices.iter().filter(|d| matches!(d, PoolDevice::CpuNode(_))).count();
+        let threads = threads.checked_div(on_nodes).map_or(threads, |t| t.max(1));
+        let numa_notes = numa_notes(devices, threads)?;
         let nd = devices.len();
         let given = match placing {
             Placing::Measured => None,
@@ -2525,10 +2543,6 @@ impl CompPoolRun {
             walls,
             // ==================== compressible pool walls: end
         };
-        let threads = cpu_threads.unwrap_or_else(|| config.devices.resolved_cpu_threads()).max(1);
-        // the CPU devices on NUMA nodes share the threads (14.53)
-        let on_nodes = devices.iter().filter(|d| matches!(d, PoolDevice::CpuNode(_))).count();
-        let threads = threads.checked_div(on_nodes).map_or(threads, |t| t.max(1));
         let geo = Geo {
             n,
             pad: [0, 1, 2].map(|a| if periodic[a] { 0 } else { PATCH_N }),
