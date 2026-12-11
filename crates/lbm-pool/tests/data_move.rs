@@ -518,5 +518,6 @@ fn cpu_splits_and_gpu_agree() {
         let n: u64 = base.iter().map(|r| r.moved.patches).sum();
         println!("{name}: {n} patches moved over {} rounds", base.len());
     }
-    assert!(gpu, "no CUDA device found");
+    // Built with CUDA, a machine without a device fails the test here.
+    lbm_kernels::gpu_for_test();
 }

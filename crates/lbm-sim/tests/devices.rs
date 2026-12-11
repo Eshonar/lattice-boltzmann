@@ -6,6 +6,9 @@ use common::{Case, advance, differing, distribution_bits};
 use lbm_sim::Owner;
 
 fn compare(case: &Case, steps: u64) {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let mut gpu = case.simulation(Owner::Gpu);
     let mut cpu = case.simulation(Owner::Cpu);
     assert_eq!(gpu.work(0)[0].device, 0);

@@ -31,10 +31,17 @@ fn case(test: &str, file: &str, edit: impl Fn(String) -> String) -> (PathBuf, Pa
     (path, output)
 }
 
+/// Runs the binary with the whole grid on one device: the GPU, or the CPU when the
+/// kernels were built without CUDA.
 fn lbm(args: &[&str]) -> Output {
+    let owner = if lbm_kernels::gpu_built() {
+        "gpu"
+    } else {
+        "cpu"
+    };
     Command::new(env!("CARGO_BIN_EXE_lbm"))
         .args(args)
-        .env("LBM_SIM_OWNER", "gpu")
+        .env("LBM_SIM_OWNER", owner)
         .output()
         .expect("lbm runs")
 }
@@ -125,6 +132,9 @@ fn smallest_cavity_case_agrees_with_the_reference() {
 /// while it runs, and ends with the distributions of the run on the GPU alone.
 #[test]
 fn both_devices_are_the_default_and_give_the_result_of_one() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let edit = |text: String| text.replace("max_steps = 64000", "max_steps = 400 ");
     let (one, one_out) = case("default_gpu", "cavity2d_re100_n32.toml", edit);
     let (both, both_out) = case("default_both", "cavity2d_re100_n32.toml", edit);
@@ -167,6 +177,9 @@ fn both_devices_are_the_default_and_give_the_result_of_one() {
 /// `lbm devices` prints its tables on a small case and refuses wrong arguments.
 #[test]
 fn devices_measurements_run_on_a_small_case() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let (path, _) = case("devices", "cavity2d_re100_n32.toml", |text| text);
     let path = path.to_str().unwrap();
     let scan = lbm(&[

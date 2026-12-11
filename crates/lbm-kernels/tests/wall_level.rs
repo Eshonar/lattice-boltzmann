@@ -392,6 +392,9 @@ fn cases() -> Vec<Case> {
 
 #[test]
 fn wall_stages_match_the_reference() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let mut out = out_file();
     tee(
         &mut out,
@@ -485,6 +488,9 @@ fn wall_stages_match_the_reference() {
 
 #[test]
 fn whole_steps_cpu_equals_gpu_and_follow_the_reference() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let mut out = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

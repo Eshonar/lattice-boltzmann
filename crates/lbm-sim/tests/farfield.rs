@@ -123,7 +123,7 @@ tcp = false
     fn simulation(&self, owner: Owner) -> Simulation {
         let config = Config::from_toml_str(&self.toml()).expect("case file");
         let options = SimOptions {
-            owner,
+            owner: test_owner(owner),
             cpu_threads: Some(8),
             gpu_share: Some(0.5),
             balance: Some(false),
@@ -602,10 +602,20 @@ fn mixed_box(name: &str) -> OpenBox {
     case
 }
 
+/// The owner a test runs on when it asks for `owner`: built without CUDA the CPU takes the
+/// part of the GPU, as in `common::test_owner` of the other tests.
+fn test_owner(owner: Owner) -> Owner {
+    if lbm_kernels::gpu_built() {
+        owner
+    } else {
+        Owner::Cpu
+    }
+}
+
 fn solid_block(case: &OpenBox, owner: Owner, share: f64) -> Simulation {
     let config = Config::from_toml_str(&case.toml()).expect("case file");
     let options = SimOptions {
-        owner,
+        owner: test_owner(owner),
         cpu_threads: Some(8),
         gpu_share: Some(share),
         balance: Some(false),
@@ -630,6 +640,9 @@ fn state_bits(sim: &mut Simulation) -> (Vec<u64>, String) {
 /// during the run.
 #[test]
 fn open_faces_are_bit_identical_on_every_device_split() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     for (case, storage) in [
         (mixed_box("mixed_fp64"), "format = \"fp64\""),
         (mixed_box("mixed_fx64"), "format = \"fx64\"\nfrac_bits = 52"),
@@ -1509,6 +1522,9 @@ fn pulse_in_layer(x: [i64; 3]) -> (f64, [f64; 3]) {
 /// the cut moves during the run (spec check 24).
 #[test]
 fn matched_layers_are_bit_identical_on_every_device_split() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     for storage in ["format = \"fp64\"", "format = \"fx64\"\nfrac_bits = 52"] {
         let case = OpenBox {
             storage,

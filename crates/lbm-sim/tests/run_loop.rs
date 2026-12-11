@@ -419,6 +419,9 @@ fn a_new_start_sets_the_checkpoints_of_an_earlier_run_aside() {
 /// controller.
 #[test]
 fn a_run_on_both_devices_equals_a_run_on_one_and_writes_the_balance_trace() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let mut case = Case::cube("both_run", 16);
     case.max_steps = 300;
     case.balance = "enabled = true\nwindow = 5\ntolerance = 0.02\nmax_patches = 40";

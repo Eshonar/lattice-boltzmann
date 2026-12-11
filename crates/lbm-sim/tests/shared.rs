@@ -143,6 +143,9 @@ fn setups() -> Vec<Setup> {
 
 #[test]
 fn any_cut_gives_the_distributions_of_one_device() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let mut random = Random(0x5EED_0001);
     let steps = 120;
     for setup in setups() {
@@ -233,6 +236,9 @@ fn wander(sim: &mut Simulation, steps: u64, random: &mut Random, walk: &mut Walk
 
 #[test]
 fn moving_the_cut_between_steps_does_not_change_the_result() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let mut random = Random(0x5EED_0002);
     let steps = 300;
     let mut reallocations = 0;
@@ -280,6 +286,9 @@ fn moving_the_cut_between_steps_does_not_change_the_result() {
 
 #[test]
 fn restarts_at_any_point_with_any_cut_continue_bit_for_bit() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let mut random = Random(0x5EED_0003);
     let steps = 240u64;
     for setup in setups().into_iter().take(3) {
@@ -353,6 +362,9 @@ fn restarts_at_any_point_with_any_cut_continue_bit_for_bit() {
 /// a short cycle and a narrow dead band so that it moves often.
 #[test]
 fn the_load_balancing_moves_patches_without_changing_the_result() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let steps = 400;
     let mut case = Case::cube("shared_balanced", 32);
     case.ramp_time = 100.0 * case.dt();
@@ -408,6 +420,9 @@ fn the_load_balancing_moves_patches_without_changing_the_result() {
 
 #[test]
 fn both_devices_are_the_default_and_keep_a_patch_each() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     assert_eq!(SimOptions::default().owner, Owner::Both);
     // 32 cells are 8 patches along an edge, 10 with the boundary layer
     let case = Case::cube("shared_default", 32);

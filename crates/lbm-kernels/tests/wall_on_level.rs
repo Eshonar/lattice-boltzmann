@@ -345,6 +345,9 @@ fn tee(f: &mut std::fs::File, line: &str) {
 
 #[test]
 fn level_with_wall_nodes_follows_the_reference_and_gpu_equals_cpu() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     run_cases(
         cases(),
         Storage::Fp64,
@@ -360,6 +363,9 @@ fn level_with_wall_nodes_follows_the_reference_and_gpu_equals_cpu() {
 /// kind (inclined channel, sphere, split cells; wall model and bounce-back).
 #[test]
 fn fx64_level_with_wall_nodes_follows_the_reference_and_gpu_equals_cpu() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     run_cases(
         picked_cases(),
         Storage::Fx64 { frac: 48 },
@@ -375,6 +381,9 @@ fn fx64_level_with_wall_nodes_follows_the_reference_and_gpu_equals_cpu() {
 /// kept to rounding and no range bit is set.
 #[test]
 fn int64_level_with_wall_nodes_follows_the_reference_and_gpu_equals_cpu() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     run_cases(
         picked_cases(),
         Storage::Fx64 { frac: 60 },
@@ -390,6 +399,9 @@ fn int64_level_with_wall_nodes_follows_the_reference_and_gpu_equals_cpu() {
 /// the moving-wall channel identically, on both devices (node reflection and wall elements).
 #[test]
 fn int64_range_checks_give_the_same_bits() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let keep = [
         "wedge s = 4 (split cells), node reflection",
         "channel tan 1/2, moving walls, node reflection",
@@ -722,6 +734,9 @@ fn run_cases(
 /// A mask without bits is no mask: the level steps as before, bit for bit, on both devices.
 #[test]
 fn empty_wall_mask_changes_nothing() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let grid = UniformBox::new([3, 2, 2], [AxisBc::Periodic, AxisBc::Walls { lo: 0, hi: 0 }, AxisBc::Periodic], true)
         .unwrap();
     let mut a = grid.build(Storage::Fp64, vec![[0.01, 0.0, 0.0]]).unwrap();
@@ -761,6 +776,9 @@ fn empty_wall_mask_changes_nothing() {
 /// odd layout.
 #[test]
 fn aa_level_with_wall_nodes_equals_two_buffers() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../runs/wall");
     std::fs::create_dir_all(dir).unwrap();
     let mut out = std::fs::File::create(format!("{dir}/w3b_aa.txt")).unwrap();

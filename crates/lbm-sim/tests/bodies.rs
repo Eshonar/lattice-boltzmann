@@ -128,8 +128,10 @@ fn what_w2_does_not_have_is_refused() {
     let slip = case_with_sphere("slip", 24, 4.0, [12.0, 12.0, 12.0], "free_slip");
     println!("free slip: {}", unsupported(&slip, Owner::Cpu));
     // a level shared by the two devices
-    let centre = case_with_sphere("shared", 24, 4.0, [12.0, 12.0, 12.0], "no_slip");
-    println!("shared: {}", unsupported(&centre, Owner::Both));
+    if lbm_kernels::gpu_for_test() {
+        let centre = case_with_sphere("shared", 24, 4.0, [12.0, 12.0, 12.0], "no_slip");
+        println!("shared: {}", unsupported(&centre, Owner::Both));
+    }
 }
 
 /// A thin plate (0.35 cells thick, tilted) splits cells into two nodes: the secondary nodes

@@ -100,6 +100,9 @@ fn compare(a: &HostLevel, b: &HostLevel) -> (usize, usize) {
 
 #[test]
 fn phases_on_patch_lists_equal_the_full_step() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let steps = 40;
     let params = case_params();
     let (_, level) = build_case([6, 4, 3], true, Storage::Fp64);
@@ -175,6 +178,9 @@ fn phases_on_patch_lists_equal_the_full_step() {
 
 #[test]
 fn links_move_exactly_the_listed_elements() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let n = 9usize;
     let mut rng = SplitMix64(5);
     let f_src: Vec<u64> = (0..n * F_PER_PATCH).map(|_| rng.next_u64()).collect();
@@ -467,6 +473,9 @@ fn two_parts_with_the_listed_exchange_equal_the_undivided_level() {
 
 #[test]
 fn gpu_and_cpu_with_overlapped_exchange_equal_the_cpu_only_run() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     if gpu_fmad_enabled() {
         println!("GPU built with FMA contraction: bit comparison of the coupled run skipped");
         return;

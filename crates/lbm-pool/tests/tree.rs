@@ -248,7 +248,8 @@ fn cpu_splits_and_gpu_agree() {
             }
         }
     }
-    assert!(gpu, "no CUDA device found");
+    // Built with CUDA, a machine without a device fails the test here.
+    lbm_kernels::gpu_for_test();
 }
 
 /// A pool whose slots are partly taken before the tree comes in: the slots follow the free
@@ -312,7 +313,8 @@ fn slots_come_from_the_free_list() {
             assert!(*sd == snaps[0].1, "{name}: {dname} differs from {}", snaps[0].0);
         }
     }
-    assert!(gpu, "no CUDA device found");
+    // Built with CUDA, a machine without a device fails the test here.
+    lbm_kernels::gpu_for_test();
 }
 
 /// Deriving twice keeps every slot and group: a patch that keeps its role keeps its slot, and
@@ -591,7 +593,8 @@ fn changes_follow_lbm_mesh_adapt() {
         }
     }
     assert!(merged_total > 0, "no group was merged: the chains do not test merging");
-    assert!(gpu, "no CUDA device found");
+    // Built with CUDA, a machine without a device fails the test here.
+    lbm_kernels::gpu_for_test();
 }
 
 /// A mark a node cannot take is refused before anything changes.
@@ -811,5 +814,6 @@ fn decisions_follow_lbm_mesh_adapt() {
     }
     println!("refined {refined_total}, merged {merged_total} in all");
     assert!(merged_total > 0 && refined_total > 0, "the chains neither refine nor merge");
-    assert!(gpu, "no CUDA device found");
+    // Built with CUDA, a machine without a device fails the test here.
+    lbm_kernels::gpu_for_test();
 }

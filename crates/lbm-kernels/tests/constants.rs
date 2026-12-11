@@ -64,5 +64,8 @@ fn cpu_tables_equal_lbm_core() {
 
 #[test]
 fn gpu_tables_equal_lbm_core() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     compare(&gpu_lattice_tables(0).unwrap(), "GPU kernel");
 }
