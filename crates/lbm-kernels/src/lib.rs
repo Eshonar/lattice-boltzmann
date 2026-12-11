@@ -60,7 +60,7 @@ pub use error::{KernelError, check};
 pub use exchange::{DirectionLists, PartView, direction_lists};
 pub use gpu::{
     Buffer, GPU_MARKS, GpuInfo, GpuLayout, GpuLevel, GpuPatchList, GpuRecvLink, GpuSendLink,
-    LinkData, LinkTimes, PinnedBuf, gpu_count, gpu_fmad_enabled, gpu_info,
+    LinkData, LinkTimes, PinnedBuf, gpu_built, gpu_count, gpu_fmad_enabled, gpu_for_test, gpu_info,
 };
 pub use level::HostLevel;
 pub use params::{Arithmetic, Kernels, Params, RangeCheck, Storage, range};
