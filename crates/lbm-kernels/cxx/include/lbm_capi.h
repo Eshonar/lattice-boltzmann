@@ -115,7 +115,7 @@ enum lbm_range_flag {
     LBM_RANGE_STRESS = 4,    // R3: a non-equilibrium second moment above 1/4 (before and,
                              // in blended cells, after blending)
     LBM_RANGE_VISCOSITY = 8, // R4: nu + nu_t or r_zeta (nu + nu_t) above 1/8
-    LBM_RANGE_VALUE = 16,    // R5: a value written above 1/2 (rest), 1/4 (faces), 1/8
+    LBM_RANGE_VALUE = 16,    // R5: a value written above 1/2 (rest), 1/2 (faces), 1/8
                              // (edges) or 1/32 (corners)
     LBM_RANGE_WRAPPED = 64   // LBM_CHECK_FULL only: an operation left the 64-bit range
 };

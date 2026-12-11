@@ -33,7 +33,7 @@ const R1: f64 = 0.5;
 const R1_WALL: f64 = 0.625;
 const R2: f64 = 0.75;
 const R3: f64 = 0.25;
-const R5: [f64; 4] = [0.5, 0.25, 0.125, 1.0 / 32.0];
+const R5: [f64; 4] = [0.5, 0.5, 0.125, 1.0 / 32.0];
 /// Range of the stored total energy (`fixedpoint.md` small format, S = 60).
 const E_MAX: f64 = 8.0;
 

@@ -53,8 +53,8 @@ pub mod limits {
     /// R3: `|N_ab| <= 1/4`, before and after blending.
     pub const STRESS: (u64, u32) = (1, 2);
     /// R5 by the number of nonzero velocity components of the direction: rest `1/2`, face
-    /// `1/4`, edge `1/8`, corner `1/32`.
-    pub const STORED: [(u64, u32); 4] = [(1, 1), (1, 2), (1, 3), (1, 5)];
+    /// `1/2` (`1/4` until 2026-12-11), edge `1/8`, corner `1/32`: 5.25 over the 27 directions.
+    pub const STORED: [(u64, u32); 4] = [(1, 1), (1, 1), (1, 3), (1, 5)];
     /// Wall velocity, checked by the host: `|u_w| <= 1/4`.
     pub const WALL: (u64, u32) = (1, 2);
     /// Body-force acceleration, checked by the host: `|a| <= 1/64`.
@@ -598,7 +598,7 @@ impl IntKernel {
     }
 
     /// The largest magnitude a stored value of direction `q` may have (check R5 of section
-    /// 9): `1/2` for the rest, `1/4` for the face directions, `1/8` for the edges, `1/32` for
+    /// 9): `1/2` for the rest, `1/2` for the face directions, `1/8` for the edges, `1/32` for
     /// the corners.
     pub fn stored_limit(&self, q: usize) -> u64 {
         let nonzero = C[q].iter().filter(|c| **c != 0).count();
@@ -1844,6 +1844,82 @@ mod tests {
         assert!(worst.iter().all(|v| *v < 1.0));
         assert!(drho_lo.abs().max(drho_hi) < real(limits::DENSITY));
         assert!(u_max < real(limits::VELOCITY));
+    }
+
+    #[test]
+    fn stored_limits_hold_a_fast_stream_at_the_density_of_the_free_stream() {
+        // off the adiabatic curve (fixedpoint.md section 9, 2026-12-11): a stream as dense and
+        // as warm as the free stream. The state that set R5 in the RAE 2822 run at step 197
+        // was such a one (near wake: drho -0.0834, j (0.5078, -0.0190, 0.0455), theta 0.55)
+        let kernel = IntKernel::new(&params((63, 64)), SMALL_BITS, UNIT_BITS, Recip::Series).unwrap();
+        let real = |(num, k): (u64, u32)| num as f64 * 2f64.powi(-(k as i32));
+        let ratios = |rho: f64, u: [f64; 3], theta: f64| {
+            let mut worst = [0.0f64; 4];
+            for (q, v) in theta_equilibrium(rho, u, theta).iter().enumerate() {
+                let class = C[q].iter().filter(|c| **c != 0).count();
+                let limit = to_f64(kernel.stored_limit(q) as i64, SMALL_BITS);
+                worst[class] = worst[class].max(v.abs() / limit);
+            }
+            worst
+        };
+        let speed_limit = real(limits::VELOCITY);
+        // along an axis, up to the velocity limit R2
+        let mut along = [0.0f64; 4];
+        for theta_inf in [0.5, 0.55, 0.6] {
+            for i in 0..=150 {
+                let s = speed_limit * f64::from(i) / 150.0;
+                for axis in 0..3 {
+                    let mut u = [0.0; 3];
+                    u[axis] = s;
+                    for (a, b) in along.iter_mut().zip(ratios(1.0, u, theta_inf)) {
+                        *a = a.max(b);
+                    }
+                }
+            }
+        }
+        // the state of the run
+        let rho = 1.0 - 0.0834;
+        let seen = ratios(rho, [0.5078 / rho, -0.0190 / rho, 0.0455 / rho], 0.55);
+        // any direction of the x-y plane: the largest speed whose stored values are all inside
+        let mut inside_to = f64::INFINITY;
+        let mut binds = 0;
+        for theta_inf in [0.5, 0.55, 0.6] {
+            for az in 0..=12 {
+                let a = f64::from(az) * 7.5f64.to_radians();
+                let mut reached = 0.0;
+                let mut class = 0;
+                for i in 0..=1060 {
+                    let s = 0.001 * f64::from(i);
+                    let u = [s * a.cos(), s * a.sin(), 0.0];
+                    let r = ratios(1.0, u, theta_inf);
+                    if let Some(k) = r.iter().position(|v| *v >= 1.0) {
+                        class = k;
+                        break;
+                    }
+                    if u.iter().any(|v| v.abs() > speed_limit) {
+                        class = 4;
+                        break;
+                    }
+                    reached = s;
+                }
+                if reached < inside_to {
+                    inside_to = reached;
+                    binds = class;
+                }
+            }
+        }
+        println!(
+            "theta equilibrium at the density of the free stream (theta_inf 0.5 .. 0.6): along an \
+             axis to |u| = {speed_limit}, largest |df| over the stored limit, rest {:.3}, faces \
+             {:.3}, edges {:.3}, corners {:.3}; the state of the run at step 197: rest {:.3}, faces \
+             {:.3}, edges {:.3}, corners {:.3} (all must be below 1); in every direction of the \
+             x-y plane the stored values are inside up to the speed {inside_to:.3} (class {binds} \
+             binds: 1 faces, 2 edges, 4 the velocity limit)",
+            along[0], along[1], along[2], along[3], seen[0], seen[1], seen[2], seen[3]
+        );
+        assert!(along.iter().all(|v| *v < 1.0));
+        assert!(seen.iter().all(|v| *v < 1.0));
+        assert!(inside_to >= 0.6);
     }
 
     #[test]

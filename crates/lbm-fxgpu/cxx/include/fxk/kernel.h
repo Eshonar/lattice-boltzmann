@@ -285,10 +285,10 @@ FXK_HD constexpr int stored_class(int q) {
     return (q % 3 != 1) + ((q / 3) % 3 != 1) + (q / 9 != 1);
 }
 
-// The largest magnitude a stored value of a weight class may have (check R5): 1/2, 1/4,
+// The largest magnitude a stored value of a weight class may have (check R5): 1/2, 1/2,
 // 1/8, 1/32.
 FXK_HD FXK_INLINE uint64_t stored_limit(const fxk_consts& k, int cls) {
-    return limit(k, cls == 0 ? 1 : cls == 1 ? 2 : cls == 2 ? 3 : 5);
+    return limit(k, cls == 0 ? 1 : cls == 1 ? 1 : cls == 2 ? 3 : 5);
 }
 
 // Collision of one cell (section 5): the raw moments `mo` of the stored deviations and, with
