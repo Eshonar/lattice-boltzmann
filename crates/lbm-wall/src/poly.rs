@@ -55,6 +55,20 @@ fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// A number that grows with the angle of `(x, y)` as `atan2(y, x)` does, from -2 just above
+/// the angle -pi to 2 at pi, made with `+ - /` alone, so that it has the same bits on every
+/// platform. `atan2` is a function of the C runtime and its last bit differs between Windows
+/// and Linux; the order of two nearly equal cut points, and with it the last places of the
+/// link volumes, followed that bit (docs/spec/wall.md 3).
+fn pseudo_angle(y: f64, x: f64) -> f64 {
+    let s = x.abs() + y.abs();
+    if s == 0.0 {
+        return 0.0;
+    }
+    let p = 1.0 - x / s; // 0 at the angle 0, 1 at +-pi/2, 2 at +-pi
+    if y < 0.0 { -p } else { p }
+}
+
 /// Clips a closed convex polyhedron (outward-oriented faces) by `h`, keeping `h <= 0`.
 fn clip(faces: Vec<Poly>, h: &HalfSpace) -> Vec<Poly> {
     let mut out = Vec::with_capacity(faces.len() + 1);
@@ -101,7 +115,8 @@ fn clip(faces: Vec<Poly>, h: &HalfSpace) -> Vec<Poly> {
         }
     }
     if cut_points.len() >= 3 {
-        // cap polygon on the plane, ordered counter-clockwise about m (outward)
+        // cap polygon on the plane, ordered counter-clockwise about m (outward); the order is
+        // made without the math functions of the C runtime (`pseudo_angle`)
         let k = cut_points.len() as f64;
         let mut c = [0.0; 3];
         for p in &cut_points {
@@ -125,7 +140,7 @@ fn clip(faces: Vec<Poly>, h: &HalfSpace) -> Vec<Poly> {
             .iter()
             .map(|p| {
                 let r = sub(p, &c);
-                (dot(&r, &e2).atan2(dot(&r, &e1)), *p)
+                (pseudo_angle(dot(&r, &e2), dot(&r, &e1)), *p)
             })
             .collect();
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -267,6 +282,138 @@ mod tests {
             let d = plic_offset(m, phi);
             let (v, _) = cube_cut(&[HalfSpace { m, d }]);
             assert!((v - phi).abs() < 1e-12, "phi {phi} got {v}");
+        }
+    }
+
+    #[test]
+    fn pseudo_angle_orders_as_atan2() {
+        // every direction with whole components up to 4 once: the angles of two of them are
+        // far apart, so the last bit of `atan2` does not decide their order
+        let gcd = |a: i32, b: i32| {
+            let (mut a, mut b) = (a.abs(), b.abs());
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        };
+        let mut dirs: Vec<(f64, f64)> = Vec::new();
+        for x in -4..=4 {
+            for y in -4..=4 {
+                if gcd(x, y) == 1 {
+                    dirs.push((f64::from(y), f64::from(x)));
+                }
+            }
+        }
+        assert_eq!(dirs.len(), 48);
+        for a in &dirs {
+            let pa = pseudo_angle(a.0, a.1);
+            assert!((-2.0..=2.0).contains(&pa), "{a:?} {pa}");
+            for b in &dirs {
+                let by_angle = a.0.atan2(a.1).total_cmp(&b.0.atan2(b.1));
+                let by_pseudo = pa.total_cmp(&pseudo_angle(b.0, b.1));
+                assert_eq!(by_angle, by_pseudo, "{a:?} {b:?}");
+            }
+        }
+        assert_eq!(pseudo_angle(0.0, 1.0), 0.0);
+        assert_eq!(pseudo_angle(1.0, 0.0), 1.0);
+        assert_eq!(pseudo_angle(0.0, -1.0), 2.0);
+        assert_eq!(pseudo_angle(-1.0, 0.0), -1.0);
+        assert_eq!(pseudo_angle(0.0, 0.0), 0.0);
+    }
+
+    /// Cuts whose volumes had different last places on Windows and on Linux while the cut
+    /// points were ordered by `atan2`. The values are those of both systems now: when a
+    /// change of the code moves them on purpose, run this on both and put the common values
+    /// here.
+    #[test]
+    fn cut_volumes_have_the_same_bits_on_every_platform() {
+        // m, d of the cell's own plane, then m, d of the neighbour's plane; volume and
+        // centroid behind the first plane, then behind both
+        let cases: [([u64; 8], [u64; 8]); 3] = [
+            (
+                [
+                    0x3fdfb794a6d1e98b,
+                    0x3fe45be39d216784,
+                    0xbfe2ebe168462fd4,
+                    0x3feb6ec31bd56dec,
+                    0x3fdefc291d0b353e,
+                    0x3fdf8ccd5dd135e7,
+                    0xbfe722068facd914,
+                    0x3fe6b848d19fed65,
+                ],
+                [
+                    0x3fef687b25e43580,
+                    0x3fdf90622c3d21e8,
+                    0x3fdf86ee8a836893,
+                    0x3fe03b44d6ddadc1,
+                    0x3fef57aa07484be1,
+                    0x3fdf83a4ab2cc556,
+                    0x3fdf800046da9e9d,
+                    0x3fe043189173729c,
+                ],
+            ),
+            (
+                [
+                    0xbfeecb5a7f2224e6,
+                    0xbfc445688e26e495,
+                    0x3fcc4aa0da61af66,
+                    0xbfef9330bad87d37,
+                    0xbfec0e50b9d80776,
+                    0xbfd5bbf40f307412,
+                    0x3fd5cbe5f516f7a8,
+                    0xbff1fd19248db2b6,
+                ],
+                [
+                    0x3f885dffb8e1eb1b,
+                    0x3feee2e0f8c1395b,
+                    0x3fe93b7662bee4d8,
+                    0x3fc36583d9a94cd4,
+                    0x3f55016a6bc0894b,
+                    0x3fef28f93aa7d1ea,
+                    0x3fedd4dc0c0d6366,
+                    0x3fb14c6ec7c5b9c8,
+                ],
+            ),
+            (
+                [
+                    0x3fe86b153a58e73e,
+                    0x3fe2b475cf8c9e32,
+                    0xbfd1a62cad0b9965,
+                    0x3ff030464dbc71fd,
+                    0x3fe86bc864dc90b0,
+                    0x3fe19af83107cb01,
+                    0xbfd5b1d8a086055c,
+                    0x3ff339a5b58d2f59,
+                ],
+                [
+                    0x3fee5e0a92e23259,
+                    0x3fdea8f0d67b1b05,
+                    0x3fdec6aeaa89f3bd,
+                    0x3fe058080591c443,
+                    0x3fee5e0a92e23259,
+                    0x3fdea8f0d67b1b05,
+                    0x3fdec6aeaa89f3bd,
+                    0x3fe058080591c443,
+                ],
+            ),
+        ];
+        for (planes, expected) in cases {
+            let p = planes.map(f64::from_bits);
+            let own = HalfSpace {
+                m: [p[0], p[1], p[2]],
+                d: p[3],
+            };
+            let neighbour = HalfSpace {
+                m: [p[4], p[5], p[6]],
+                d: p[7],
+            };
+            let one = cube_cut(&[own]);
+            let two = cube_cut(&[own, neighbour]);
+            let got = [
+                one.0, one.1[0], one.1[1], one.1[2], two.0, two.1[0], two.1[1], two.1[2],
+            ]
+            .map(f64::to_bits);
+            assert_eq!(got, expected, "planes {planes:x?}");
         }
     }
 }
