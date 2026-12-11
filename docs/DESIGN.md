@@ -99,9 +99,12 @@ J:\workspace\lbm
 
 ### 3.2 빌드
 
-`source tools/env.sh` 후 `cargo build --release`. `lbm-kernels/build.rs`가 MSVC와 nvcc를 직접 부른다
-(지금은 Windows 전용이다. Linux에서는 GCC나 Clang과 nvcc를 부르도록 넓힌다, 3.3).
+`source tools/env.sh` 후 `cargo build --release`. `lbm-kernels/build.rs`가 MSVC와 nvcc를 직접 부른다.
+Linux에서는 같은 스크립트가 GCC(또는 Clang)로 CPU 커널을 빌드하고, nvcc가 있으면 GPU 커널도 빌드한다.
 CUDA 런타임은 정적으로 링크해서 실행 파일은 그래픽 드라이버만 있으면 된다.
+CUDA 없이도 빌드된다 (`LBM_GPU=0`, 또는 Windows가 아닌 곳에서 nvcc가 없을 때): GPU 라이브러리 자리에
+같은 C ABI의 함수가 모두 `LBM_ERR_NO_DEVICE`를 돌려주는 대체 라이브러리가 들어가고, Rust 쪽은 그대로
+링크되어 GPU가 없는 기기로 동작한다 (`lbm_kernels::gpu_built`, 3.3).
 Linux용 빌드 환경은 Docker 이미지로 둔다 (`docs/docker.md`, `tools/docker.sh`): Linux 기기용 CPU 전용
 이미지와, Windows의 Docker Desktop(WSL 2)에서 GPU까지 쓰는 CUDA 이미지다.
 
@@ -123,6 +126,19 @@ Linux용 빌드 환경은 Docker 이미지로 둔다 (`docs/docker.md`, `tools/d
   - C++ 헤더의 컴파일러 분기(`_MSC_VER`, `__int128`)는 `platform.h`와 64비트 곱 함수에 모여 있다.
   - Linux와 macOS에서 빌드해 본 적은 없다. 이 기기에는 WSL도 다른 컴파일러도 없다. 지금은 설치하지
     않고 코드만 나눈다. Linux와 macOS 분기는 검증하지 않은 것으로 표시하고, Linux 기기가 생기면 확인한다.
+- Linux에서 확인한 것 (2026-12-11, x86-64, GCC 13, GPU 없는 기기, `docs/docker.md` 4절):
+  - CUDA 없이 전체 워크스페이스가 빌드되고 테스트가 통과한다. GPU가 꼭 있어야 하는 테스트는 CUDA
+    없이 빌드했을 때 건너뛴다 (`lbm_kernels::gpu_for_test`). CUDA로 빌드했는데 장치가 없으면 전과 같이
+    실패한다.
+  - GPU가 없는 기기에서 실행은 CPU만으로 돈다. 등온 단일 레벨 실행은 두 장치가 나누는 것이 기본인데
+    (`Owner::Both`), GPU가 없으면 CPU가 모든 patch를 맡는다 (`Owner::on_this_machine`). 압축성 실행은
+    원래 그렇게 했다 (C-D37).
+  - 운영체제 분기가 하나 늘었다: 호스트 메모리 조회 (`lbm-sim/src/comp/pool_place.rs`의 `host_memory`).
+    Windows는 커밋 한도를, Linux는 `/proc/meminfo`의 `MemAvailable`과 `SwapFree`, `/proc/self/status`의
+    `VmData`를 읽는다. Linux는 기본 설정에서 커밋 한도가 없어서 "더 커밋할 수 있는 양"을 쓸 수 있는
+    메모리와 남은 스왑의 합으로 본다. 컨테이너의 메모리 한도(cgroup)는 보지 않는다.
+  - GCC + nvcc로 GPU 커널을 빌드하고 링크하는 것까지 확인했다. GPU에서 돌려 보지는 않았다.
+  - 하지 않은 것: Windows 결과와의 비트 비교 (9장 M4b의 기준), macOS.
 - 컴파일러가 달라도 결과가 같아야 한다. fp64 커널은 어느 컴파일러에서나 FMA 축약을 끈다
   (MSVC `/fp:precise`, GCC와 Clang `-ffp-contract=off`, nvcc `--fmad=false`). 정수 커널은 정수 연산과
   정확한 반올림이 보장되는 fp64 연산(+ − × ÷ √)만 쓰므로 CPU 종류(x86, ARM)가 달라도 같다.

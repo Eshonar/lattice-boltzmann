@@ -1,7 +1,8 @@
 # lbm
 
 CUDA-accelerated 3D lattice-Boltzmann solver for Windows. Host code is Rust; numerical
-kernels are C++ compiled twice (MSVC for CPU, nvcc for GPU) behind a C ABI.
+kernels are C++ compiled twice (MSVC for CPU, nvcc for GPU) behind a C ABI. It also builds
+and runs on Linux with GCC, on the CPU alone where there is no CUDA Toolkit or no GPU.
 
 Read `docs/DESIGN.md` first, then `docs/spec/collision.md` and `docs/spec/layout.md`.
 Working rules for contributors and subagents are in `docs/CONTRIBUTING.md`.
@@ -20,6 +21,9 @@ On Linux, or for a Linux build on Windows, the toolchain is a container (`docs/d
 tools/docker.sh linux cargo test -p <crate> --release     # CPU-only image
 tools/docker.sh windows cargo test -p <crate> --release   # CUDA image, Docker Desktop (WSL 2)
 ```
+
+Without CUDA (`LBM_GPU=0`, or no nvcc outside Windows) the GPU functions fail with
+`LBM_ERR_NO_DEVICE` and the tests that need a GPU are skipped (`lbm_kernels::gpu_for_test`).
 
 ## Rules
 
