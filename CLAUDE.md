@@ -2,7 +2,9 @@
 
 CUDA-accelerated 3D lattice-Boltzmann solver for Windows. Host code is Rust; numerical
 kernels are C++ compiled twice (MSVC for CPU, nvcc for GPU) behind a C ABI. It also builds
-and runs on Linux with GCC, on the CPU alone where there is no CUDA Toolkit or no GPU.
+and runs on Linux with GCC. Built without CUDA (`LBM_GPU=0`, or no CUDA Toolkit) it runs on
+the CPU alone; built with CUDA, a run that finds no CUDA device ends with an error at its
+start.
 
 Read `docs/DESIGN.md` first, then `docs/spec/collision.md` and `docs/spec/layout.md`.
 Working rules for contributors and subagents are in `docs/CONTRIBUTING.md`.

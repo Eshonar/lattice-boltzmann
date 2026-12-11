@@ -123,9 +123,30 @@ pub enum PoolDevice {
 }
 
 impl PoolDevice {
+    /// The devices of a run of `owner` on this machine (C-D37, user decision of 2026-12-11):
+    /// those of [`PoolDevice::of`] for [`Owner::on_this_machine`]. With kernels built with
+    /// CUDA a run of both devices does not go on with the CPU alone: no CUDA device at all
+    /// is an error, and so is a `devices.gpus` none of whose devices exists.
+    pub fn of_run(owner: Owner, config: &Config) -> Result<Vec<PoolDevice>, SimError> {
+        let owner = owner.on_this_machine()?;
+        let devices = Self::of(owner, config);
+        if owner == Owner::Both && !devices.iter().any(|d| matches!(d, PoolDevice::Gpu(_))) {
+            return Err(SimError::Invalid(format!(
+                "devices.gpus = {:?}: none of these is a CUDA device of this machine ({} found), \
+                 and the kernels are built with CUDA: the run does not go on with the CPU alone. \
+                 List a device that exists; {}=cpu runs on the CPU alone",
+                config.devices.gpus,
+                gpu_count().unwrap_or(0).max(0),
+                crate::device::OWNER_ENV
+            )));
+        }
+        Ok(devices)
+    }
+
     /// The devices of `owner` (C-D37): [`Owner::Both`] the GPUs of `devices.gpus` that exist, in
-    /// their order, then the CPU (the CPU alone without a GPU); [`Owner::Gpu`] the first GPU of
-    /// `devices.gpus`; [`Owner::Cpu`] the CPU.
+    /// their order, then the CPU (the CPU alone without a GPU: a run asks [`PoolDevice::of_run`],
+    /// which refuses that in a build with CUDA); [`Owner::Gpu`] the first GPU of `devices.gpus`;
+    /// [`Owner::Cpu`] the CPU.
     pub fn of(owner: Owner, config: &Config) -> Vec<PoolDevice> {
         match owner {
             Owner::Gpu => vec![PoolDevice::Gpu(config.devices.gpus.first().copied().unwrap_or(0) as i32)],
@@ -2208,7 +2229,7 @@ struct Decision {
 
 impl CompPoolRun {
     /// Builds the case of `config` at the free stream, every level-0 patch a leaf (spec 18.2).
-    /// `owner` picks the devices ([`PoolDevice::of`], C-D37); the patches are placed on them
+    /// `owner` picks the devices ([`PoolDevice::of_run`], C-D37); the patches are placed on them
     /// by their memory and their measured speeds (`amr_pool.md` 14.39).
     // ==================== compressible pool walls: begin (amr_pool.md 14.26)
     pub fn new(config: &Config, owner: Owner, cpu_threads: Option<usize>) -> Result<CompPoolRun, SimError> {
@@ -2218,7 +2239,7 @@ impl CompPoolRun {
     /// As [`CompPoolRun::new`], with the surface files of `[[geometry]]` relative to `config_dir`:
     /// the bodies take the wall stages on the finest level (`amr_pool.md` 14.26).
     pub fn new_in(config: &Config, owner: Owner, cpu_threads: Option<usize>, config_dir: &Path) -> Result<CompPoolRun, SimError> {
-        Self::new_on(config, &PoolDevice::of(owner, config), None, cpu_threads, config_dir)
+        Self::new_on(config, &PoolDevice::of_run(owner, config)?, None, cpu_threads, config_dir)
     }
     // ==================== compressible pool walls: end
 

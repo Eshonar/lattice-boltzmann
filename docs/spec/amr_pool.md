@@ -2367,6 +2367,11 @@ M을 교환). 그래서 그 뒤의 M 비트는 이전과 같다. `macro_all`을 
 
 **장치 목록 (결정 C-D37).** `Owner::Both`: `devices.gpus`의 GPU 가운데 있는 것 (목록 순서), 그 다음 CPU
 (`devices.cpu_threads`). GPU가 없으면 CPU 하나. `Owner::Gpu`는 첫 GPU 하나, `Owner::Cpu`는 CPU 하나 (시험과 비교용).
+고침 (2026-12-11, 사용자 결정): "GPU가 없으면 CPU 하나"는 CUDA 없이 빌드한 커널에서만 그렇다
+(`lbm_kernels::gpu_built`가 거짓). CUDA로 빌드한 커널에서 `Owner::Both`나 `Owner::Gpu`의 실행이 CUDA 장치를 하나도
+못 찾으면, 또는 `Owner::Both`의 `devices.gpus`에 적힌 장치가 이 기기에 하나도 없으면, 실행은 시작에서 오류로
+끝난다 (`Owner::on_this_machine`, `PoolDevice::of_run`). CPU만으로 넘어가지 않는다: 사라진 GPU가 느린 실행으로만
+보이지 않게 한다. `devices.gpus`의 일부만 없을 때는 전과 같이 있는 것만 쓴다. `LBM_SIM_OWNER=cpu`는 그대로 CPU 하나다.
 장치 번호는 이 순서다 (GPU가 0, `device.rs`의 `DEVICE_GPU`와 같다).
 
 **한 길 (결정 C-D38).** 장치 수와 상관없이 모든 장치를 `CompDevice<E, (Option<CompOpen>, Option<DeviceWalls>)>`로 두고

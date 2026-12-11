@@ -43,7 +43,7 @@ use lbm_kernels::comp_open::{
     PaddedBox, Tally,
 };
 use lbm_kernels::force::{Force, ForceStep};
-use lbm_kernels::{KernelError, Storage, gpu_count, range as range_bit};
+use lbm_kernels::{KernelError, Storage, range as range_bit};
 use serde_json::json;
 
 use crate::device::Owner;
@@ -331,8 +331,9 @@ impl CompRun {
     /// Builds the case of `config` at the free stream: density 1, the lattice velocity of
     /// `frame.free_stream`, `theta_inf`, `A = theta_inf`, no total energy yet (the first
     /// macroscopic pass makes it from A). `owner` picks the device: the GPU when it is
-    /// `gpu`, or `both` with a GPU present; the CPU otherwise, on `cpu_threads` threads
-    /// (default `devices.cpu_threads`).
+    /// `gpu` or `both`; the CPU when it is `cpu` or the kernels are built without CUDA, on
+    /// `cpu_threads` threads (default `devices.cpu_threads`). Built with CUDA and without a
+    /// CUDA device, `gpu` and `both` are an error ([`Owner::on_this_machine`]).
     pub fn new(config: &Config, owner: Owner, cpu_threads: Option<usize>) -> Result<CompRun, SimError> {
         // ==================== compressible wall stages: begin (docs/spec/wall_kernel.md W4)
         Self::new_in(config, owner, cpu_threads, Path::new("."))
@@ -346,6 +347,8 @@ impl CompRun {
         config_dir: &Path,
     ) -> Result<CompRun, SimError> {
         // ==================== compressible wall stages: end
+        // the CPU in a build without CUDA; an error in a build with CUDA and no device
+        let owner = owner.on_this_machine()?;
         let Some(comp_config) = &config.compressible else {
             return Err(SimError::Invalid("the configuration has no [compressible] table".into()));
         };
@@ -416,10 +419,10 @@ impl CompRun {
         }
         // ==================== compressible wall stages: end
         let open = CompOpen::new(tables);
+        // `owner` is the one of this machine: both devices only where a GPU was found
         let use_gpu = match owner {
-            Owner::Gpu => true,
+            Owner::Gpu | Owner::Both => true,
             Owner::Cpu => false,
-            Owner::Both => gpu_count().is_ok_and(|n| n > 0),
         };
         let device = if use_gpu {
             let index = config.devices.gpus.first().copied().unwrap_or(0) as i32;
@@ -1752,6 +1755,8 @@ pub fn run(
     options: RunOptions,
     log: &mut dyn FnMut(String),
 ) -> Result<CompOutcome, SimError> {
+    // before anything of the run is started: a build with CUDA that finds no CUDA device
+    options.sim.owner.on_this_machine()?;
     let control = start_control(config_path, &options, log)?;
     if control.config().max_level() > 0 {
         return Err(SimError::Invalid(
@@ -1789,6 +1794,8 @@ pub fn run_pool(
     options: RunOptions,
     log: &mut dyn FnMut(String),
 ) -> Result<CompOutcome<pool::CompPoolRun>, SimError> {
+    // before anything of the run is started: a build with CUDA that finds no CUDA device
+    options.sim.owner.on_this_machine()?;
     let control = start_control(config_path, &options, log)?;
     // ==================== compressible pool walls: begin (amr_pool.md 14.26)
     let config_dir = config_path.parent().unwrap_or(Path::new("."));

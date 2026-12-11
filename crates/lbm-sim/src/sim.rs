@@ -441,9 +441,10 @@ impl Simulation {
         config_dir: &std::path::Path,
     ) -> Result<Simulation, SimError> {
         // ==================== wall nodes: end
-        // A machine without a GPU steps every patch on the CPU.
+        // Built without CUDA every patch is stepped by the CPU; built with CUDA, a run
+        // that finds no CUDA device ends here (`Owner::on_this_machine`).
         let on_this_machine;
-        let options = match options.owner.on_this_machine() {
+        let options = match options.owner.on_this_machine()? {
             owner if owner == options.owner => options,
             owner => {
                 on_this_machine = SimOptions {

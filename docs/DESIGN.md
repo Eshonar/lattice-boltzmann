@@ -104,7 +104,8 @@ Linux에서는 같은 스크립트가 GCC(또는 Clang)로 CPU 커널을 빌드�
 CUDA 런타임은 정적으로 링크해서 실행 파일은 그래픽 드라이버만 있으면 된다.
 CUDA 없이도 빌드된다 (`LBM_GPU=0`, 또는 Windows가 아닌 곳에서 nvcc가 없을 때): GPU 라이브러리 자리에
 같은 C ABI의 함수가 모두 `LBM_ERR_NO_DEVICE`를 돌려주는 대체 라이브러리가 들어가고, Rust 쪽은 그대로
-링크되어 GPU가 없는 기기로 동작한다 (`lbm_kernels::gpu_built`, 3.3).
+링크되어 GPU가 없는 기기로 동작한다 (`lbm_kernels::gpu_built`, 3.3). CUDA로 빌드한 실행 파일은 반대로
+CUDA 장치가 있어야 실행을 시작한다: 장치가 안 보이면 시작에서 오류로 끝난다 (3.3).
 Linux용 빌드 환경은 Docker 이미지로 둔다 (`docs/docker.md`, `tools/docker.sh`): Linux 기기용 CPU 전용
 이미지와, Windows의 Docker Desktop(WSL 2)에서 GPU까지 쓰는 CUDA 이미지다.
 
@@ -130,9 +131,13 @@ Linux용 빌드 환경은 Docker 이미지로 둔다 (`docs/docker.md`, `tools/d
   - CUDA 없이 전체 워크스페이스가 빌드되고 테스트가 통과한다. GPU가 꼭 있어야 하는 테스트는 CUDA
     없이 빌드했을 때 건너뛴다 (`lbm_kernels::gpu_for_test`). CUDA로 빌드했는데 장치가 없으면 전과 같이
     실패한다.
-  - GPU가 없는 기기에서 실행은 CPU만으로 돈다. 등온 단일 레벨 실행은 두 장치가 나누는 것이 기본인데
-    (`Owner::Both`), GPU가 없으면 CPU가 모든 patch를 맡는다 (`Owner::on_this_machine`). 압축성 실행은
-    원래 그렇게 했다 (C-D37).
+  - CUDA 없이 빌드한 실행 파일은 CPU만으로 돈다. 등온 단일 레벨 실행은 두 장치가 나누는 것이
+    기본인데 (`Owner::Both`), CUDA 없이 빌드했으면 CPU가 모든 patch를 맡는다
+    (`Owner::on_this_machine`). 압축성 실행도 같다 (C-D37).
+  - CUDA로 빌드했는데 CUDA 장치가 안 보이면 실행은 시작에서 오류로 끝난다 (사용자 결정 2026-12-11).
+    CPU만으로 넘어가지 않는다. "GPU 없이 돈다"는 빌드할 때 정하는 것이고 (`LBM_GPU=0`), 실행할 때
+    조용히 바뀌지 않는다. 그런 기기에서 CPU만으로 돌리려면 `LBM_SIM_OWNER=cpu`를 준다
+    (`docs/docker.md` 5절).
   - 운영체제 분기가 하나 늘었다: 호스트 메모리 조회 (`lbm-sim/src/comp/pool_place.rs`의 `host_memory`).
     Windows는 커밋 한도를, Linux는 `/proc/meminfo`의 `MemAvailable`과 `SwapFree`, `/proc/self/status`의
     `VmData`를 읽는다. Linux는 기본 설정에서 커밋 한도가 없어서 "더 커밋할 수 있는 양"을 쓸 수 있는

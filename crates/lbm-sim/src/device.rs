@@ -8,8 +8,9 @@
 //! A run uses both devices ([`Owner::Both`]): every level is cut once along the curve
 //! order, the GPU steps the patches before the cut and the CPU those after it
 //! ([`crate::split`]). One device owning every patch ([`Owner::Gpu`], [`Owner::Cpu`]) is
-//! kept for tests: it is what a shared run is compared with. On a machine without a CUDA
-//! device a run of both devices is a run of the CPU ([`Owner::on_this_machine`]).
+//! kept for tests: it is what a shared run is compared with. With kernels built without
+//! CUDA a run of both devices is a run of the CPU; built with CUDA, a run that finds no CUDA
+//! device ends with an error at its start ([`Owner::on_this_machine`]).
 
 use std::ops::Range;
 
@@ -62,14 +63,40 @@ impl Owner {
         }
     }
 
-    /// The owner a run has on this machine: without a CUDA device the two devices are
-    /// the CPU alone, as the devices of a compressible run on the pool are. A run that
-    /// asks for the GPU keeps asking for it, and fails without one.
-    pub fn on_this_machine(self) -> Owner {
-        match self {
-            Owner::Both if !lbm_kernels::gpu_count().is_ok_and(|n| n > 0) => Owner::Cpu,
-            owner => owner,
+    /// The owner a run has on this machine, asked before anything else of a run is made
+    /// (user decision of 2026-12-11).
+    ///
+    /// * Kernels built without CUDA ([`lbm_kernels::gpu_built`]): the two devices are the
+    ///   CPU alone. That was chosen when the kernels were built.
+    /// * Kernels built with CUDA: a run that uses the GPU needs a CUDA device. Without one
+    ///   it is an error here, not a run on the CPU alone: a GPU that has gone missing (the
+    ///   driver, `CUDA_VISIBLE_DEVICES`) would otherwise show as a run several times slower
+    ///   and nothing else. [`OWNER_ENV`]` = cpu` runs such a machine on the CPU.
+    pub fn on_this_machine(self) -> Result<Owner, SimError> {
+        if self == Owner::Cpu {
+            return Ok(Owner::Cpu);
         }
+        if !lbm_kernels::gpu_built() {
+            return match self {
+                Owner::Gpu => Err(SimError::Invalid(
+                    "the GPU is asked to own every patch, but the kernels are built without \
+                     CUDA (LBM_GPU=0, or no CUDA Toolkit at the build): there is no GPU to run on"
+                        .into(),
+                )),
+                _ => Ok(Owner::Cpu),
+            };
+        }
+        let found = match lbm_kernels::gpu_count() {
+            Ok(n) if n > 0 => return Ok(self),
+            Ok(_) => "the CUDA runtime lists no device".to_string(),
+            Err(error) => error.to_string(),
+        };
+        Err(SimError::Invalid(format!(
+            "no CUDA device is visible ({found}), and the kernels are built with CUDA: the \
+             run does not go on with the CPU alone. Check the driver and CUDA_VISIBLE_DEVICES; \
+             {OWNER_ENV}=cpu runs on the CPU alone, and LBM_GPU=0 builds the kernels without \
+             CUDA"
+        )))
     }
 }
 

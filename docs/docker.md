@@ -155,13 +155,22 @@ LBM_DOCKER_ARGS="-e LBM_GPU=0" tools/docker.sh windows cargo test -p lbm-kernels
   돌려주는 함수를 만든다 (`LBM_ERR_NO_DEVICE`, `lbm-fxgpu`는 `FXK_ERR_CUDA`). `lbm_gpu_count`는 0을
   준다. Rust 쪽 선언과 코드는 그대로 링크되고, `lbm_kernels::gpu_built()`가 거짓이 된다. 빌드할 때
   `CPU-only build (…): the 226 GPU entry points fail with LBM_ERR_NO_DEVICE`라는 경고가 한 줄 나온다.
-- **실행**: GPU가 없는 기기에서는 CPU 스레드가 혼자 계산한다. 케이스 파일의 `devices.gpus`는 그대로
-  두어도 된다.
-  - 등온 단일 레벨 실행은 두 장치가 격자를 나누는 것이 기본인데, GPU가 없으면 CPU가 모든 patch를
-    맡고 로그에 `no CUDA device on this machine: every patch is stepped by the CPU on 28 threads`가
-    찍힌다. 압축성 실행은 원래 있는 GPU만 쓴다.
-  - GPU를 콕 집어 요구하는 것은 오류로 끝난다: `LBM_SIM_OWNER=gpu`, `lbm devices`
-    (`kernel error -4: lbm_gpu_level_create: built without CUDA (LBM_GPU)`).
+- **실행**: CUDA 없이 빌드한 실행 파일은 CPU 스레드가 혼자 계산한다. 케이스 파일의 `devices.gpus`는
+  그대로 두어도 된다.
+  - 등온 단일 레벨 실행은 두 장치가 격자를 나누는 것이 기본인데, CUDA 없이 빌드했으면 CPU가 모든
+    patch를 맡고 로그에 `the kernels are built without CUDA: every patch is stepped by the CPU on 28
+    threads`가 찍힌다. 압축성 실행도 CPU 하나로 돈다.
+  - GPU를 콕 집어 요구하는 것은 시작하기 전에 오류로 끝난다: `LBM_SIM_OWNER=gpu`, `lbm devices`
+    (`the GPU is asked to own every patch, but the kernels are built without CUDA (LBM_GPU=0, or no
+    CUDA Toolkit at the build): there is no GPU to run on`).
+  - **CUDA로 빌드했는데 CUDA 장치가 안 보이면 실행은 시작에서 오류로 끝난다** (사용자 결정
+    2026-12-11, `Owner::on_this_machine`). CPU만으로 넘어가지 않는다: 드라이버나
+    `CUDA_VISIBLE_DEVICES` 때문에 GPU가 사라진 것이 "몇 배 느린 실행"으로만 보이면 알아채기 어렵기
+    때문이다. 케이스 파일을 읽기 전에 묻기 때문에 출력 디렉터리도 만들어지지 않는다. 오류는
+    `no CUDA device is visible (…), and the kernels are built with CUDA: the run does not go on with
+    the CPU alone. …`이다. 그런 기기에서 CPU만으로 돌리는 길은 둘이다: 실행할 때 `LBM_SIM_OWNER=cpu`를
+    주거나, `LBM_GPU=0`으로 빌드한다. 압축성 pool 실행은 `devices.gpus`에 적힌 장치가 이 기기에 하나도
+    없을 때도 같은 까닭으로 오류다 (일부만 없으면 전과 같이 있는 것만 쓴다, C-D37).
   - `cargo run`은 `.cargo/config.toml`의 스레드 수 48을 물려받는다. 빌드된 실행 파일을 직접 부르면
     논리 코어 수를 쓴다: `tools/docker.sh linux target-docker-linux/release/lbm run <케이스>`.
 - **테스트**: GPU가 꼭 있어야 하는 테스트는 `lbm_kernels::gpu_for_test()`를 묻는다.

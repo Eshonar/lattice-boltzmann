@@ -1672,8 +1672,9 @@ pub struct RunConfig {
 
 /// `[devices]`: what computes. The CPU threads and the GPUs always work together; there
 /// is no GPU-only mode. Patches move between the devices while the run is in progress
-/// (`[devices.balance]`). On a machine without a CUDA device (or with kernels built
-/// without CUDA) the CPU threads compute alone, whatever `gpus` lists.
+/// (`[devices.balance]`). With kernels built without CUDA the CPU threads compute alone,
+/// whatever `gpus` lists. With kernels built with CUDA a run that finds no CUDA device ends
+/// with an error at its start.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceConfig {

@@ -174,6 +174,54 @@ fn both_devices_are_the_default_and_give_the_result_of_one() {
     assert_eq!(different, 0);
 }
 
+/// Built with CUDA, `lbm run` that finds no CUDA device ends with an error before anything
+/// of the run is started (user decision of 2026-12-11); the CPU alone, asked for by name,
+/// runs. Built without CUDA the same command runs on the CPU and says so.
+#[test]
+fn a_run_without_a_cuda_device_is_refused_at_its_start() {
+    let (path, output) = case("no_device", "cavity2d_re100_n32.toml", |text| {
+        text.replace("max_steps = 64000", "max_steps = 40   ")
+    });
+    let hidden = |owner: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lbm"));
+        command
+            .args(["run", path.to_str().unwrap()])
+            .env_remove("LBM_SIM_OWNER")
+            .env("CUDA_VISIBLE_DEVICES", "-1");
+        if let Some(owner) = owner {
+            command.env("LBM_SIM_OWNER", owner);
+        }
+        let done = command.output().expect("lbm runs");
+        (
+            done.status.code(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+            String::from_utf8_lossy(&done.stderr).into_owned(),
+        )
+    };
+    let (code, stdout, stderr) = hidden(None);
+    if !lbm_kernels::gpu_built() {
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        assert!(
+            stdout
+                .contains("the kernels are built without CUDA: every patch is stepped by the CPU"),
+            "{stdout}"
+        );
+        return;
+    }
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    assert!(stderr.contains("no CUDA device is visible"), "{stderr}");
+    assert!(!output.exists(), "nothing of the run was started");
+    println!("{}", stderr.trim());
+    let (code, stdout, stderr) = hidden(Some("cpu"));
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert!(
+        output
+            .join("checkpoints")
+            .join("chk_0000000040.chk")
+            .exists()
+    );
+}
+
 /// `lbm devices` prints its tables on a small case and refuses wrong arguments.
 #[test]
 fn devices_measurements_run_on_a_small_case() {
