@@ -1727,7 +1727,14 @@ impl CompSim {
 
     /// The filter on the state of time n, after the macroscopic pass: the populations and
     /// the stored energy of the cells it changes, which then take their macroscopic values
-    /// again. The energy changes only where the temperature comes from it.
+    /// again.
+    ///
+    /// Under the total energy scheme a changed cell keeps the energy the macroscopic pass
+    /// synchronised, with the filter's change, and takes its temperature from it: also in the
+    /// first step, where no cell has a stored energy yet, and in a cell whose stored energy
+    /// was rejected. The energy sum is then exact from the first step on. Under the dual
+    /// scheme the energy changes only where the temperature comes from it; a cell outside the
+    /// zone takes its temperature from the entropy variable again, as the scheme has it.
     fn checkerboard_state(&mut self) {
         let Some(cb) = self.par.checkerboard else {
             return;
@@ -1736,12 +1743,16 @@ impl CompSim {
             return;
         }
         let Some(delta) = self.checkerboard_deltas() else {
+        let total = self.par.energy == EnergyScheme::Total;
             return;
         };
         let mut changed = false;
         for (i, (dq, de)) in delta.iter().enumerate() {
             let mass = dq.iter().any(|&v| v != 0.0);
-            let energy = *de != 0 && self.source[i] == EnergySource::Energy;
+            // the cell keeps a stored energy through the filter
+            let keeps =
+                self.source[i] == EnergySource::Energy || (total && self.e[i] != ENERGY_NONE);
+            let energy = *de != 0 && keeps;
             if !mass && !energy {
                 continue;
             }
@@ -1752,8 +1763,9 @@ impl CompSim {
             if energy {
                 self.e[i] += de;
             }
-            // outside the zone the temperature comes from the entropy variable again
-            if self.source[i] != EnergySource::Energy {
+            // outside the zone of the dual scheme the temperature comes from the entropy
+            // variable again
+            if !keeps {
                 self.e[i] = ENERGY_NONE;
             }
             let sel = self.select(i);

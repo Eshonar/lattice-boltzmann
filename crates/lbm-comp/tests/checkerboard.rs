@@ -88,7 +88,9 @@ fn disturbed(dims: [usize; 3], par: CompParams, mach: f64, angle: f64, amp: f64)
 }
 
 /// Every vertex gives its four cells the same values: the stored total energy is exact, and
-/// mass and momentum change by rounding only, in two and in three dimensions.
+/// mass and momentum change by rounding only, in two and in three dimensions. The sums are
+/// taken from the initial state on: in the first step no cell has a stored energy yet, and the
+/// filter has to keep the energy sum there too.
 #[test]
 fn the_filter_conserves_mass_momentum_and_energy() {
     for dims in [[16, 16, 1], [8, 8, 8]] {
@@ -98,19 +100,21 @@ fn the_filter_conserves_mass_momentum_and_energy() {
                 ..Checkerboard::DEFAULT
             };
             let mut sim = disturbed(dims, params(Some(filter)), 1.35, 45.0, 0.05);
-            sim.step();
             let (m0, j0, _) = sim.totals();
             let e0 = sim.energy_fixed().unwrap();
+            sim.step();
+            let e_first = sim.energy_fixed().unwrap();
             sim.run(20);
             let (m1, j1, _) = sim.totals();
             let e1 = sim.energy_fixed().unwrap();
             let cells = (dims[0] * dims[1] * dims[2]) as f64;
             let dj = (0..3).fold(0.0f64, |m, a| m.max((j1[a] - j0[a]).abs()));
             println!(
-                "{dims:?} {stage:?}: energy {e0} -> {e1} (2^-60), mass change {:.1e}, momentum change {dj:.1e} per cell",
+                "{dims:?} {stage:?}: energy {e0} -> {e_first} after the first step -> {e1} (2^-60), mass change {:.1e}, momentum change {dj:.1e} per cell",
                 (m1 - m0) / cells,
                 dj = dj / cells
             );
+            assert_eq!(e0, e_first, "the energy sum is exact in the first step");
             assert_eq!(e0, e1, "the energy sum is exact");
             assert!(((m1 - m0) / cells).abs() < 1e-14);
             assert!(dj / cells < 1e-14);
