@@ -5,12 +5,12 @@ mod common;
 
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    config_text, error_code, modified, result, rewrite, rewrite_keeping_the_stamp, scratch, Client,
+    Client, config_text, error_code, modified, result, rewrite, rewrite_keeping_the_stamp, scratch,
 };
 use lbm_ctl::{
     Action, ChangeSource, ConfigWatcher, ControlError, ControlOptions, FinaliseError, Interrupt,
@@ -18,7 +18,7 @@ use lbm_ctl::{
 };
 use lbm_io::config::FloatPrecision;
 use lbm_io::{CheckpointError, CheckpointInfo, CheckpointStore, OutputLayout};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// No Ctrl+C handler, no file probe and no settle time: `poll` asks the file system
 /// itself at every call, so a test sees the effect of what it did at the next poll.
@@ -121,10 +121,12 @@ fn finalise(control: RunControl, progress: &Progress) -> lbm_ctl::Finalised {
 fn every_stop_source_ends_in_one_reason_and_a_checkpoint() {
     // The STOP file.
     let (mut control, _, _) = start("stop_file", "", "");
-    assert!(control
-        .poll(&progress(0))
-        .iter()
-        .all(|a| matches!(a, Action::Note(_))));
+    assert!(
+        control
+            .poll(&progress(0))
+            .iter()
+            .all(|a| matches!(a, Action::Note(_)))
+    );
     assert_eq!(control.should_stop(), None);
     let stop_file = control.layout().stop_file();
     std::fs::write(&stop_file, "").unwrap();
@@ -321,10 +323,12 @@ fn a_run_is_not_finalised_without_a_usable_checkpoint() {
     ));
     let response = client.recv();
     assert_eq!(error_code(&response), "checkpoint_failed");
-    assert!(response["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("the disk is full"));
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the disk is full")
+    );
     assert!(!control_file.exists());
 
     // The writer reports a file that is not there.
@@ -785,10 +789,12 @@ fn edits_of_the_file_reach_the_solver_and_bad_files_do_not_stop_it() {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let [Action::ConfigChanged {
-        source: ChangeSource::File,
-        diff,
-    }] = &actions[..]
+    let [
+        Action::ConfigChanged {
+            source: ChangeSource::File,
+            diff,
+        },
+    ] = &actions[..]
     else {
         panic!("expected one change, got {actions:?}");
     };
@@ -838,9 +844,11 @@ fn what_is_left_from_an_earlier_run_does_not_disturb_the_start() {
         .map(Action::to_string)
         .collect();
     println!("{}", notes.join("\n"));
-    assert!(notes
-        .iter()
-        .any(|n| n.contains("STOP") && n.contains("removed")));
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("STOP") && n.contains("removed"))
+    );
     assert!(notes.iter().any(|n| n.contains("listening on 127.0.0.1")));
     assert_eq!(first.should_stop(), None);
     assert!(
@@ -864,9 +872,11 @@ fn what_is_left_from_an_earlier_run_does_not_disturb_the_start() {
         .map(Action::to_string)
         .collect();
     println!("{}", notes.join("\n"));
-    assert!(notes
-        .iter()
-        .any(|n| n.contains(&format!("port {taken} is in use"))));
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&format!("port {taken} is in use")))
+    );
     let moved = second.port().unwrap();
     assert_ne!(moved, taken);
     let described: Value =
