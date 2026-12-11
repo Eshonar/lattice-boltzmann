@@ -2073,7 +2073,7 @@ fn a_matched_layer_has_its_own_default_and_limit() {
 }
 // ==================== matched layer: end
 
-/// `devices.cpu_nodes` (amr_pool.md 14.51): read as given, a node number beyond Linux's refused,
+/// `devices.cpu_nodes` (amr_pool.md 14.53): read as given, a node number beyond Linux's refused,
 /// and a run that does not use the AMR pool says that it ignores the list.
 #[test]
 fn cpu_nodes_are_read_checked_and_noted() {

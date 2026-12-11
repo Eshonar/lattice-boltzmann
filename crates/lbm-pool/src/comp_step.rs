@@ -230,7 +230,7 @@ impl CompStepFields {
     }
 
     /// Asks that the pages of every buffer live on NUMA node `node`, moving those that are
-    /// elsewhere ([`crate::numa::prefer_node`], amr_pool.md 14.51). The first refusal of the
+    /// elsewhere ([`crate::numa::prefer_node`], amr_pool.md 14.53). The first refusal of the
     /// system ends it.
     pub fn prefer_node(&self, node: u32) -> std::io::Result<()> {
         use crate::numa::prefer_node;
@@ -644,7 +644,7 @@ impl GpuCompStepFields {
 pub trait CompStepExec: CompMoveExec {
     type CompStepFields;
 
-    /// The NUMA node of this device, if it has one (amr_pool.md 14.51).
+    /// The NUMA node of this device, if it has one (amr_pool.md 14.53).
     fn numa_node(&self) -> Option<u32> {
         None
     }

@@ -307,7 +307,7 @@ TOML이다. 주석을 단 예제가 `cases/cavity3d.toml`과 `cases/flatplate.to
 | `[checkpoint]` | `interval`, `keep` |
 | `[control]` | `tcp`, `port`(기본 47800, 0이면 시스템이 고른다), `poll_file` |
 | `[run]` | `max_steps`, `max_time`, `max_wall_hours`, `steady_tolerance`(2.4절), `stop`, `restart` |
-| `[devices]` | `cpu_threads`(0이면 논리 코어 전부), `cpu_nodes`(Linux, 압축성 다단 실행의 CPU를 NUMA 노드마다 한 장치로, `amr_pool.md` 14.51), `gpus`, `[devices.balance]` |
+| `[devices]` | `cpu_threads`(0이면 논리 코어 전부), `cpu_nodes`(Linux, 압축성 다단 실행의 CPU를 NUMA 노드마다 한 장치로, `amr_pool.md` 14.53), `gpus`, `[devices.balance]` |
 
 12-06 이전의 설정 파일은 그대로 읽힌다. 새 키는 모두 선택이고, 없을 때의 값은 전과 같은 동작이다
 (좌표계 정지, 구배 0, 흡수층 없음, 시간표 없음, 정지 상태에서 시작, 정상 판정 없음, Float32 출력).

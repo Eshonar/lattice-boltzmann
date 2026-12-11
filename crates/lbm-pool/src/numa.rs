@@ -1,7 +1,7 @@
 //! NUMA nodes of the host (Linux): the CPUs of a node, binding the calling thread to a node, and
 //! asking that the pages of a buffer live on a node. A CPU device of the pool on a node
 //! (`devices.cpu_nodes`) runs its passes on the CPUs of that node and keeps its fields in the
-//! memory of that node (`docs/spec/amr_pool.md` 14.51).
+//! memory of that node (`docs/spec/amr_pool.md` 14.53).
 //!
 //! The threads that a thread starts inherit its CPUs and its memory policy (Linux), so a
 //! device's step thread binds itself and the threads of its passes follow.

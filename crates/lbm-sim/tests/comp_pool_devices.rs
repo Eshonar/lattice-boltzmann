@@ -59,7 +59,7 @@ fn device_sets(rng: &mut Rng) -> Vec<(String, Vec<PoolDevice>, Vec<f64>)> {
     }
     sets.push(("two CPUs".to_string(), vec![PoolDevice::Cpu; 2], rng.shares(2)));
     sets.push(("three CPUs".to_string(), vec![PoolDevice::Cpu; 3], rng.shares(3)));
-    // two CPU devices bound to NUMA node 0 (14.51), which every Linux machine has
+    // two CPU devices bound to NUMA node 0 (14.53), which every Linux machine has
     if cfg!(target_os = "linux") {
         sets.push(("two CPUs on NUMA node 0".to_string(), vec![PoolDevice::CpuNode(0); 2], rng.shares(2)));
     }
@@ -283,7 +283,7 @@ fn against_one(config: &Config, dir: &Path, steps: u64, seed: u64, what: &str) {
     }
 }
 
-// ------------------------------------------------------------------ NUMA nodes (14.51)
+// ------------------------------------------------------------------ NUMA nodes (14.53)
 
 /// `devices.cpu_nodes` makes one CPU device per listed node, after the GPUs of a run of both
 /// devices; a node this machine does not have is refused at the start.

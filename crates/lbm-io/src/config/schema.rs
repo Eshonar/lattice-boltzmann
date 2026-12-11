@@ -1683,7 +1683,7 @@ pub struct DeviceConfig {
     /// the CPU devices share them evenly.
     pub cpu_threads: u32,
     /// NUMA nodes (Linux) of a compressible run with refinement levels (the AMR pool,
-    /// `docs/spec/amr_pool.md` 14.51): the CPU is one device per listed node, whose step
+    /// `docs/spec/amr_pool.md` 14.53): the CPU is one device per listed node, whose step
     /// threads run on that node's CPUs and whose fields live in that node's memory. Empty (the
     /// default) is one CPU device on every core. A node may be listed more than once.
     pub cpu_nodes: Vec<u32>,

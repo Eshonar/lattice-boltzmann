@@ -135,7 +135,7 @@ pub trait CompStepDevice: Send {
     /// The step state (parities, level structure, the patches this device owns).
     fn state(&self) -> &CompMultiStep;
     /// The NUMA node of this device, if it has one: its step runs on a thread bound there, and
-    /// the threads of its passes inherit the binding (amr_pool.md 14.51).
+    /// the threads of its passes inherit the binding (amr_pool.md 14.53).
     fn numa_node(&self) -> Option<u32> {
         None
     }
@@ -1008,7 +1008,7 @@ pub fn step_transit(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lan
                     // the wire goes with the thread: a device that stops drops its ends, and
                     // a peer waiting for it stops too (the lane's end likewise)
                     s.spawn(move || {
-                        // the threads of the device's passes inherit the binding (14.51)
+                        // the threads of the device's passes inherit the binding (14.53)
                         let _bound = dev
                             .numa_node()
                             .and_then(|n| crate::numa::bind_thread(n).ok());

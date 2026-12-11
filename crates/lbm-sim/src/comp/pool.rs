@@ -121,7 +121,7 @@ pub enum PoolDevice {
     /// The CPU threads.
     Cpu,
     /// The CPU threads of a NUMA node and the memory of that node (`devices.cpu_nodes`,
-    /// `amr_pool.md` 14.51; Linux).
+    /// `amr_pool.md` 14.53; Linux).
     CpuNode(u32),
 }
 
@@ -150,7 +150,7 @@ impl PoolDevice {
     /// their order, then the CPU (the CPU alone without a GPU: a run asks [`PoolDevice::of_run`],
     /// which refuses that in a build with CUDA); [`Owner::Gpu`] the first GPU of `devices.gpus`;
     /// [`Owner::Cpu`] the CPU. With `devices.cpu_nodes` the CPU is one device per listed NUMA
-    /// node ([`PoolDevice::CpuNode`], 14.51).
+    /// node ([`PoolDevice::CpuNode`], 14.53).
     pub fn of(owner: Owner, config: &Config) -> Vec<PoolDevice> {
         let cpus = || -> Vec<PoolDevice> {
             match config.devices.cpu_nodes.as_slice() {
@@ -199,7 +199,7 @@ impl PoolDevice {
     }
 }
 
-/// The checks of the CPU devices on NUMA nodes at the start of a run (`amr_pool.md` 14.51): each
+/// The checks of the CPU devices on NUMA nodes at the start of a run (`amr_pool.md` 14.53): each
 /// node must be one of this machine with a CPU the process may use. Returns what the run tells
 /// about them: their CPUs, and whether the system lets their memory be placed.
 fn numa_notes(devices: &[PoolDevice]) -> Result<Vec<String>, SimError> {
@@ -228,7 +228,7 @@ fn numa_notes(devices: &[PoolDevice]) -> Result<Vec<String>, SimError> {
         ),
     };
     Ok(vec![format!(
-        "CPU devices on NUMA nodes (amr_pool.md 14.51): {}; each step runs on a thread bound to its node; {memory}",
+        "CPU devices on NUMA nodes (amr_pool.md 14.53): {}; each step runs on a thread bound to its node; {memory}",
         parts.join(", ")
     )])
 }
@@ -258,7 +258,7 @@ impl PoolDev for CpuTree {
     fn fields(&self, slots: u64) -> Result<CompStepFields, KernelError> {
         let f = CompStepFields::new_aa(slots);
         if let Some(node) = self.numa_node() {
-            // a refusal of the system was told at the start (14.51)
+            // a refusal of the system was told at the start (14.53)
             let _ = f.prefer_node(node);
         }
         Ok(f)
@@ -2526,7 +2526,7 @@ impl CompPoolRun {
             // ==================== compressible pool walls: end
         };
         let threads = cpu_threads.unwrap_or_else(|| config.devices.resolved_cpu_threads()).max(1);
-        // the CPU devices on NUMA nodes share the threads (14.51)
+        // the CPU devices on NUMA nodes share the threads (14.53)
         let on_nodes = devices.iter().filter(|d| matches!(d, PoolDevice::CpuNode(_))).count();
         let threads = threads.checked_div(on_nodes).map_or(threads, |t| t.max(1));
         let geo = Geo {

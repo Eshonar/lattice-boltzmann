@@ -143,7 +143,7 @@ Linux용 빌드 환경은 Docker 이미지로 둔다 (`docs/docker.md`, `tools/d
     `VmData`를 읽는다. Linux는 기본 설정에서 커밋 한도가 없어서 "더 커밋할 수 있는 양"을 쓸 수 있는
     메모리와 남은 스왑의 합으로 본다. 컨테이너의 메모리 한도(cgroup)는 보지 않는다.
   - GCC + nvcc로 GPU 커널을 빌드하고 링크하는 것까지 확인했다. GPU에서 돌려 보지는 않았다.
-  - NUMA 노드 (2026-12-11, `amr_pool.md` 14.51): 압축성 다단 실행은 `devices.cpu_nodes`로 CPU를 노드마다 한
+  - NUMA 노드 (2026-12-11, `amr_pool.md` 14.53): 압축성 다단 실행은 `devices.cpu_nodes`로 CPU를 노드마다 한
     장치로 나누고, 장치의 스텝 스레드를 그 노드의 CPU에, 필드를 그 노드의 메모리에 묶는다
     (`lbm-pool/src/numa.rs`, `sched_setaffinity`와 `mbind`. `libc` 크레이트 없이 glibc 함수와 시스템 호출 번호를 직접
     쓴다, x86-64와 AArch64). 1장의 플랫폼 계층 (`lbm-sys`)이 생기면 그리로 옮긴다.
