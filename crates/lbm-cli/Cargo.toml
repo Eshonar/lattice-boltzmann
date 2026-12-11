@@ -14,3 +14,7 @@ path = "src/main.rs"
 lbm-sim = { path = "../lbm-sim" }
 lbm-io = { path = "../lbm-io" }
 lbm-ctl = { path = "../lbm-ctl" }
+
+[dev-dependencies]
+# Whether the kernels were built with CUDA: the tests of the binary run on the CPU otherwise.
+lbm-kernels = { path = "../lbm-kernels" }

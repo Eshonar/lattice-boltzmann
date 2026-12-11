@@ -728,6 +728,9 @@ fn steps_match_the_rust_reference_on_cpu_and_gpu() {
         report(name, &cpu, flags);
     }
 
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     for (name, check) in [
         ("GPU", RangeCheck::On),
         ("GPU unchecked", RangeCheck::Off),
@@ -748,6 +751,9 @@ fn steps_match_the_rust_reference_on_cpu_and_gpu() {
 
 #[test]
 fn split_run_equals_the_single_device_run() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     const STEPS: usize = 24;
     let (_, level) = mixed_box([6, 4, 3]);
     let p = mixed_params();
@@ -941,6 +947,9 @@ fn mass_and_momentum_are_conserved_to_the_bit() {
         assert_eq!(level.range_flags(), 0, "{name}: range record");
     }
 
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     // the same on the GPU: periodic with force, and the moving walls
     let grid = UniformBox::new([4, 4, 4], [AxisBc::Periodic; 3], true).unwrap();
     let p = int_params(1e-3, 1.0, 0.98, 0.325, [2e-5, -1e-5, 7e-6]);
@@ -997,6 +1006,9 @@ fn record_of_one_cell(df: &[i64; Q], p: &Params) -> (u32, u32, u8) {
 
 #[test]
 fn each_range_check_is_recorded() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let fix = |v: [f64; Q]| v.map(|x| cell::to_fix(x, S));
     let plain = int_params(1e-3, 1.0, 1.0, 0.0, [0.0; 3]);
     println!("violation                       CPU  GPU  Rust reference  expected");

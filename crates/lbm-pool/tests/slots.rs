@@ -280,7 +280,9 @@ fn cpu_splits_match_the_model() {
 
 #[test]
 fn gpu_matches_the_model_and_the_cpu() {
-    assert!(gpu_present(), "no CUDA device found");
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     for seed in 11..=14u64 {
         let pools_cpu = Split {
             threads: 7,
@@ -300,7 +302,9 @@ fn gpu_matches_the_model_and_the_cpu() {
 /// A larger pool, so that the GPU passes run with many blocks and the CPU ranges are long.
 #[test]
 fn large_rounds_match() {
-    assert!(gpu_present(), "no CUDA device found");
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let mut rng = Rng(77);
     let capacity = 3_000_000u64;
     let mut model = Model::new(capacity);
@@ -462,7 +466,9 @@ fn counts_past_32_bits() {
 /// The GPU scan with more than 2^32 items: CUB's 64-bit item count and 64-bit sums.
 #[test]
 fn gpu_scan_past_2_pow_32_items() {
-    assert!(gpu_present(), "no CUDA device found");
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let prefix = |i: u64| 3 * (i / 3) + [0, 2, 3][(i % 3) as usize];
     for n in [0u64, 1, 2, 3, 1000, (1 << 32) + 3] {
         let (total, bad) = gpu_scan64_selftest(0, n).unwrap();

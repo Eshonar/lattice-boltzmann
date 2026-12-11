@@ -208,11 +208,22 @@ pub fn fresh_dir(test: &str) -> PathBuf {
     dir
 }
 
+/// The owner a test runs on when it asks for `owner`. Built without CUDA
+/// (`lbm_kernels::gpu_built`) the CPU takes the part of the GPU: a test then compares the
+/// CPU with itself where it compares the devices, and checks everything else it checks.
+pub fn test_owner(owner: Owner) -> Owner {
+    if lbm_kernels::gpu_built() {
+        owner
+    } else {
+        Owner::Cpu
+    }
+}
+
 /// The options of a simulation inside a test. The load balancing depends on the clock
 /// and is off unless a test asks for it.
 pub fn sim_options(owner: Owner) -> SimOptions {
     SimOptions {
-        owner,
+        owner: test_owner(owner),
         cpu_threads: Some(4),
         balance: Some(false),
         ..SimOptions::default()

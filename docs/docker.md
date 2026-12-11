@@ -1,7 +1,8 @@
 # Docker 빌드 환경
 
-작성: 2026-12-11. Linux용 빌드와 테스트 환경을 Docker 이미지 둘로 둔다. Windows에서 MSVC로 하는
-지금의 빌드(`source tools/env.sh` 후 `cargo`)는 그대로다.
+작성: 2026-12-11, 고침: 2026-12-11 (CUDA 없이 빌드하고 CPU만으로 돌리기, 4절과 5절).
+Linux용 빌드와 테스트 환경을 Docker 이미지 둘로 둔다. Windows에서 MSVC로 하는 지금의 빌드
+(`source tools/env.sh` 후 `cargo`)는 그대로다.
 
 | 이미지 | 어디서 쓰나 | 바탕 | 들어 있는 것 |
 | --- | --- | --- | --- |
@@ -92,42 +93,90 @@ Windows에서 도는 도구(실행 중 그림을 보여 주는 UI, CAD 전처리
 
 ## 4. 지금 상태 (2026-12-11)
 
-Linux 기기(GPU 없음, Docker 27.1, 커널 6.8, ext4)에서 확인한 것이다.
+Linux 기기(GPU 없음, 28 스레드, Docker 27.1, 커널 6.8, ext4)에서 확인한 것이다.
 
 | 항목 | 결과 |
 | --- | --- |
 | `linux` 이미지 | 만들어짐 (1.13 GB). rustc 1.100.1, g++ 13.3.0, Python 3.12.3 |
 | `windows` 이미지 | 만들어짐 (9.93 GB). 위와 같고 nvcc 13.5 (V13.5.79). `LBM_DOCKER_GPUS=`로 GPU 없이 띄워 확인 |
 | 컨테이너가 만든 파일의 소유자 | 호출한 사용자 (`target-docker-linux/`에 다른 소유자의 파일 0개) |
-| 커널에 기대지 않는 크레이트 12개의 `cargo test --release` (`linux` 이미지) | 529개 모두 통과, 무시 104개 |
-| `lbm-kernels` 빌드 (`windows` 이미지, GPU 없이) | 지금 `build.rs` 그대로 된다. 테스트 실행 파일 19개가 CUDA 런타임과 링크됨 |
+| 전체 워크스페이스 빌드 (`linux` 이미지, CUDA 없이) | 된다. 실행 파일, 예제, 테스트까지 5분 |
+| 전체 워크스페이스의 `cargo test --release --workspace` (`linux` 이미지) | 958개 모두 통과, 무시 153개 (27분) |
+| `lbm run` (`linux` 이미지, `cases/cavity2d_re100_n32.toml` 2000 스텝) | CPU 28 스레드로 끝까지 돌고 체크포인트, VTK, 단면, `history.csv`를 쓴다 |
+| `lbm-kernels`, `lbm-fxgpu` 빌드 (`windows` 이미지, GPU 없이) | GCC 13 + nvcc 13.5로 빌드되고 테스트 실행 파일이 CUDA 런타임과 링크된다 |
 | 포트 공개 (`-p 127.0.0.1:47800:47800`, `linux` 이미지의 시험 서버) | 컨테이너 안에서 `0.0.0.0`에 붙은 서버는 호스트에서 닿고, `127.0.0.1`에 붙은 서버는 닿지 않음 |
 
-- **테스트한 크레이트**: `lbm-bc`, `lbm-core`, `lbm-ctl`, `lbm-fxexp`, `lbm-geom`, `lbm-init`, `lbm-io`,
-  `lbm-mesh`, `lbm-pack`, `lbm-ref`, `lbm-stab`, `lbm-wall`.
-- **Linux에서 드러나 고친 것 하나**: `lbm-ctl`의 설정 감시가 수정 시각과 길이가 그대로인 편집을
-  놓쳤다. 이 기기의 ext4는 수정 시각이 1 ms 단위로 찍혀서, 지우고 같은 길이로 곧바로 다시 쓰면 시각이
-  그대로다 (200번 중 182번). NTFS는 100 ns 단위라 Windows에서는 드러나지 않았고, 여기서는
-  `tests/watcher.rs`의 시험 하나가 8번 돌려 8번 실패했다. 감시가 그런 판을 한 번 더 읽게 고쳤다
-  (`docs/reports/io_control.md` 4절). 고친 뒤 `lbm-ctl` 전체를 15번 돌려 15번 통과했다.
-- **커널 크레이트(`lbm-kernels`, `lbm-fxgpu`)는 아직 다 되지 않는다.** `lbm-amr`, `lbm-cli`,
-  `lbm-comp`(테스트), `lbm-pool`, `lbm-sim`이 `lbm-kernels`에 기댄다.
-  - `linux` 이미지: C++ CPU 커널은 GCC 13으로 컴파일되지만, `lbm-kernels/build.rs`가 nvcc를 반드시
-    요구해서 `nvcc not found at /usr/local/cuda/bin/nvcc`로 멈춘다. CUDA 없이 빌드하는 길은 다음
-    작업이다.
-  - `windows` 이미지: `lbm-kernels`는 빌드된다. `build.rs`의 GCC + nvcc 분기(지금까지 돌려 본 적 없다고
-    적혀 있던 부분)가 그대로 통했다: CPU 라이브러리는 GCC 13, GPU 라이브러리는 nvcc 13.5. GPU 없이
-    도는 `tests/collision.rs`는 11개 모두 통과했다. GPU가 필요한 테스트는 GPU 없는 이 기기에서
-    실패한다 (`tests/constants.rs`의 `gpu_tables_equal_lbm_core`). GPU 코드를 실제로 돌려 본 것은 아니다.
-  - `lbm-fxgpu`: `windows` 이미지에서 `build.rs`가 `nvcc.exe`를 고정해 찾다가 멈춘다
-    (`nvcc not found at /usr/local/cuda/bin/nvcc.exe`). `linux` 이미지에서는 기대는 `lbm-kernels`가
-    먼저 멈춰서 거기까지 가지 못한다.
-- `cargo fmt --all --check`는 지금 코드에서 2,626곳이 다르다고 나온다 (이 문서의 변경과 무관하다.
-  Rust 코드는 고치지 않았다).
+- **GPU가 꼭 있어야 하는 테스트 63개**는 CUDA 없이 빌드했을 때 건너뛴다 (5절). 48개는 통째로, 15개는
+  GPU가 필요한 부분만이다. 위의 958개에는 이렇게 건너뛴 것도 통과로 세어져 있다.
+- **Linux에서 드러나 고친 것 둘**:
+  - `lbm-ctl`의 설정 감시가 수정 시각과 길이가 그대로인 편집을 놓쳤다. 이 기기의 ext4는 수정 시각이
+    1 ms 단위로 찍혀서, 지우고 같은 길이로 곧바로 다시 쓰면 시각이 그대로다 (200번 중 182번). NTFS는
+    100 ns 단위라 Windows에서는 드러나지 않았다. 감시가 그런 판을 한 번 더 읽게 고쳤다
+    (`docs/reports/io_control.md` 4절).
+  - 압축성 실행이 호스트의 메모리를 Windows에서만 물었다. Linux에서는 `devices.balance.host_memory_gb`를
+    적지 않으면 시작하지 못했고, 테스트 33개가 그래서 실패했다. Linux에서는 `/proc`을 읽는다
+    (DESIGN 3.3).
+- `windows` 이미지를 GPU 없이 띄우면 CUDA로 빌드된 채 장치가 없는 상태다. GPU가 필요한 테스트는
+  `no CUDA device found`로 실패한다 (의도한 동작: GPU가 사라진 것을 건너뛴 테스트로 넘기지 않는다).
+  그 상태에서 CPU 테스트만 돌리려면 `LBM_GPU=0`으로 빌드한다.
+- `cargo fmt --all --check`는 지금 코드에서 2,625곳이 다르다고 나온다 (`lbm-ctl`은 0곳). CPU 전용
+  작업 전에는 2,626곳이었고, 작업으로 늘어난 파일은 없다. `cargo clippy --workspace`는 `lbm-wall/src/detmath.rs`의 상수 두 개
+  (`approx_constant`, 기본이 오류인 검사)에서 멈춘다. 그 검사를 끄고 보면 경고가 187개 있고, CPU 전용
+  작업으로 바뀐 줄에는 없다.
 
-**확인하지 못한 것** (Windows 기기가 필요하다):
+**확인하지 못한 것** (Windows 기기나 GPU가 필요하다):
 
 - Docker Desktop에서 `windows` 이미지 실행, `--gpus all`로 GPU가 보이는지, GPU 테스트.
+- GCC + nvcc로 빌드한 GPU 커널을 실제로 돌리는 것. 빌드와 링크까지만 했다.
 - `tools/docker.sh`의 Git Bash 분기 (경로 변환 끄기, `winpty`).
 - 3절의 포트 공개와 공유 폴더를 Docker Desktop에서 쓰는 것 (포트 공개는 위 표처럼 Linux의
   Docker에서만 확인했다).
+- Linux에서 낸 결과가 Windows의 결과와 비트 단위로 같은지 (DESIGN 9장 M4b의 기준). 두 기기의 결과를
+  나란히 놓고 견준 적이 없다. Linux 안에서는 C++ CPU 커널이 Rust 참조 구현과 비트 단위로 같다는
+  테스트들이 통과한다.
+
+## 5. CUDA 없이 빌드하고 돌리기
+
+GPU 커널을 빌드할지는 `lbm-kernels`와 `lbm-fxgpu`의 `build.rs`가 같은 규칙으로 정한다.
+
+| `LBM_GPU` | 동작 |
+| --- | --- |
+| 없음 | Windows(MSVC)에서는 CUDA로 빌드한다. 그 밖에서는 nvcc가 있으면 (`CUDA_PATH`, `CUDA_HOME`, `/usr/local/cuda` 순) CUDA로, 없으면 CPU 전용으로 빌드한다 |
+| `0` | CPU 전용으로 빌드한다 |
+| `1` | CUDA로 빌드한다. Toolkit이 없으면 빌드가 실패한다 (`nvcc not found at …`) |
+
+```bash
+tools/docker.sh linux cargo build --release                                  # nvcc가 없어 CPU 전용
+LBM_DOCKER_ARGS="-e LBM_GPU=0" tools/docker.sh windows cargo test -p lbm-kernels --release
+```
+
+- **CPU 전용 빌드가 하는 일**: GPU 라이브러리 자리에 대체 라이브러리를 넣는다. `build.rs`가 `.cu`
+  소스에서 C ABI 함수의 정의를 읽어 (`lbm-kernels` 226개, `lbm-fxgpu` 12개), 같은 이름과 인자로 오류만
+  돌려주는 함수를 만든다 (`LBM_ERR_NO_DEVICE`, `lbm-fxgpu`는 `FXK_ERR_CUDA`). `lbm_gpu_count`는 0을
+  준다. Rust 쪽 선언과 코드는 그대로 링크되고, `lbm_kernels::gpu_built()`가 거짓이 된다. 빌드할 때
+  `CPU-only build (…): the 226 GPU entry points fail with LBM_ERR_NO_DEVICE`라는 경고가 한 줄 나온다.
+- **실행**: CUDA 없이 빌드한 실행 파일은 CPU 스레드가 혼자 계산한다. 케이스 파일의 `devices.gpus`는
+  그대로 두어도 된다.
+  - 등온 단일 레벨 실행은 두 장치가 격자를 나누는 것이 기본인데, CUDA 없이 빌드했으면 CPU가 모든
+    patch를 맡고 로그에 `the kernels are built without CUDA: every patch is stepped by the CPU on 28
+    threads`가 찍힌다. 압축성 실행도 CPU 하나로 돈다.
+  - GPU를 콕 집어 요구하는 것은 시작하기 전에 오류로 끝난다: `LBM_SIM_OWNER=gpu`, `lbm devices`
+    (`the GPU is asked to own every patch, but the kernels are built without CUDA (LBM_GPU=0, or no
+    CUDA Toolkit at the build): there is no GPU to run on`).
+  - **CUDA로 빌드했는데 CUDA 장치가 안 보이면 실행은 시작에서 오류로 끝난다** (사용자 결정
+    2026-12-11, `Owner::on_this_machine`). CPU만으로 넘어가지 않는다: 드라이버나
+    `CUDA_VISIBLE_DEVICES` 때문에 GPU가 사라진 것이 "몇 배 느린 실행"으로만 보이면 알아채기 어렵기
+    때문이다. 케이스 파일을 읽기 전에 묻기 때문에 출력 디렉터리도 만들어지지 않는다. 오류는
+    `no CUDA device is visible (…), and the kernels are built with CUDA: the run does not go on with
+    the CPU alone. …`이다. 그런 기기에서 CPU만으로 돌리는 길은 둘이다: 실행할 때 `LBM_SIM_OWNER=cpu`를
+    주거나, `LBM_GPU=0`으로 빌드한다. 압축성 pool 실행은 `devices.gpus`에 적힌 장치가 이 기기에 하나도
+    없을 때도 같은 까닭으로 오류다 (일부만 없으면 전과 같이 있는 것만 쓴다, C-D37).
+  - `cargo run`은 `.cargo/config.toml`의 스레드 수 48을 물려받는다. 빌드된 실행 파일을 직접 부르면
+    논리 코어 수를 쓴다: `tools/docker.sh linux target-docker-linux/release/lbm run <케이스>`.
+- **테스트**: GPU가 꼭 있어야 하는 테스트는 `lbm_kernels::gpu_for_test()`를 묻는다.
+  - CUDA 없이 빌드했으면 건너뛴다고 한 줄 찍고 그 테스트(또는 GPU가 필요한 부분)를 넘어간다.
+  - CUDA로 빌드했는데 장치가 없으면 `no CUDA device found`로 실패한다. Windows에서의 동작은 전과 같다.
+  - `lbm-sim`과 `lbm-cli`의 테스트는 CUDA 없이 빌드했을 때 GPU의 몫을 CPU가 맡는다
+    (`tests/common`의 `test_owner`). 장치끼리 견주는 곳은 CPU를 CPU와 견주게 되지만, 그 테스트가 보는
+    나머지(재시작의 비트 일치, 질량 보존, 출력 파일, 캐비티 검증)는 그대로 검사한다. 격자를 두 장치가
+    나누는 것 자체를 보는 테스트는 건너뛴다.

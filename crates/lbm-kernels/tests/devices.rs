@@ -10,7 +10,7 @@ use common::{SplitMix64, count_diff};
 use lbm_core::PATCH_CELLS;
 use lbm_kernels::{
     AxisBc, Buffer, CpuStepper, GpuLayout, GpuLevel, HostLevel, NbrIx, Params, PinnedBuf, Storage,
-    UniformBox, gpu_count, gpu_fmad_enabled,
+    UniformBox, gpu_fmad_enabled,
 };
 
 const NP: [usize; 3] = [6, 4, 3];
@@ -103,7 +103,9 @@ fn multithreaded_cpu_equals_single_thread() {
 
 #[test]
 fn gpu_equals_cpu_in_every_layout() {
-    assert!(gpu_count().unwrap() >= 1, "no CUDA device found");
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let params = case_params();
     let fmad = gpu_fmad_enabled();
     for storage in [Storage::Fp64, Storage::Fx64 { frac: 60 }] {
@@ -203,6 +205,9 @@ fn patch_order_does_not_change_the_result() {
 
 #[test]
 fn phases_on_patch_sub_ranges_equal_the_full_step() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let params = case_params();
     let stepper = CpuStepper::new(4).unwrap();
     let (_, mut reference) = build_case(Storage::Fp64, true);
@@ -268,6 +273,9 @@ const UNWRITTEN: u64 = 0x7FF8_0BAD_0BAD_0001;
 
 #[test]
 fn one_level_split_between_gpu_and_cpu_equals_the_cpu_step() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     // The GPU owns patches 0..split, the CPU the rest; both hold buffers for the whole
     // level. Per step each device runs both phases on its own range. Between the phases the
     // devices exchange M; after phase (b) the slots each device pushed are merged. This test
@@ -342,6 +350,9 @@ fn one_level_split_between_gpu_and_cpu_equals_the_cpu_step() {
 
 #[test]
 fn partial_transfers_and_pinned_memory() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let (_, mut host) = build_case(Storage::Fp64, true);
     let n = host.n_patches();
     let mut gpu = GpuLevel::from_host(0, &mut host).unwrap();
@@ -435,6 +446,9 @@ fn partial_transfers_and_pinned_memory() {
 
 #[test]
 fn timer_measures_queued_work() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let params = case_params();
     let (_, mut host) = build_case(Storage::Fp64, true);
     let mut gpu = GpuLevel::from_host(0, &mut host).unwrap();

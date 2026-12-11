@@ -277,5 +277,6 @@ fn cpu_splits_and_gpu_agree() {
             assert_eq!(bits(&o), bits(&all), "n_macro {n_macro}: gpu, every patch");
         }
     }
-    assert!(gpu, "no CUDA device found");
+    // Built with CUDA, a machine without a device fails the test here.
+    lbm_kernels::gpu_for_test();
 }

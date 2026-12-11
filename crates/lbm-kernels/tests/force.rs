@@ -4,7 +4,7 @@
 //! inverse maps undo the forward ones.
 
 use lbm_kernels::force::{Force, ForceStep, LBM_FORCE_FIELD, LBM_FORCE_SPIN, LBM_FORCE_SPIN_PREV};
-use lbm_kernels::{check, ffi, gpu_count};
+use lbm_kernels::{check, ffi};
 
 /// SplitMix64: small deterministic generator, so the test needs no dependency.
 struct SplitMix64(u64);
@@ -161,19 +161,21 @@ fn kinds_are_what_the_forces_need() {
 
 #[test]
 fn cpu_gpu_rust_agree_bit_for_bit() {
-    assert!(gpu_count().expect("CUDA device query failed") >= 1, "no CUDA device found");
+    let gpu_there = lbm_kernels::gpu_for_test();
     // (vbits, mbits): the isothermal velocity format with matrices in its bits, the
     // compressible one with 60
     for (vbits, mbits) in [(40u32, 40u32), (60, 60), (48, 60)] {
         for (seed, (name, s)) in steps().into_iter().enumerate() {
             let c = cells(0xF0F0 + seed as u64, vbits);
             let cpu = run(&s, &c, vbits as i32, mbits as i32, None);
-            let gpu = run(&s, &c, vbits as i32, mbits as i32, Some(0));
             let rs = rust_maps(&s, &c, vbits, mbits);
-            assert_eq!(bits(&cpu.out), bits(&gpu.out), "{name} {vbits}/{mbits}: fp64 CPU vs GPU");
             assert_eq!(bits(&cpu.out), bits(&rs.out), "{name} {vbits}/{mbits}: fp64 CPU vs Rust");
-            assert_eq!(cpu.out_i, gpu.out_i, "{name} {vbits}/{mbits}: int CPU vs GPU");
             assert_eq!(cpu.out_i, rs.out_i, "{name} {vbits}/{mbits}: int CPU vs Rust");
+            if gpu_there {
+                let gpu = run(&s, &c, vbits as i32, mbits as i32, Some(0));
+                assert_eq!(bits(&cpu.out), bits(&gpu.out), "{name} {vbits}/{mbits}: fp64 CPU vs GPU");
+                assert_eq!(cpu.out_i, gpu.out_i, "{name} {vbits}/{mbits}: int CPU vs GPU");
+            }
         }
     }
 }

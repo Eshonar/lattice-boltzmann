@@ -532,7 +532,9 @@ fn references(start: &HostLevel, params: &Params) -> [HostLevel; 2] {
 }
 
 fn gpu_ready() -> bool {
-    assert!(gpu_count().unwrap() >= 1, "no CUDA device found");
+    if !lbm_kernels::gpu_for_test() {
+        return false;
+    }
     if gpu_fmad_enabled() {
         println!("GPU built with FMA contraction: bit comparison skipped");
         return false;

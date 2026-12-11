@@ -305,6 +305,9 @@ fn check_all(storage: Storage, arithmetic: Arithmetic) {
 
 #[test]
 fn every_copy_gives_the_generic_bits_in_fp64() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     check_all(Storage::Fp64, Arithmetic::Fp64);
     // fixed-point slots with fp64 arithmetic: only the generic copy exists
     check_all(Storage::Fx64 { frac: 40 }, Arithmetic::Fp64);
@@ -312,6 +315,9 @@ fn every_copy_gives_the_generic_bits_in_fp64() {
 
 #[test]
 fn every_copy_gives_the_generic_bits_in_integers() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     for check in [RangeCheck::Off, RangeCheck::On, RangeCheck::Full] {
         check_all(
             Storage::Fx64 { frac: 60 },
@@ -354,6 +360,9 @@ fn interior_direct(level: &HostLevel) -> Vec<u8> {
 
 #[test]
 fn interior_mask_matches_a_direct_count() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let (_, mut level) = build_case(Storage::Fp64);
     let direct = interior_direct(&level);
     let host = level.interior_mask().unwrap().to_vec();
@@ -373,6 +382,9 @@ fn interior_mask_matches_a_direct_count() {
 /// interior copy: the stale mask would ignore the new solid cell.
 #[test]
 fn interior_mask_follows_flag_uploads() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let (grid, start) = build_case(Storage::Fp64);
     let params = Params::new(2e-3, 0.6);
     let before = interior_direct(&start);

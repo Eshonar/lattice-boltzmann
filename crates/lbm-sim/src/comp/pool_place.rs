@@ -214,17 +214,23 @@ impl LevelLoad {
 /// The memory of the host as the system counts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostMemory {
-    /// Bytes this process has committed.
+    /// Bytes this process has committed. On Linux: its private writable memory (`VmData`),
+    /// which like the commit charge of Windows counts memory when it is allocated, not
+    /// when it is first written.
     pub committed: u64,
-    /// Bytes of physical memory free now.
+    /// Bytes of physical memory free now. On Linux: `MemAvailable`, what new work can take
+    /// without swapping.
     pub available: u64,
     /// Bytes this process may still commit: what is left of the commit limit of the system
     /// (physical memory and page files). The memory a process takes on a GPU counts against
-    /// it as well on this system (measured, `amr_pool.md` 14.39.4).
+    /// it as well on Windows (measured, `amr_pool.md` 14.39.4). Linux has no such limit
+    /// unless it is configured to (it overcommits): there this is the memory that is
+    /// available plus the swap space that is free.
     pub commit_free: u64,
 }
 
-/// The memory of the host now; `None` where the system is not asked (not Windows).
+/// The memory of the host now; `None` where the system is not asked (neither Windows nor
+/// Linux) or does not answer.
 pub fn host_memory() -> Option<HostMemory> {
     sys::host_memory()
 }
@@ -385,7 +391,36 @@ mod sys {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod sys {
+    use super::HostMemory;
+
+    /// The value of `key` (with its colon) in a file of `/proc` whose lines read
+    /// `Key:   123 kB`, in bytes.
+    fn kib_field(text: &str, key: &str) -> Option<u64> {
+        let rest = text.lines().find_map(|line| line.strip_prefix(key))?;
+        let mut words = rest.split_whitespace();
+        let value: u64 = words.next()?.parse().ok()?;
+        (words.next() == Some("kB")).then(|| value.saturating_mul(1024))
+    }
+
+    pub(super) fn parse(status: &str, meminfo: &str) -> Option<HostMemory> {
+        let available = kib_field(meminfo, "MemAvailable:")?;
+        Some(HostMemory {
+            committed: kib_field(status, "VmData:")?,
+            available,
+            commit_free: available.saturating_add(kib_field(meminfo, "SwapFree:").unwrap_or(0)),
+        })
+    }
+
+    pub fn host_memory() -> Option<HostMemory> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse(&status, &meminfo)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod sys {
     pub fn host_memory() -> Option<super::HostMemory> {
         None
@@ -456,6 +491,33 @@ mod tests {
         if let Some(m) = host_memory() {
             assert!(m.committed > 0 && m.available > 0);
         }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let m = host_memory().expect("the system tells its memory");
+            println!(
+                "host memory: {:.3} GiB committed by this process, {:.2} GiB available, {:.2} GiB of commit left",
+                m.committed as f64 / (1u64 << 30) as f64,
+                m.available as f64 / (1u64 << 30) as f64,
+                m.commit_free as f64 / (1u64 << 30) as f64
+            );
+            assert!(m.commit_free >= m.available / 2);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_files_of_proc_are_read_in_bytes() {
+        let status =
+            "Name:\tlbm\nVmPeak:\t  900000 kB\nVmData:\t  524288 kB\nVmStk:\t     132 kB\n";
+        let meminfo = "MemTotal:       131072000 kB\nMemFree:         1000000 kB\nMemAvailable:   67108864 kB\nSwapTotal:       8388608 kB\nSwapFree:        4194304 kB\n";
+        let m = sys::parse(status, meminfo).unwrap();
+        assert_eq!(m.committed, 512 << 20);
+        assert_eq!(m.available, 64 << 30);
+        assert_eq!(m.commit_free, (64u64 << 30) + (4 << 30));
+        // a system without swap, and a kernel too old to tell what is available
+        let no_swap = "MemAvailable:   1024 kB\n";
+        assert_eq!(sys::parse(status, no_swap).unwrap().commit_free, 1 << 20);
+        assert_eq!(sys::parse(status, "MemFree: 1024 kB\n"), None);
     }
 
     // ==================== load movement: begin (amr_pool.md 14.40.4)

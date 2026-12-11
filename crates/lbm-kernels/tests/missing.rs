@@ -10,7 +10,7 @@ use common::{SplitMix64, count_diff};
 use lbm_core::{FLAG_FLUID, NBR, PATCH_CELLS, Q};
 use lbm_kernels::{
     Arithmetic, AxisBc, CpuStepper, GpuLevel, HostLevel, Kernels, NbrIx, Params, Storage,
-    UniformBox, gpu_count, gpu_fmad_enabled,
+    UniformBox, gpu_fmad_enabled,
 };
 
 const NP: [usize; 3] = [5, 4, 3];
@@ -178,7 +178,9 @@ fn a_missing_patch_steps_like_a_solid_patch_at_rest_on_the_cpu() {
 
 #[test]
 fn a_missing_patch_gives_the_same_bits_on_the_gpu() {
-    assert!(gpu_count().unwrap() >= 1, "no CUDA device found");
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     if gpu_fmad_enabled() {
         println!("GPU built with FMA contraction: bit comparison skipped");
         return;

@@ -5,15 +5,25 @@
 //!
 //! Both expose the C ABI declared in `cxx/include/lbm_capi.h`.
 //!
-//! Two toolchains: MSVC on Windows (the one in use and tested), and GCC or Clang elsewhere.
-//! The GCC/Clang branch was written from the compilers' documentation and has NOT been
-//! built or run: expect to adjust it on the first Linux build. What it does: the CPU library
-//! with `-ffp-contract=off` (no FMA contraction, as `/fp:precise` on MSVC), nvcc found as
-//! `nvcc` with its default host compiler and `-Xcompiler -fPIC,-ffp-contract=off`, the
-//! archive named `liblbm_kernels_gpu.a`, the CUDA libraries in `lib64`, and the static CUDA
-//! runtime with the `dl`, `rt` and `pthread` libraries it needs.
+//! Two toolchains: MSVC on Windows, and GCC or Clang elsewhere. With GCC or Clang the CPU
+//! library is built with `-ffp-contract=off` (no FMA contraction, as `/fp:precise` on MSVC);
+//! this is built and tested on Linux with GCC 13 and no CUDA toolkit (the image of
+//! `docker/linux`). The CUDA branch for GCC and Clang has been built and linked (nvcc 13.5
+//! with GCC 13, the image of `docker/windows`) but NOT run on a GPU: nvcc found as
+//! `<root>/bin/nvcc` with its default host compiler and `-Xcompiler -fPIC,-ffp-contract=off`,
+//! the archive named `liblbm_kernels_gpu.a`, the CUDA libraries in `lib64`, and the static
+//! CUDA runtime with the `dl`, `rt` and `pthread` libraries it needs.
+//!
+//! Without CUDA (`LBM_GPU=0`, or no toolkit found where it is optional) `lbm_kernels_gpu` is
+//! a CPU-only stand-in generated from the `.cu` sources: every C ABI function the CUDA library
+//! defines gets a body that fails with `LBM_ERR_NO_DEVICE`, except `lbm_gpu_count` (no
+//! device) and `lbm_gpu_fmad_enabled` (no FMA). The Rust side links and runs unchanged and
+//! sees a machine without a GPU.
 //!
 //! Environment knobs:
+//!   LBM_GPU         `1` builds the CUDA library and fails without a toolkit, `0` builds the
+//!                   CPU-only stand-in. Unset: the CUDA library on Windows (MSVC), elsewhere
+//!                   the CUDA library if nvcc is found and the stand-in otherwise.
 //!   CUDA_PATH       CUDA Toolkit root (set by the NVIDIA installer on Windows); elsewhere
 //!                   CUDA_HOME, then /usr/local/cuda, are tried as well
 //!   LBM_CUDA_ARCH   nvcc -arch value, default `sm_86` (RTX 30 series)
@@ -25,6 +35,7 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -73,6 +84,145 @@ fn cuda_root(msvc: bool) -> PathBuf {
     PathBuf::from("/usr/local/cuda")
 }
 
+fn nvcc_path(cuda_root: &Path) -> PathBuf {
+    cuda_root
+        .join("bin")
+        .join(if cfg!(windows) { "nvcc.exe" } else { "nvcc" })
+}
+
+/// What `lbm_kernels_gpu` is built from.
+enum GpuBuild {
+    /// The CUDA sources, with the toolkit at this root.
+    Cuda(PathBuf),
+    /// The CPU-only stand-in, for the reason given.
+    Stub(String),
+}
+
+fn gpu_build(msvc: bool) -> GpuBuild {
+    match env::var("LBM_GPU").as_deref() {
+        Ok("0") => GpuBuild::Stub("LBM_GPU=0".to_string()),
+        Ok("1") => GpuBuild::Cuda(cuda_root(msvc)),
+        Ok(v) if !v.is_empty() => panic!("LBM_GPU must be 0 or 1, not {v:?}"),
+        _ if msvc => GpuBuild::Cuda(cuda_root(msvc)),
+        _ => {
+            let root = cuda_root(msvc);
+            if nvcc_path(&root).exists() {
+                GpuBuild::Cuda(root)
+            } else {
+                GpuBuild::Stub(format!(
+                    "no nvcc at {} (set CUDA_PATH, or LBM_GPU=1 to require CUDA)",
+                    nvcc_path(&root).display()
+                ))
+            }
+        }
+    }
+}
+
+/// The C ABI functions a CUDA source defines: `(name, parameter list)` of every
+/// `[extern "C"] int32_t lbm_...(...) {` that starts a line.
+fn cuda_entry_points(src: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (at, _) in src.match_indices("int32_t lbm_") {
+        let line_start = src[..at].rfind('\n').map_or(0, |i| i + 1);
+        let lead = src[line_start..at].trim();
+        if !lead.is_empty() && lead != "extern \"C\"" {
+            continue;
+        }
+        let rest = &src[at + "int32_t ".len()..];
+        let name_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let name = &rest[..name_len];
+        let after = rest[name_len..].trim_start();
+        if !after.starts_with('(') {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut close = None;
+        for (i, c) in after.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else { continue };
+        // A definition, not a declaration or a call.
+        if !after[close + 1..].trim_start().starts_with('{') {
+            continue;
+        }
+        out.push((name.to_string(), after[1..close].to_string()));
+    }
+    out
+}
+
+/// Writes the CPU-only stand-in of the CUDA library: the same C ABI functions, failing with
+/// `LBM_ERR_NO_DEVICE`. Returns the file and the number of functions.
+fn write_gpu_stub(gpu_sources: &[PathBuf], include: &Path, out_dir: &Path) -> (PathBuf, usize) {
+    let mut headers = Vec::new();
+    collect(include, "h", &mut headers);
+    headers.retain(|h| h.parent() == Some(include));
+
+    let mut src = String::new();
+    src.push_str(
+        "// Generated by crates/lbm-kernels/build.rs: CPU-only stand-in of the CUDA library.\n\
+         // Every entry point of the .cu sources fails with LBM_ERR_NO_DEVICE, except the\n\
+         // queries that report a machine without a GPU.\n",
+    );
+    for h in &headers {
+        let _ = writeln!(
+            src,
+            "#include \"{}\"",
+            h.file_name().unwrap().to_string_lossy()
+        );
+    }
+    src.push_str(
+        "#include \"lbm/error.h\"\n\n\
+         namespace {\n\
+         int32_t no_gpu(const char* fn) {\n    \
+             return lbm::set_error(LBM_ERR_NO_DEVICE, \"%s: built without CUDA (LBM_GPU)\", fn);\n\
+         }\n\
+         } // namespace\n\n\
+         extern \"C\" {\n\n\
+         int32_t lbm_gpu_count(int32_t* out_count) {\n    \
+             if (!out_count) return lbm::set_error(LBM_ERR_INVALID_ARG, \"lbm_gpu_count: null argument\");\n    \
+             *out_count = 0;\n    \
+             return LBM_OK;\n\
+         }\n\n\
+         int32_t lbm_gpu_fmad_enabled(int32_t* out_enabled) {\n    \
+             if (!out_enabled)\n        \
+                 return lbm::set_error(LBM_ERR_INVALID_ARG, \"lbm_gpu_fmad_enabled: null argument\");\n    \
+             *out_enabled = 0;\n    \
+             return LBM_OK;\n\
+         }\n",
+    );
+    let mut n = 2;
+    for file in gpu_sources {
+        let text = std::fs::read_to_string(file)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", file.display()));
+        for (name, params) in cuda_entry_points(&text) {
+            if name == "lbm_gpu_count" || name == "lbm_gpu_fmad_enabled" {
+                continue;
+            }
+            let _ = write!(
+                src,
+                "\nint32_t {name}({params}) {{\n    return no_gpu(\"{name}\");\n}}\n"
+            );
+            n += 1;
+        }
+    }
+    src.push_str("\n} // extern \"C\"\n");
+    let path = out_dir.join("lbm_gpu_stub.cpp");
+    std::fs::write(&path, src).expect("cannot write the GPU stand-in");
+    (path, n)
+}
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -84,7 +234,10 @@ fn main() {
 
     println!("cargo:rerun-if-changed=cxx");
     println!("cargo:rerun-if-changed=build.rs");
+    // Set for the CPU-only stand-in: lbm_kernels::gpu_built().
+    println!("cargo:rustc-check-cfg=cfg(lbm_cpu_only)");
     for v in [
+        "LBM_GPU",
         "CUDA_PATH",
         "CUDA_HOME",
         "LBM_CUDA_ARCH",
@@ -109,7 +262,6 @@ fn main() {
             .flag_if_supported("/EHsc")
             .flag_if_supported("/utf-8");
     } else {
-        // unverified: see the header of this file
         cpu.flag("-ffp-contract=off").flag_if_supported("-mavx2");
     }
     for (name, value) in &defines {
@@ -119,16 +271,37 @@ fn main() {
     cpu.opt_level(3);
     cpu.compile("lbm_kernels_cpu");
 
-    // ---------------------------------------------------------------- GPU library (nvcc)
-    let cuda_root = cuda_root(msvc);
-    let nvcc = cuda_root
-        .join("bin")
-        .join(if cfg!(windows) { "nvcc.exe" } else { "nvcc" });
-    assert!(nvcc.exists(), "nvcc not found at {}", nvcc.display());
-
+    // ---------------------------------------------------------------- GPU library
     let mut gpu_sources = Vec::new();
     collect(&cxx.join("src").join("gpu"), "cu", &mut gpu_sources);
     assert!(!gpu_sources.is_empty(), "no .cu sources found");
+
+    let cuda_root = match gpu_build(msvc) {
+        GpuBuild::Cuda(root) => root,
+        GpuBuild::Stub(why) => {
+            let (stub, n) = write_gpu_stub(&gpu_sources, &include, &out_dir);
+            println!("cargo:rustc-cfg=lbm_cpu_only");
+            println!(
+                "cargo:warning=lbm-kernels: CPU-only build ({why}): the {n} GPU entry points \
+                 fail with LBM_ERR_NO_DEVICE"
+            );
+            let mut lib = cc::Build::new();
+            lib.cpp(true)
+                .std("c++20")
+                .include(&include)
+                .file(&stub)
+                .warnings(false);
+            if msvc {
+                lib.flag_if_supported("/EHsc").flag_if_supported("/utf-8");
+            }
+            lib.compile("lbm_kernels_gpu");
+            return;
+        }
+    };
+
+    // ---------------------------------------------------------------- GPU library (nvcc)
+    let nvcc = nvcc_path(&cuda_root);
+    assert!(nvcc.exists(), "nvcc not found at {}", nvcc.display());
 
     let arch = env::var("LBM_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
     let fmad = env::var("LBM_FMAD").map(|v| v == "1").unwrap_or(false);
@@ -210,8 +383,8 @@ fn main() {
     // Static CUDA runtime: the executable then needs only the GPU driver, no CUDA DLLs.
     println!("cargo:rustc-link-lib=static=cudart_static");
     if !msvc {
-        // unverified: what the static runtime needs on Linux; the C++ library comes with
-        // the CPU library (the cc crate asks for it)
+        // what the static runtime needs on Linux (linked, not run on a GPU); the C++ library
+        // comes with the CPU library (the cc crate asks for it)
         for lib in ["dl", "rt", "pthread"] {
             println!("cargo:rustc-link-lib={lib}");
         }

@@ -254,6 +254,8 @@ pub fn run(
     options: RunOptions,
     log: &mut dyn FnMut(String),
 ) -> Result<RunOutcome, SimError> {
+    // before anything of the run is started: a build with CUDA that finds no CUDA device
+    options.sim.owner.on_this_machine()?;
     let mut control = RunControl::start(config_path, options.control.clone())?;
     for lint in control.config().lints() {
         log(format!("note: {lint}"));
@@ -330,6 +332,10 @@ pub fn run(
                     ));
                 }
             }
+            _ if sim.owner() != options.sim.owner => log(format!(
+                "the kernels are built without CUDA: every patch is stepped by the CPU on {} threads",
+                sim.cpu_threads()
+            )),
             _ => log(format!(
                 "every patch is stepped by the {} ({} = `{}`; without it both devices share the grid)",
                 sim.owner().name(),

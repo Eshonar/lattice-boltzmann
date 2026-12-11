@@ -81,6 +81,9 @@ fn bit_differences(cpu: &[f64], gpu: &[f64], rust: &[f64]) -> (usize, usize) {
 
 #[test]
 fn deterministic_exp_and_ln() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     let s = Spalding::default();
     let mut rng = SplitMix64(0x5EED_0001);
     // exp: the whole accepted range, near zero, near multiples of ln 2, and outside the range
@@ -139,6 +142,9 @@ fn deterministic_exp_and_ln() {
 
 #[test]
 fn deterministic_spalding() {
+    if !lbm_kernels::gpu_for_test() {
+        return;
+    }
     // the reference's own law (`lbm_wall::Spalding`) uses the same functions (decision D2):
     // the kernel gives its bits
     let s = Spalding::default();

@@ -81,6 +81,26 @@ pub fn gpu_fmad_enabled() -> bool {
     v != 0
 }
 
+/// False when the kernels were built without CUDA (`LBM_GPU=0`, or no CUDA Toolkit where
+/// that is allowed: see `build.rs`). [`gpu_count`] then gives 0 and every other GPU function
+/// fails with `LBM_ERR_NO_DEVICE`.
+pub const fn gpu_built() -> bool {
+    cfg!(not(lbm_cpu_only))
+}
+
+/// For a test, or the part of one, that cannot do without a CUDA device: whether it can
+/// go on. Built without CUDA there is nothing to test; the function says so and the test
+/// is to leave that part out. Built with CUDA, a machine without a device fails the test
+/// here, so that a GPU that has gone missing does not pass as a skipped test.
+pub fn gpu_for_test() -> bool {
+    if !gpu_built() {
+        println!("built without CUDA: what needs a GPU is skipped");
+        return false;
+    }
+    assert!(gpu_count().is_ok_and(|n| n >= 1), "no CUDA device found");
+    true
+}
+
 /// A device buffer of a level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Buffer {

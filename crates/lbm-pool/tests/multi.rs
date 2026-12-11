@@ -488,7 +488,8 @@ fn needs_follow_lbm_mesh_partition() {
         );
     }
     assert!(seen[1..].iter().all(|&n| n > 0), "some kind of copy never occurred");
-    assert!(gpu, "no CUDA device found");
+    // Built with CUDA, a machine without a device fails the test here.
+    lbm_kernels::gpu_for_test();
 }
 
 // ------------------------------------------------------------------ M3: cuts over a regrid
@@ -1027,7 +1028,8 @@ fn regrids_on_several_devices_match_one() {
         }
     }
     assert!(moved > 0 && sent > 0 && merged > 0, "the chains move, send or merge nothing");
-    assert!(gpu, "no CUDA device found");
+    // Built with CUDA, a machine without a device fails the test here.
+    lbm_kernels::gpu_for_test();
 }
 
 /// M5: recuts (8.7) between regrids: the patches that change owner reach their new owner,
@@ -1094,7 +1096,8 @@ fn recuts_move_owned_patches() {
         }
     }
     assert!(sent_total > 0 && released_total > 0, "the recuts move or release nothing");
-    assert!(gpu, "no CUDA device found");
+    // Built with CUDA, a machine without a device fails the test here.
+    lbm_kernels::gpu_for_test();
 }
 
 /// Slot rows go between the CPU and the GPU in the packed layout: a gather on one and a
@@ -1145,5 +1148,6 @@ fn slot_rows_cross_devices() {
         assert!(gb.download().unwrap() == want, "GPU scatter differs from the CPU's");
         assert!(ga.gather(&[n]).is_err());
     }
-    assert!(gpu, "no CUDA device found");
+    // Built with CUDA, a machine without a device fails the test here.
+    lbm_kernels::gpu_for_test();
 }
