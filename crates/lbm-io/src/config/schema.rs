@@ -1679,8 +1679,14 @@ pub struct RunConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceConfig {
     /// Threads of the CPU device. 0 uses `RAYON_NUM_THREADS` when it is set (the workspace's
-    /// `.cargo/config.toml` sets 48 for the tests), else every logical core.
+    /// `.cargo/config.toml` sets 48 for the tests), else every logical core. With `cpu_nodes`
+    /// the CPU devices share them evenly.
     pub cpu_threads: u32,
+    /// NUMA nodes (Linux) of a compressible run with refinement levels (the AMR pool,
+    /// `docs/spec/amr_pool.md` 14.51): the CPU is one device per listed node, whose step
+    /// threads run on that node's CPUs and whose fields live in that node's memory. Empty (the
+    /// default) is one CPU device on every core. A node may be listed more than once.
+    pub cpu_nodes: Vec<u32>,
     /// CUDA device indices; at least one.
     pub gpus: Vec<u32>,
     /// How the patches of the levels above 0 are placed on the devices of a compressible run
@@ -1694,6 +1700,7 @@ impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
             cpu_threads: 0,
+            cpu_nodes: Vec::new(),
             gpus: vec![0],
             fine_levels: FineLevels::Speed,
             balance: BalanceConfig::default(),

@@ -37,6 +37,9 @@ tools/docker.sh windows cargo test -p lbm-core --release
 - 컨테이너 안에서는 `rust-toolchain.toml`의 `stable` 대신 이미지에 든 판을 쓴다
   (`RUSTUP_TOOLCHAIN`). 실행 중에 툴체인을 내려받지 않는다.
 - `source tools/env.sh`는 Git Bash 밖에서는 아무 일도 하지 않는다. 컨테이너에서는 필요 없다.
+- CPU 장치를 NUMA 노드에 묶는 실행 (`devices.cpu_nodes`, `docs/spec/amr_pool.md` 14.51)은 메모리까지 묶으려면
+  `CAP_SYS_NICE`가 필요하다 (Docker의 기본 seccomp가 `mbind`와 `set_mempolicy`를 막는다):
+  `LBM_DOCKER_ARGS="--cap-add SYS_NICE"`. 없으면 스레드만 묶고, 실행이 시작할 때 그렇다고 알린다.
 
 환경 변수:
 
@@ -101,13 +104,13 @@ Linux 기기(GPU 없음, 28 스레드, Docker 27.1, 커널 6.8, ext4)에서 확�
 | `windows` 이미지 | 만들어짐 (9.93 GB). 위와 같고 nvcc 13.5 (V13.5.79). `LBM_DOCKER_GPUS=`로 GPU 없이 띄워 확인 |
 | 컨테이너가 만든 파일의 소유자 | 호출한 사용자 (`target-docker-linux/`에 다른 소유자의 파일 0개) |
 | 전체 워크스페이스 빌드 (`linux` 이미지, CUDA 없이) | 된다. 실행 파일, 예제, 테스트까지 5분 |
-| 전체 워크스페이스의 `cargo test --release --workspace` (`linux` 이미지) | 958개 모두 통과, 무시 153개 (27분) |
+| 전체 워크스페이스의 `cargo test --release --workspace` (`linux` 이미지) | 970개 모두 통과, 무시 155개 (28분, 2026-12-11 바둑판 필터와 NUMA 장치를 더한 뒤) |
 | `lbm run` (`linux` 이미지, `cases/cavity2d_re100_n32.toml` 2000 스텝) | CPU 28 스레드로 끝까지 돌고 체크포인트, VTK, 단면, `history.csv`를 쓴다 |
 | `lbm-kernels`, `lbm-fxgpu` 빌드 (`windows` 이미지, GPU 없이) | GCC 13 + nvcc 13.5로 빌드되고 테스트 실행 파일이 CUDA 런타임과 링크된다 |
 | 포트 공개 (`-p 127.0.0.1:47800:47800`, `linux` 이미지의 시험 서버) | 컨테이너 안에서 `0.0.0.0`에 붙은 서버는 호스트에서 닿고, `127.0.0.1`에 붙은 서버는 닿지 않음 |
 
 - **GPU가 꼭 있어야 하는 테스트 63개**는 CUDA 없이 빌드했을 때 건너뛴다 (5절). 48개는 통째로, 15개는
-  GPU가 필요한 부분만이다. 위의 958개에는 이렇게 건너뛴 것도 통과로 세어져 있다.
+  GPU가 필요한 부분만이다. 위의 970개에는 이렇게 건너뛴 것도 통과로 세어져 있다.
 - **Linux에서 드러나 고친 것 둘**:
   - `lbm-ctl`의 설정 감시가 수정 시각과 길이가 그대로인 편집을 놓쳤다. 이 기기의 ext4는 수정 시각이
     1 ms 단위로 찍혀서, 지우고 같은 길이로 곧바로 다시 쓰면 시각이 그대로다 (200번 중 182번). NTFS는

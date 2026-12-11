@@ -37,7 +37,10 @@ pub mod thermo;
 pub use boundary::{FaceKind, FaceTally, RefDist};
 pub use collide::{CellExtras, CompCollision, collide_at, equilibrium, rates};
 pub use force::{Force, ForceStep};
-pub use params::{CompParams, DefectScheme, EnergyScheme, Sensor, SigmaSchedule, ViscLaw};
+pub use params::{
+    Checkerboard, CompParams, DefectScheme, EnergyScheme, FilterStage, Sensor, SigmaSchedule,
+    ViscLaw,
+};
 pub use riemann::{Prim, Riemann};
 pub use sim::{CellDiag, CompSim, EnergySource, M_A, M_DRHO, M_LEN, M_THETA, sensor_of};
 pub use thermo::{
