@@ -441,6 +441,18 @@ impl Simulation {
         config_dir: &std::path::Path,
     ) -> Result<Simulation, SimError> {
         // ==================== wall nodes: end
+        // A machine without a GPU steps every patch on the CPU.
+        let on_this_machine;
+        let options = match options.owner.on_this_machine() {
+            owner if owner == options.owner => options,
+            owner => {
+                on_this_machine = SimOptions {
+                    owner,
+                    ..options.clone()
+                };
+                &on_this_machine
+            }
+        };
         // ==================== compressible: begin (docs/spec/compressible.md 16)
         if config.compressible.is_some() {
             return Err(SimError::Unsupported(

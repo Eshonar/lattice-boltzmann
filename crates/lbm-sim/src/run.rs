@@ -330,6 +330,10 @@ pub fn run(
                     ));
                 }
             }
+            _ if sim.owner() != options.sim.owner => log(format!(
+                "no CUDA device on this machine: every patch is stepped by the CPU on {} threads",
+                sim.cpu_threads()
+            )),
             _ => log(format!(
                 "every patch is stepped by the {} ({} = `{}`; without it both devices share the grid)",
                 sim.owner().name(),

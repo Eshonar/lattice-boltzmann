@@ -8,7 +8,8 @@
 //! A run uses both devices ([`Owner::Both`]): every level is cut once along the curve
 //! order, the GPU steps the patches before the cut and the CPU those after it
 //! ([`crate::split`]). One device owning every patch ([`Owner::Gpu`], [`Owner::Cpu`]) is
-//! kept for tests: it is what a shared run is compared with.
+//! kept for tests: it is what a shared run is compared with. On a machine without a CUDA
+//! device a run of both devices is a run of the CPU ([`Owner::on_this_machine`]).
 
 use std::ops::Range;
 
@@ -58,6 +59,16 @@ impl Owner {
             Owner::Both => "both",
             Owner::Gpu => "gpu",
             Owner::Cpu => "cpu",
+        }
+    }
+
+    /// The owner a run has on this machine: without a CUDA device the two devices are
+    /// the CPU alone, as the devices of a compressible run on the pool are. A run that
+    /// asks for the GPU keeps asking for it, and fails without one.
+    pub fn on_this_machine(self) -> Owner {
+        match self {
+            Owner::Both if !lbm_kernels::gpu_count().is_ok_and(|n| n > 0) => Owner::Cpu,
+            owner => owner,
         }
     }
 }
