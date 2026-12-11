@@ -229,6 +229,7 @@ fn defaults_fill_everything_that_is_not_given() {
     assert!(!config.run.stop);
     assert_eq!(config.devices.cpu_threads, 0);
     assert!(config.devices.resolved_cpu_threads() >= 1);
+    assert!(config.devices.cpu_nodes.is_empty());
     assert_eq!(config.devices.gpus, vec![0]);
     let balance = &config.devices.balance;
     assert!(balance.enabled);
@@ -2071,3 +2072,20 @@ fn a_matched_layer_has_its_own_default_and_limit() {
     );
 }
 // ==================== matched layer: end
+
+/// `devices.cpu_nodes` (amr_pool.md 14.51): read as given, a node number beyond Linux's refused,
+/// and a run that does not use the AMR pool says that it ignores the list.
+#[test]
+fn cpu_nodes_are_read_checked_and_noted() {
+    let config = minimal_plus("[devices]\ncpu_nodes = [0, 1, 1]\n").unwrap();
+    assert_eq!(config.devices.cpu_nodes, vec![0, 1, 1]);
+    let lints = config.lints();
+    assert!(
+        lints.iter().any(|l| l.contains("devices.cpu_nodes")),
+        "{lints:?}"
+    );
+    let error = minimal_plus("[devices]\ncpu_nodes = [5000]\n").unwrap_err();
+    let (key, reason) = key_and_reason(&error);
+    println!("{key}: {reason}");
+    assert_eq!(key, "devices.cpu_nodes");
+}

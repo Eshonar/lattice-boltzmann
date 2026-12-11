@@ -134,6 +134,11 @@ fn op_level(op: StepOp) -> usize {
 pub trait CompStepDevice: Send {
     /// The step state (parities, level structure, the patches this device owns).
     fn state(&self) -> &CompMultiStep;
+    /// The NUMA node of this device, if it has one: its step runs on a thread bound there, and
+    /// the threads of its passes inherit the binding (amr_pool.md 14.51).
+    fn numa_node(&self) -> Option<u32> {
+        None
+    }
     /// Whether the fields have one F buffer, the AA layout (14.16).
     fn aa(&self) -> bool;
     /// Queues one pass of the schedule on the patches this device owns.
@@ -376,6 +381,10 @@ impl<E: CompStepExec + Send, H: CompDeviceHook<E> + Send> CompStepDevice for Com
 where
     E::CompStepFields: Send,
 {
+    fn numa_node(&self) -> Option<u32> {
+        self.ex.numa_node()
+    }
+
     fn state(&self) -> &CompMultiStep {
         &self.ms
     }
@@ -979,6 +988,10 @@ pub fn step_transit(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lan
         workers.push((&mut **exec, &*plan, *buffer_threads, job_rx, done_tx));
     }
     let results: Vec<Result<(), KernelError>> = if devs.len() == 1 && workers.is_empty() {
+        // on the calling thread, bound to the device's node for the step and given back after
+        let _bound = devs[0]
+            .numa_node()
+            .and_then(|n| crate::numa::bind_thread(n).ok());
         vec![device_step(&mut *devs[0], links, &ops, &mut wires[0], None)]
     } else {
         std::thread::scope(|s| {
@@ -994,7 +1007,13 @@ pub fn step_transit(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lan
                     let ops = &ops;
                     // the wire goes with the thread: a device that stops drops its ends, and
                     // a peer waiting for it stops too (the lane's end likewise)
-                    s.spawn(move || device_step(&mut **dev, links, ops, &mut wire, end.as_mut()))
+                    s.spawn(move || {
+                        // the threads of the device's passes inherit the binding (14.51)
+                        let _bound = dev
+                            .numa_node()
+                            .and_then(|n| crate::numa::bind_thread(n).ok());
+                        device_step(&mut **dev, links, ops, &mut wire, end.as_mut())
+                    })
                 })
                 .collect();
             let mut out: Vec<Result<(), KernelError>> = handles

@@ -120,6 +120,9 @@ pub enum PoolDevice {
     Gpu(i32),
     /// The CPU threads.
     Cpu,
+    /// The CPU threads of a NUMA node and the memory of that node (`devices.cpu_nodes`,
+    /// `amr_pool.md` 14.51; Linux).
+    CpuNode(u32),
 }
 
 impl PoolDevice {
@@ -146,11 +149,18 @@ impl PoolDevice {
     /// The devices of `owner` (C-D37): [`Owner::Both`] the GPUs of `devices.gpus` that exist, in
     /// their order, then the CPU (the CPU alone without a GPU: a run asks [`PoolDevice::of_run`],
     /// which refuses that in a build with CUDA); [`Owner::Gpu`] the first GPU of `devices.gpus`;
-    /// [`Owner::Cpu`] the CPU.
+    /// [`Owner::Cpu`] the CPU. With `devices.cpu_nodes` the CPU is one device per listed NUMA
+    /// node ([`PoolDevice::CpuNode`], 14.51).
     pub fn of(owner: Owner, config: &Config) -> Vec<PoolDevice> {
+        let cpus = || -> Vec<PoolDevice> {
+            match config.devices.cpu_nodes.as_slice() {
+                [] => vec![PoolDevice::Cpu],
+                nodes => nodes.iter().map(|&n| PoolDevice::CpuNode(n)).collect(),
+            }
+        };
         match owner {
             Owner::Gpu => vec![PoolDevice::Gpu(config.devices.gpus.first().copied().unwrap_or(0) as i32)],
-            Owner::Cpu => vec![PoolDevice::Cpu],
+            Owner::Cpu => cpus(),
             Owner::Both => {
                 let present = gpu_count().unwrap_or(0).max(0);
                 let mut out: Vec<PoolDevice> = Vec::new();
@@ -160,18 +170,67 @@ impl PoolDevice {
                         out.push(d);
                     }
                 }
-                out.push(PoolDevice::Cpu);
+                out.extend(cpus());
                 out
             }
         }
+    }
+
+    /// Whether this device is CPU threads (on a NUMA node or not).
+    pub fn is_cpu(self) -> bool {
+        matches!(self, PoolDevice::Cpu | PoolDevice::CpuNode(_))
     }
 
     fn name(self, threads: usize) -> String {
         match self {
             PoolDevice::Gpu(i) => format!("GPU {i}"),
             PoolDevice::Cpu => format!("CPU ({threads} threads)"),
+            PoolDevice::CpuNode(n) => format!("CPU on NUMA node {n} ({threads} threads)"),
         }
     }
+
+    /// The CPU tree of a CPU device: bound to its NUMA node for a [`PoolDevice::CpuNode`].
+    fn cpu_tree(self, threads: usize) -> Result<CpuTree, KernelError> {
+        let tree = CpuTree::new(1, 1, Split::new(threads))?;
+        Ok(match self {
+            PoolDevice::CpuNode(n) => tree.on_numa_node(n),
+            _ => tree,
+        })
+    }
+}
+
+/// The checks of the CPU devices on NUMA nodes at the start of a run (`amr_pool.md` 14.51): each
+/// node must be one of this machine with a CPU the process may use. Returns what the run tells
+/// about them: their CPUs, and whether the system lets their memory be placed.
+fn numa_notes(devices: &[PoolDevice]) -> Result<Vec<String>, SimError> {
+    let mut nodes: Vec<u32> = devices
+        .iter()
+        .filter_map(|d| match d {
+            PoolDevice::CpuNode(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    nodes.dedup();
+    let mut parts = Vec::new();
+    for &n in &nodes {
+        let cpus = lbm_pool::numa::node_cpus(n)
+            .map_err(|e| SimError::Invalid(format!("devices.cpu_nodes: {e}")))?;
+        parts.push(format!("node {n} {} CPUs", cpus.len()));
+    }
+    let probe = vec![0u8; 2 * lbm_pool::numa::MIN_BIND_BYTES];
+    let memory = match lbm_pool::numa::prefer_node(&probe, nodes[0]) {
+        Ok(()) => "the fields of each device are asked to live in its node's memory".to_string(),
+        Err(e) => format!(
+            "the system does not let the memory be placed ({e}); the fields stay where it puts them (a Docker container needs --cap-add SYS_NICE)"
+        ),
+    };
+    Ok(vec![format!(
+        "CPU devices on NUMA nodes (amr_pool.md 14.51): {}; each step runs on a thread bound to its node; {memory}",
+        parts.join(", ")
+    )])
 }
 
 /// A node pool the run steps on: host fields for the CPU, device fields for a GPU.
@@ -189,15 +248,28 @@ trait PoolDev: CompOpenExec + CompIndicateExec + CompWallPartExec + PlanExec + S
 
 impl PoolDev for CpuTree {
     fn upload(&self, host: &CompStepFields) -> Result<CompStepFields, KernelError> {
-        Ok(host.clone())
+        let f = host.clone();
+        if let Some(node) = self.numa_node() {
+            let _ = f.prefer_node(node);
+        }
+        Ok(f)
     }
 
     fn fields(&self, slots: u64) -> Result<CompStepFields, KernelError> {
-        Ok(CompStepFields::new_aa(slots))
+        let f = CompStepFields::new_aa(slots);
+        if let Some(node) = self.numa_node() {
+            // a refusal of the system was told at the start (14.51)
+            let _ = f.prefer_node(node);
+        }
+        Ok(f)
     }
 
     fn trial(&self, threads: usize) -> Result<Self, KernelError> {
-        CpuTree::new(1, 1, Split::new(threads))
+        let tree = CpuTree::new(1, 1, Split::new(threads))?;
+        Ok(match self.numa_node() {
+            Some(node) => tree.on_numa_node(node),
+            None => tree,
+        })
     }
 }
 
@@ -628,7 +700,7 @@ impl Transit {
     fn new(kinds: &[PoolDevice], threads: usize, home: usize, buffer: usize, slots: u64, fixed: Option<u64>) -> Result<Transit, SimError> {
         let exec: Box<dyn TransitExec> = match kinds[buffer] {
             PoolDevice::Gpu(index) => Box::new(GpuTransit::new(index, slots)?),
-            PoolDevice::Cpu => Box::new(CpuTransit::new(slots, Split::new(threads))),
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) => Box::new(CpuTransit::new(slots, Split::new(threads))),
         };
         let mut lane = Lane::new(home, exec, threads);
         lane.buffer_threads = buffer_threads(kinds, threads);
@@ -649,14 +721,15 @@ impl Transit {
 /// when no device is the CPU.
 fn buffer_threads(kinds: &[PoolDevice], threads: usize) -> usize {
     let cores = std::thread::available_parallelism().map_or(threads, |n| n.get());
-    if kinds.contains(&PoolDevice::Cpu) { cores.saturating_sub(threads).max(1) } else { cores }
+    let cpus = kinds.iter().filter(|k| k.is_cpu()).count();
+    if cpus > 0 { cores.saturating_sub(threads * cpus).max(1) } else { cores }
 }
 
 /// Sets of fields of a transit buffer on a device of kind `kind` (C-D69).
 fn buffer_sets(kind: PoolDevice) -> u64 {
     match kind {
         PoolDevice::Gpu(_) => GpuTransit::SETS as u64,
-        PoolDevice::Cpu => 1,
+        PoolDevice::Cpu | PoolDevice::CpuNode(_) => 1,
     }
 }
 // ==================== async load movement: end
@@ -698,7 +771,7 @@ impl TransitSize {
     fn buffer_bytes(&self, kinds: &[PoolDevice]) -> (u64, u64) {
         match kinds[self.buffer] {
             PoolDevice::Gpu(_) => (self.slots * GpuTransit::DEVICE_BYTES, self.slots * GpuTransit::HOST_BYTES),
-            PoolDevice::Cpu => (0, self.slots * CpuTransit::HOST_BYTES),
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) => (0, self.slots * CpuTransit::HOST_BYTES),
         }
     }
 
@@ -710,7 +783,7 @@ impl TransitSize {
     fn less(&self, mut bytes: Vec<u64>, kinds: &[PoolDevice]) -> Vec<u64> {
         let (device, host) = self.buffer_bytes(kinds);
         bytes[self.buffer] = bytes[self.buffer].saturating_sub(device);
-        let at = [self.home, self.buffer].into_iter().chain(0..kinds.len()).find(|&d| kinds[d] == PoolDevice::Cpu);
+        let at = [self.home, self.buffer].into_iter().chain(0..kinds.len()).find(|&d| kinds[d].is_cpu());
         if let Some(d) = at {
             bytes[d] = bytes[d].saturating_sub(host);
         }
@@ -1636,7 +1709,7 @@ fn load_devs(setup: &Setup, threads: usize, kinds: &[PoolDevice], forest: Forest
     for &kind in kinds {
         raws.push(match kind {
             PoolDevice::Gpu(index) => RawDev::Gpu(raw_of(GpuTree::new(index, 1, 1)?, threads, &forest)?),
-            PoolDevice::Cpu => RawDev::Cpu(raw_of(CpuTree::new(1, 1, Split::new(threads))?, threads, &forest)?),
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) => RawDev::Cpu(raw_of(kind.cpu_tree(threads)?, threads, &forest)?),
         });
     }
     drop(forest);
@@ -1654,7 +1727,7 @@ fn gpu_free(kinds: &[PoolDevice]) -> Result<Vec<Option<u64>>, SimError> {
         .iter()
         .map(|&k| match k {
             PoolDevice::Gpu(index) => Ok(Some(lbm_kernels::gpu::gpu_info(index)?.free_bytes as u64)),
-            PoolDevice::Cpu => Ok(None),
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) => Ok(None),
         })
         .collect()
 }
@@ -1697,7 +1770,7 @@ fn rooms(
                     None => free,
                 })
             }
-            PoolDevice::Cpu => None,
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) => None,
         });
     }
     let mut mirrored = own.iter().flatten().fold(0u64, |a, &r| a.saturating_add(r));
@@ -2278,6 +2351,7 @@ impl CompPoolRun {
         if devices.is_empty() {
             return Err(SimError::Invalid("the pool has no devices".into()));
         }
+        let numa_notes = numa_notes(devices)?;
         let nd = devices.len();
         let given = match placing {
             Placing::Measured => None,
@@ -2404,6 +2478,9 @@ impl CompPoolRun {
             // ==================== compressible pool walls: end
         };
         let threads = cpu_threads.unwrap_or_else(|| config.devices.resolved_cpu_threads()).max(1);
+        // the CPU devices on NUMA nodes share the threads (14.51)
+        let on_nodes = devices.iter().filter(|d| matches!(d, PoolDevice::CpuNode(_))).count();
+        let threads = threads.checked_div(on_nodes).map_or(threads, |t| t.max(1));
         let geo = Geo {
             n,
             pad: [0, 1, 2].map(|a| if periodic[a] { 0 } else { PATCH_N }),
@@ -2418,7 +2495,12 @@ impl CompPoolRun {
                 for &d in devices {
                     let (speed, first, windows) = match d {
                         PoolDevice::Gpu(index) => speed_of(GpuTree::new(index, 1, 1)?, &setup, storage, &df, a_inf)?,
-                        PoolDevice::Cpu => speed_of(CpuTree::new(1, 1, Split::new(threads))?, &setup, storage, &df, a_inf)?,
+                        PoolDevice::Cpu => speed_of(d.cpu_tree(threads)?, &setup, storage, &df, a_inf)?,
+                        PoolDevice::CpuNode(node) => {
+                            // measured on its node: the threads of the passes inherit the binding
+                            let _bound = lbm_pool::numa::bind_thread(node).ok();
+                            speed_of(d.cpu_tree(threads)?, &setup, storage, &df, a_inf)?
+                        }
                     };
                     // ==================== settled speeds: begin (amr_pool.md 14.48, C-D78)
                     speed_notes.push(format!(
@@ -2459,7 +2541,7 @@ impl CompPoolRun {
             None
         };
         let target_fraction = lbm_mesh::regrid::Tuning::from_quality(config.amr.quality).target_fraction;
-        let mut notes = Vec::new();
+        let mut notes = numa_notes;
         // ==================== settled speeds: begin (amr_pool.md 14.48, C-D78)
         if !speed_notes.is_empty() {
             notes.push(format!("speeds on a box of one level (amr_pool.md 14.48, C-D78): {}", speed_notes.join("; ")));
@@ -2492,7 +2574,7 @@ impl CompPoolRun {
                     Some(t) => {
                         notes.push(t.note(devices, threads));
                         // ==================== side rows (amr_pool.md 14.50, C-D81)
-                        if devices[t.home] == PoolDevice::Cpu {
+                        if devices[t.home].is_cpu() {
                             side = SideRoom::Free { reserve: host_reserve };
                         }
                         t.less(bytes, devices)

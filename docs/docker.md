@@ -37,6 +37,9 @@ tools/docker.sh windows cargo test -p lbm-core --release
 - 컨테이너 안에서는 `rust-toolchain.toml`의 `stable` 대신 이미지에 든 판을 쓴다
   (`RUSTUP_TOOLCHAIN`). 실행 중에 툴체인을 내려받지 않는다.
 - `source tools/env.sh`는 Git Bash 밖에서는 아무 일도 하지 않는다. 컨테이너에서는 필요 없다.
+- CPU 장치를 NUMA 노드에 묶는 실행 (`devices.cpu_nodes`, `docs/spec/amr_pool.md` 14.51)은 메모리까지 묶으려면
+  `CAP_SYS_NICE`가 필요하다 (Docker의 기본 seccomp가 `mbind`와 `set_mempolicy`를 막는다):
+  `LBM_DOCKER_ARGS="--cap-add SYS_NICE"`. 없으면 스레드만 묶고, 실행이 시작할 때 그렇다고 알린다.
 
 환경 변수:
 

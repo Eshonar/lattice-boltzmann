@@ -17,9 +17,9 @@ use lbm_io::{CheckpointStore, Config};
 use lbm_kernels::comp_open::Counters;
 use lbm_kernels::gpu_count;
 use lbm_sim::Owner;
-use lbm_sim::comp::CompSample;
 use lbm_sim::comp::pool::{CompPoolRun, PatchState, Placing, PoolDevice};
 use lbm_sim::comp::run_pool;
+use lbm_sim::comp::{CompCase, CompSample};
 use lbm_sim::comp_wall::WallState;
 
 use common::{fresh_dir, run_options};
@@ -59,6 +59,10 @@ fn device_sets(rng: &mut Rng) -> Vec<(String, Vec<PoolDevice>, Vec<f64>)> {
     }
     sets.push(("two CPUs".to_string(), vec![PoolDevice::Cpu; 2], rng.shares(2)));
     sets.push(("three CPUs".to_string(), vec![PoolDevice::Cpu; 3], rng.shares(3)));
+    // two CPU devices bound to NUMA node 0 (14.51), which every Linux machine has
+    if cfg!(target_os = "linux") {
+        sets.push(("two CPUs on NUMA node 0".to_string(), vec![PoolDevice::CpuNode(0); 2], rng.shares(2)));
+    }
     sets
 }
 
@@ -276,6 +280,50 @@ fn against_one(config: &Config, dir: &Path, steps: u64, seed: u64, what: &str) {
             same(a, b, &format!("{what}, {name} (shares {shares:.3?}), step {}", k + 1));
         }
         println!("  {what}, {name} (shares {shares:.3?}): {} steps, {} regrids, the bits of one device", steps, run.regrids());
+    }
+}
+
+// ------------------------------------------------------------------ NUMA nodes (14.51)
+
+/// `devices.cpu_nodes` makes one CPU device per listed node, after the GPUs of a run of both
+/// devices; a node this machine does not have is refused at the start.
+#[test]
+fn cpu_nodes_make_one_cpu_device_per_node() {
+    let dir = fresh_dir("comp_pool_devices_numa");
+    let text = wave_text(&dir.join("o"), 1000, "[devices]\ncpu_nodes = [0, 0]\n");
+    let config = Config::from_toml_str(&text).expect("valid case");
+    assert_eq!(
+        PoolDevice::of(Owner::Cpu, &config),
+        vec![PoolDevice::CpuNode(0); 2]
+    );
+    let plain = Config::from_toml_str(&wave_text(&dir.join("o"), 1000, "")).expect("valid case");
+    assert_eq!(PoolDevice::of(Owner::Cpu, &plain), vec![PoolDevice::Cpu]);
+    assert!(
+        PoolDevice::of(Owner::Both, &config)
+            .ends_with(&[PoolDevice::CpuNode(0), PoolDevice::CpuNode(0)])
+    );
+    let missing = CompPoolRun::new_on(&config, &[PoolDevice::CpuNode(4000)], None, Some(2), &dir);
+    let error = missing
+        .err()
+        .expect("a node the machine does not have")
+        .to_string();
+    println!("{error}");
+    assert!(error.contains("devices.cpu_nodes"), "{error}");
+    if cfg!(target_os = "linux") {
+        let mut run = CompPoolRun::new_on(
+            &config,
+            &PoolDevice::of(Owner::Cpu, &config),
+            None,
+            Some(4),
+            &dir,
+        )
+        .expect("node 0");
+        let notes = CompCase::take_notes(&mut run);
+        let note = notes
+            .iter()
+            .find(|n| n.contains("NUMA"))
+            .expect("the run tells about its nodes");
+        println!("{note}");
     }
 }
 

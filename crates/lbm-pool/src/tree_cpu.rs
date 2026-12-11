@@ -28,6 +28,9 @@ pub struct CpuTree {
     slots_fixed: bool,
     /// The sibling groups are a pool of fixed size (amr_pool.md 14.39, C-D49).
     groups_fixed: bool,
+    /// The NUMA node of this device (amr_pool.md 14.51): its step fields are asked to live
+    /// there and its step thread is bound there.
+    numa_node: Option<u32>,
 }
 
 /// A node view that the ranges of one pass share; each range writes its own elements.
@@ -100,7 +103,19 @@ impl CpuTree {
             cuts_old: Vec::new(),
             slots_fixed: false,
             groups_fixed: false,
+            numa_node: None,
         })
+    }
+
+    /// This tree as the tree of a device on NUMA node `node` (amr_pool.md 14.51).
+    pub fn on_numa_node(mut self, node: u32) -> Self {
+        self.numa_node = Some(node);
+        self
+    }
+
+    /// The NUMA node of this device, if it has one.
+    pub fn numa_node(&self) -> Option<u32> {
+        self.numa_node
     }
 
     /// The node view with the placement's cuts.
@@ -1449,7 +1464,15 @@ impl crate::comp_step::CompStepExec for CpuTree {
     fn comp_fit(&mut self, f: &mut Self::CompStepFields) -> Result<(), KernelError> {
         let cap = self.capacity(Pool::Slots)?;
         f.grow(cap);
+        if let Some(node) = self.numa_node {
+            // the run said at its start whether the system lets the pages be placed (14.51)
+            let _ = f.prefer_node(node);
+        }
         Ok(())
+    }
+
+    fn numa_node(&self) -> Option<u32> {
+        self.numa_node
     }
 
     // ==================== load movement: begin (amr_pool.md 14.40)

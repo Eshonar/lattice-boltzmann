@@ -120,6 +120,12 @@ impl Config {
         }
         // ==================== compressible: end
         let mut lints = Vec::new();
+        if !self.devices.cpu_nodes.is_empty() {
+            lints.push(
+                "devices.cpu_nodes is used by compressible runs with refinement levels only (the AMR pool); this run ignores it"
+                    .to_string(),
+            );
+        }
         let units = self.units();
         if units.mach.is_finite() && units.mach > 0.3 {
             lints.push(format!(
@@ -1179,6 +1185,18 @@ impl Config {
                     format!("GPU {gpu} is listed more than once"),
                 );
             }
+        }
+        if d.cpu_nodes.len() > 64 {
+            issues.add(
+                "devices.cpu_nodes",
+                format!("at most 64 nodes (got {})", d.cpu_nodes.len()),
+            );
+        }
+        if let Some(n) = d.cpu_nodes.iter().find(|&&n| n >= 4096) {
+            issues.add(
+                "devices.cpu_nodes",
+                format!("node {n} is beyond the NUMA nodes Linux numbers (below 4096)"),
+            );
         }
         if d.cpu_threads > 1024 {
             issues.add(

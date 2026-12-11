@@ -229,6 +229,26 @@ impl CompStepFields {
         &self.owner
     }
 
+    /// Asks that the pages of every buffer live on NUMA node `node`, moving those that are
+    /// elsewhere ([`crate::numa::prefer_node`], amr_pool.md 14.51). The first refusal of the
+    /// system ends it.
+    pub fn prefer_node(&self, node: u32) -> std::io::Result<()> {
+        use crate::numa::prefer_node;
+        for f in &self.f {
+            prefer_node(f, node)?;
+        }
+        prefer_node(&self.flux, node)?;
+        prefer_node(&self.role, node)?;
+        prefer_node(&self.owner, node)?;
+        prefer_node(&self.wall_mask, node)?;
+        let c = &self.comp;
+        prefer_node(&c.e, node)?;
+        prefer_node(&c.r, node)?;
+        prefer_node(&c.a, node)?;
+        prefer_node(&c.m, node)?;
+        prefer_node(&c.flags, node)
+    }
+
     /// Raises every buffer to `slots` slots (new slots hold zeros, fluid, E none).
     pub fn grow(&mut self, slots: u64) {
         let old = self.n_slots() as usize;
@@ -623,6 +643,11 @@ impl GpuCompStepFields {
 /// `List::Moves`); GPU calls may only queue the work until [`CompStepExec::comp_sync`].
 pub trait CompStepExec: CompMoveExec {
     type CompStepFields;
+
+    /// The NUMA node of this device, if it has one (amr_pool.md 14.51).
+    fn numa_node(&self) -> Option<u32> {
+        None
+    }
 
     /// Whether `f` has one F buffer, the AA layout (14.16).
     fn comp_aa(f: &Self::CompStepFields) -> bool;
