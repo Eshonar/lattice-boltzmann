@@ -77,7 +77,7 @@ constexpr int R2W_NUM = 13;      // |w_a| <= 13 2^-4: the stored velocity j / rh
 constexpr int R2W_EXP = 4;       // the bound 0.81 rounded up to a binary fraction)
 constexpr int R3_EXP = 2;        // |N_ab| <= 2^-2, before and after blending
 constexpr int R5_REST_EXP = 1;   // rest direction: |df| <= 2^-1
-constexpr int R5_FACE_EXP = 2;   // face directions: |df| <= 2^-2
+constexpr int R5_FACE_EXP = 1;   // face directions: |df| <= 2^-1 (2^-2 until 2026-12-11)
 constexpr int R5_EDGE_EXP = 3;   // edge directions: |df| <= 2^-3
 constexpr int R5_CORNER_EXP = 5; // corner directions: |df| <= 2^-5
 

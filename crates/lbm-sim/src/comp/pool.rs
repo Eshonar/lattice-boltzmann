@@ -1108,12 +1108,49 @@ const NO_CAP: u64 = u64::MAX;
 /// present cuts (C-D52).
 const PLACE_ROUNDS: usize = 6;
 
-/// Times a regrid lowers its cell budget and plans again when its patches do not fit the
-/// pools, before it leaves the mesh as it is (C-D52).
+/// Times a regrid lowers its cell budget to [`BACK_OFF`] of it at most and plans again when
+/// its patches do not fit the pools, before it leaves the mesh as it is (C-D52). The lowering
+/// by what was short alone comes before them and is not one of them (C-D82).
 const BACK_OFFS: u32 = 3;
 
-/// The most of its cell budget a regrid keeps when it lowers it (C-D52).
+/// The most of its cell budget a regrid keeps when it lowers it, after the first lowering by
+/// what was short alone did not do (C-D52, C-D82).
 const BACK_OFF: f64 = 0.9;
+
+// ==================== first lowering by what was short: begin (amr_pool.md 14.51, C-D82)
+/// The cell budget whose target is the `cells_after` cells of a plan less `lack` patches
+/// (C-D52): the plan found with it has that many patches fewer.
+fn budget_less(cells_after: u64, lack: u64, target_fraction: f64) -> u64 {
+    (cells_after.saturating_sub(lack.saturating_mul(PATCH_CELLS as u64)) as f64 / target_fraction) as u64
+}
+
+/// The slots to leave free from which the search of a placement goes on after its rounds
+/// (C-D82): `over` as the last round left it and, for every device whose rounds came closer to
+/// its pool, what the rounds to come would still have added. A device that was `a` slots above
+/// its pool in the round before the last and `b < a` in the last one would be `b r`, `b r^2`,
+/// ... above it in the next ones, `r = b / a`: `b r / (1 - r) = b^2 / (a - b)` slots in all,
+/// rounded up. A device whose rounds came no closer gets nothing more.
+fn go_on_from(mut over: Vec<u64>, before: &[u64], last: &[u64]) -> Vec<u64> {
+    for ((o, &a), &b) in over.iter_mut().zip(before).zip(last) {
+        if b > 0 && a > b {
+            let rest = (u128::from(b) * u128::from(b)).div_ceil(u128::from(a - b));
+            *o = o.saturating_add(u64::try_from(rest).unwrap_or(u64::MAX));
+        }
+    }
+    over
+}
+
+/// How the placement of one regrid was found, for its line in the log.
+#[derive(Clone, Debug, Default)]
+struct Searched {
+    /// The slots that were short in every round of every search, one search after the other
+    /// (a search ends with 0 when a round fit).
+    rounds: Vec<Vec<u64>>,
+    /// The slots by which the cell budget went down the first time, when that lowering was by
+    /// what was short alone.
+    by_lack: Option<u64>,
+}
+// ==================== first lowering by what was short: end
 
 /// The thresholds that ask for nothing: the mesh stays as it is.
 const HOLD: plan::PlanArgs = plan::PlanArgs {
@@ -2270,6 +2307,8 @@ struct Regridded {
     /// The device whose pool was the most short when the patches did not fit, with the slots
     /// it would have held at once.
     short: Option<(usize, u64)>,
+    /// The rounds of the placement and the first lowering (C-D82).
+    searched: Searched,
     /// Level, Morton key and role of every patch of the new list, when the placement read
     /// them.
     list: Option<(Vec<u8>, Vec<u64>, Vec<u8>)>,
@@ -2281,8 +2320,15 @@ enum Placed {
     /// The cuts with which every device holds the regrid in its pool.
     Fit(Cuts),
     /// The patches do not fit the pools, by about `lack` slots; `at` is the device whose
-    /// rehearsal was the most above its pool, with the slots it held at once.
-    Short { lack: u64, at: Option<(usize, u64)> },
+    /// rehearsal was the most above its pool, with the slots it held at once. `go_on` holds
+    /// the slots to leave free on every device from which the search goes on once the tree
+    /// has `lack` patches fewer (C-D82, [`go_on_from`]); `None` when `lack` counts no slots
+    /// (a tree or a rehearsal did not come about).
+    Short {
+        lack: u64,
+        at: Option<(usize, u64)>,
+        go_on: Option<Vec<u64>>,
+    },
 }
 
 /// The decision of a regrid and where its patches go ([`CompPoolRun::decide_and_place`]).
@@ -2297,6 +2343,8 @@ struct Decision {
     held: bool,
     /// [`Regridded::short`].
     short: Option<(usize, u64)>,
+    /// [`Regridded::searched`].
+    searched: Searched,
 }
 // ==================== placement: end
 
@@ -3808,8 +3856,18 @@ impl CompPoolRun {
     /// above its pool leaves what it held beyond its own patches free in the next round.
     /// When no round fits, the present cuts are tried: no patch changes its owner before the
     /// moves. `before` is the present tree, with the decision's marks on every device;
-    /// `unchanged` says the marks change nothing: the present cuts stay (C-D74).
-    fn place(&mut self, before: &Derived, o: &Outline, unchanged: bool) -> Result<Placed, SimError> {
+    /// `unchanged` says the marks change nothing: the present cuts stay (C-D74). With `start`
+    /// the rounds begin with those slots left free, not with the copies of the present
+    /// placement: the search goes on from where the one before stopped (C-D82). `short_by`
+    /// takes the slots that were short in every round.
+    fn place(
+        &mut self,
+        before: &Derived,
+        o: &Outline,
+        unchanged: bool,
+        start: Option<&[u64]>,
+        short_by: &mut Vec<u64>,
+    ) -> Result<Placed, SimError> {
         // ==================== kept cuts: begin (amr_pool.md 14.44, C-D74)
         // marks that change nothing keep the cuts: the patches, the pools and the speeds are
         // those the present cuts were placed for and they fit. Placed again, a device at its
@@ -3824,7 +3882,13 @@ impl CompPoolRun {
         let listed = o.listed();
         // the open boundaries keep the cuts of level 0 (C-D36)
         let keep0 = (nd > 1 && self.setup.has_open()).then(|| self.cuts.clone());
-        let mut over = self.rule.overhead.clone();
+        // ==================== first lowering by what was short: begin (amr_pool.md 14.51, C-D82)
+        let mut over = start.map_or_else(|| self.rule.overhead.clone(), <[u64]>::to_vec);
+        // the slots every device was above its pool in the round before the last and in the last
+        let mut above = [vec![0u64; nd], vec![0u64; nd]];
+        // whether `lack` counts slots: a round was rehearsed or the pools hold fewer than the list
+        let mut counted = false;
+        // ==================== first lowering by what was short: end
         // the slots left free for the copies of the present placement, not measured for this one
         let mut prior = over.iter().any(|&v| v > 0);
         let mut lack = 1u64;
@@ -3842,7 +3906,9 @@ impl CompPoolRun {
                     continue;
                 }
                 let have = caps.iter().fold(0u64, |a, &c| a.saturating_add(c));
+                counted |= listed > have;
                 lack = lack.max(listed.saturating_sub(have));
+                short_by.push(lack);
                 break;
             };
             prior = false;
@@ -3853,27 +3919,33 @@ impl CompPoolRun {
                 present = true;
             }
             let Some(peaks) = self.rehearse(before, listed, to)? else {
-                return Ok(Placed::Short { lack, at });
+                return Ok(Placed::Short { lack, at, go_on: None });
             };
             let mut more = 0u64;
             let mut worst: Option<(usize, u64, u64)> = None;
+            let mut now = vec![0u64; nd];
             for (d, peak) in peaks.iter().enumerate() {
                 let (Some(peak), cap) = (*peak, self.rule.caps[d]) else {
                     continue;
                 };
                 if peak > cap {
                     more += peak - cap;
+                    now[d] = peak - cap;
                     over[d] = over[d].max(peak.saturating_sub(sp.owned[d]));
                     if worst.is_none_or(|(_, p, c)| peak - cap > p - c) {
                         worst = Some((d, peak, cap));
                     }
                 }
             }
+            short_by.push(more);
             if more == 0 {
                 return Ok(Placed::Fit(cuts));
             }
             lack = more;
+            counted = true;
             at = worst.map(|(d, p, _)| (d, p));
+            above.swap(0, 1);
+            above[1] = now;
         }
         if !present
             && let Some(peaks) = self.rehearse(before, listed, None)?
@@ -3881,16 +3953,22 @@ impl CompPoolRun {
         {
             return Ok(Placed::Fit(self.cuts.clone()));
         }
-        Ok(Placed::Short { lack, at })
+        // ==================== first lowering by what was short: begin (amr_pool.md 14.51, C-D82)
+        // after all its rounds the search goes on past what they would still have added; a
+        // search the pools ended (no round left to rehearse) goes on from its slots as they are
+        let go_on = counted.then(|| if round == PLACE_ROUNDS { go_on_from(over, &above[0], &above[1]) } else { over });
+        // ==================== first lowering by what was short: end
+        Ok(Placed::Short { lack, at, go_on })
     }
 
     /// The decision of a regrid whose patches fit the pools, and where they go (C-D51, C-D52):
     /// the threshold search on device 0 and the same requests and decision on every other
     /// device (C-D41), the outline of the tree the marks lead to, its placement. When the
-    /// patches do not fit, the cell budget is lowered by what was short (to [`BACK_OFF`] of it
-    /// at most) and the search runs again; after [`BACK_OFFS`] times no request is made and the
-    /// mesh stays as it is, which fits. `values` holds the indicator of every patch of
-    /// `before`; the locks are set.
+    /// patches do not fit, the cell budget is lowered and the search runs again: the first
+    /// time by what was short alone, with the placement going on from where it stopped
+    /// (C-D82), then to [`BACK_OFF`] of it at most; after [`BACK_OFFS`] of the latter no
+    /// request is made and the mesh stays as it is, which fits. `values` holds the indicator
+    /// of every patch of `before`; the locks are set.
     fn decide_and_place(
         &mut self,
         before: &Derived,
@@ -3904,8 +3982,15 @@ impl CompPoolRun {
         let mut cfg = *cfg;
         let mut tried: Option<plan::Plan> = None;
         let mut short: Option<(usize, u64)> = None;
-        for attempt in 0..=BACK_OFFS {
-            let hold = attempt == BACK_OFFS;
+        // ==================== first lowering by what was short: begin (amr_pool.md 14.51, C-D82)
+        let mut searched = Searched::default();
+        // the slots the search before left free, for the search after the first lowering
+        let mut go_on: Option<Vec<u64>> = None;
+        // times the budget was lowered, and those of them to `BACK_OFF` of it at most
+        let (mut lowered, mut fixed) = (0u32, 0u32);
+        // ==================== first lowering by what was short: end
+        loop {
+            let hold = fixed == BACK_OFFS;
             let pl = on_pool!(&mut self.devs[0], p => {
                 let ex = &mut p.dev.ex;
                 let mut v = ex.new_values(np)?;
@@ -3955,16 +4040,23 @@ impl CompPoolRun {
                     cfg,
                     to: None,
                     outline: None,
-                    lowered: attempt,
+                    lowered,
                     held: true,
                     short,
+                    searched,
                 });
             }
             let outline = on_pool!(&mut self.devs[0], p => outline_on(&p.dev.ex, &mut p.trial, &tbox, finest, true))?;
+            let mut rounds = Vec::new();
             let placed = match &outline {
-                Some((o, _)) => self.place(before, o, pl.unchanged())?,
-                None => Placed::Short { lack: 1, at: None },
+                Some((o, _)) => self.place(before, o, pl.unchanged(), go_on.take().as_deref(), &mut rounds)?,
+                None => Placed::Short {
+                    lack: 1,
+                    at: None,
+                    go_on: None,
+                },
             };
+            searched.rounds.push(rounds);
             match placed {
                 Placed::Fit(cuts) => {
                     return Ok(Decision {
@@ -3972,21 +4064,36 @@ impl CompPoolRun {
                         cfg,
                         to: (cuts != self.cuts).then_some(cuts),
                         outline: outline.map(|(o, _)| o),
-                        lowered: attempt,
+                        lowered,
                         held: false,
                         short,
+                        searched,
                     });
                 }
-                Placed::Short { lack: excess, at } => {
+                Placed::Short { lack: excess, at, go_on: next } => {
                     short = at.or(short);
                     let cells = PATCH_CELLS as u64;
-                    let fewer = pl.cells_after.saturating_sub(excess.saturating_mul(cells)) as f64 / cfg.target_fraction;
-                    cfg.budget_cells = (fewer as u64).min((BACK_OFF * cfg.budget_cells as f64) as u64).max(cells);
+                    let fewer = budget_less(pl.cells_after, excess, cfg.target_fraction);
+                    // ==================== first lowering by what was short: begin (amr_pool.md 14.51, C-D82)
+                    match next {
+                        // the first time by what was short alone: the tree has that many patches
+                        // fewer and the placement goes on from where it stopped
+                        Some(over) if lowered == 0 && fewer < cfg.budget_cells => {
+                            cfg.budget_cells = fewer.max(cells);
+                            go_on = Some(over);
+                            searched.by_lack = Some(excess);
+                        }
+                        _ => {
+                            cfg.budget_cells = fewer.min((BACK_OFF * cfg.budget_cells as f64) as u64).max(cells);
+                            fixed += 1;
+                        }
+                    }
+                    lowered += 1;
+                    // ==================== first lowering by what was short: end
                     tried = Some(pl);
                 }
             }
         }
-        Err(SimError::Invalid("regrid: no decision was reached".into()))
     }
 
     /// Moves the patches of the present tree to their owners by the cuts `new` (`amr_pool.md`
@@ -4253,6 +4360,7 @@ impl CompPoolRun {
             lowered: dec.lowered,
             held: dec.held,
             short: dec.short,
+            searched: dec.searched,
             list: dec.outline.map(|o| o.list),
         })
     }
@@ -4317,11 +4425,35 @@ impl CompPoolRun {
                 r.lowered
             ));
         } else if r.lowered > 0 {
+            // ==================== first lowering by what was short: begin (amr_pool.md 14.51, C-D82)
+            let first = match r.searched.by_lack {
+                Some(n) => format!(", the first time by the {n} slots that were short (C-D82),"),
+                None => String::new(),
+            };
+            // ==================== first lowering by what was short: end
             placed.push_str(&format!(
-                "; the cell budget was lowered {} times to {} for the patches to fit the pools (C-D52{short})",
+                "; the cell budget was lowered {} times to {}{first} for the patches to fit the pools (C-D52{short})",
                 r.lowered, r.plan.budget_cells
             ));
         }
+        // ==================== first lowering by what was short: begin (amr_pool.md 14.51, C-D82)
+        // the rounds of the placement, when one of them was short: a search ends with 0 when a
+        // round fit; one that fit and does not end so took the present cuts
+        if r.searched.rounds.iter().flatten().any(|&m| m > 0) {
+            let each: Vec<String> = r
+                .searched
+                .rounds
+                .iter()
+                .map(|s| if s.is_empty() { "-".to_string() } else { s.iter().map(u64::to_string).collect::<Vec<_>>().join(", ") })
+                .collect();
+            let present = !r.held && r.searched.rounds.last().is_some_and(|s| s.last().is_some_and(|&m| m > 0));
+            placed.push_str(&format!(
+                "; slots short in the rounds of the placement: {}{}",
+                each.join(" | "),
+                if present { ", then the present cuts" } else { "" }
+            ));
+        }
+        // ==================== first lowering by what was short: end
         if let Some(n) = r.recut {
             placed.push_str(&format!("; the cuts moved {n} patches between the devices (C-D51)"));
         }
@@ -5615,9 +5747,49 @@ max_steps = 1000
 theta = 0.55
 "#;
 
+    /// The first lowering of a regrid's cell budget goes by what was short alone (C-D82), on
+    /// the numbers of the main run's regrid of 2026-12-11 (budget 228,369,280 cells, target
+    /// 0.9 of it, 7 slots short in the last round): the budget loses a few hundred cells where
+    /// C-D52 took a tenth, and its target is the plan less 7 patches.
+    #[test]
+    fn the_first_lowering_takes_what_was_short() {
+        use super::{BACK_OFF, PATCH_CELLS, budget_less};
+        let cells = PATCH_CELLS as u64;
+        let (budget, fraction) = (228_369_280u64, 0.9f64);
+        let target = (fraction * budget as f64) as u64;
+        assert_eq!(target, 205_532_352);
+        // a plan a few patches under its target, as the search leaves it
+        let cells_after = target - 3 * cells;
+        let lower = budget_less(cells_after, 7, fraction);
+        assert!(lower < budget && budget - lower < 1000, "{lower}");
+        assert!(lower > (BACK_OFF * budget as f64) as u64);
+        let lower_target = (fraction * lower as f64) as u64;
+        assert!(lower_target <= cells_after - 7 * cells && cells_after - 7 * cells - lower_target <= 1, "{lower_target}");
+        // nothing below zero
+        assert_eq!(budget_less(100, 7, fraction), 0);
+    }
+
+    /// Where the search of a placement goes on after its rounds (C-D82): past the rest of the
+    /// series its last two rounds show, for the devices that came closer to their pools.
+    #[test]
+    fn the_search_goes_on_past_what_its_rounds_would_add() {
+        use super::go_on_from;
+        // 35 slots above the pool, then 7: r = 1/5, the rounds to come add 7/5 + 7/25 + ... = 7/4
+        assert_eq!(go_on_from(vec![1000, 50], &[35, 0], &[7, 0]), vec![1002, 50]);
+        // 1590, then 564: 564^2 / 1026 = 310.03; a device that was not above its pool before
+        // the last round has no series
+        assert_eq!(go_on_from(vec![1000, 50], &[1590, 0], &[564, 3]), vec![1311, 50]);
+        // rounds that came no closer say nothing
+        assert_eq!(go_on_from(vec![1000, 50], &[5, 9], &[5, 12]), vec![1000, 50]);
+        // within its pool in the last round
+        assert_eq!(go_on_from(vec![1000, 50], &[5, 9], &[0, 0]), vec![1000, 50]);
+        // no overflow
+        assert_eq!(go_on_from(vec![u64::MAX - 1], &[u64::MAX], &[u64::MAX - 1]), vec![u64::MAX]);
+    }
+
     /// The last resort of a regrid whose patches fit no placement (C-D52): after the cell
-    /// budget was lowered [`BACK_OFFS`](super::BACK_OFFS) times no request is made, the mesh
-    /// stays as it is and the run goes on. The pools of the test hold every mesh of the case;
+    /// budget was lowered by what was short (C-D82) and then [`BACK_OFFS`](super::BACK_OFFS)
+    /// times more no request is made, the mesh stays as it is and the run goes on. The pools of the test hold every mesh of the case;
     /// after the first regrid the test halves what the placement counts of them
     /// (`Rule::caps`), below what the devices hold, so that every regrid that changes the
     /// mesh comes out short.
@@ -5648,12 +5820,65 @@ theta = 0.55
         for k in 1..=2u64 {
             let line = quarter(&mut run);
             assert!(line.contains("the mesh stays as it is"), "{line}");
-            assert!(line.contains(&format!("lowered {} times", super::BACK_OFFS)), "{line}");
+            assert!(line.contains(&format!("lowered {} times", super::BACK_OFFS + 1)), "{line}");
             assert_eq!(run.real_patches(), refined, "{line}");
             assert_eq!(run.held_patches(), held, "{line}");
             assert_eq!(run.back_offs(), (k, k), "{line}");
             assert_eq!(run.recuts(), recuts, "{line}");
         }
+        let sample = run.sample().expect("sample");
+        assert!(sample.mass.is_finite() && sample.mass > 0.0, "mass {}", sample.mass);
+    }
+
+    /// The first lowering of a regrid whose mesh is at its budget (C-D82), on two devices with
+    /// pools of fixed size. The budget of the case has the 720 patches the second regrid asks
+    /// for as its target (0.7 of it); the rehearsal of that regrid comes out some slots short
+    /// and the budget goes down by those slots alone: to more than the [`BACK_OFF`] of it that
+    /// C-D52 kept at most. The patches fit with that budget and the run goes on.
+    #[test]
+    fn a_regrid_short_by_a_little_lowers_its_budget_by_that() {
+        use super::{BACK_OFF, CompPoolRun, Config, PATCH_CELLS, Placing, PoolDevice};
+        let config = Config::from_toml_str(&WAVE.replace("max_cells = 400000", "max_cells = 65829")).expect("valid case");
+        let slots = [780u64, 780];
+        let placing = Placing::Given {
+            speeds: &[1.0, 1.0],
+            slots: &slots,
+        };
+        let mut run = CompPoolRun::new_placed(&config, &[PoolDevice::Cpu; 2], placing, Some(2), std::path::Path::new(".")).expect("devices");
+        let quarter = |run: &mut CompPoolRun| {
+            for _ in 0..4 {
+                run.step().expect("step");
+            }
+            let budget = run.plan_config(&config).expect("plan").budget_cells;
+            (budget, run.regrid(&config, None).expect("regrid"))
+        };
+        let (_, line) = quarter(&mut run);
+        assert_eq!(run.back_offs(), (0, 0), "{line}");
+        let (budget, line) = quarter(&mut run);
+        assert_eq!(budget, 65829, "{line}");
+        assert_eq!(run.back_offs(), (1, 0), "{line}");
+        let number = |key: &str| -> u64 {
+            let rest = line.split(key).nth(1).unwrap_or_else(|| panic!("no '{key}' in: {line}"));
+            rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().expect("a number")
+        };
+        let lowered = number("the cell budget was lowered 1 times to ");
+        let lack = number(", the first time by the ");
+        assert!(line.contains(" slots that were short (C-D82)"), "{line}");
+        assert!(lack > 0, "{line}");
+        assert!(lowered < budget, "{line}");
+        // what C-D52 alone kept at most
+        assert!(lowered > (BACK_OFF * budget as f64) as u64, "{line}");
+        // the lowered budget has the plan less the slots that were short as its target: the
+        // plan was within a patch of the target of the whole budget
+        let target = |b: u64| (0.7 * b as f64) as u64;
+        let less = target(budget) - target(lowered);
+        let cells = PATCH_CELLS as u64;
+        assert!(less >= lack * cells && less < (lack + 1) * cells, "{line}");
+        // the search after the lowering went on and fit in a round
+        assert!(line.contains("; slots short in the rounds of the placement: "), "{line}");
+        assert!(line.split("; slots short in the rounds of the placement: ").nth(1).is_some_and(|r| r.split(';').next().is_some_and(|r| r.trim_end().ends_with("| 0"))), "{line}");
+        let (_, line) = quarter(&mut run);
+        assert_eq!(run.back_offs(), (1, 0), "{line}");
         let sample = run.sample().expect("sample");
         assert!(sample.mass.is_finite() && sample.mass > 0.0, "mass {}", sample.mass);
     }

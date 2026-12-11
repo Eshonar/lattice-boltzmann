@@ -443,10 +443,11 @@ pub struct IntCollided {
     pub range: u8,
 }
 
-/// The largest magnitude of a stored value of direction `q` (R5): 1/2, 1/4, 1/8, 1/32.
+/// The largest magnitude of a stored value of direction `q` (R5): 1/2, 1/2, 1/8, 1/32 (the
+/// faces 1/4 until 2026-12-11; `fixedpoint.md` section 9).
 pub fn stored_limit(q: usize) -> u64 {
     let n = C[q].iter().filter(|&&c| c != 0).count();
-    1u64 << (BITS - [1, 2, 3, 5][n])
+    1u64 << (BITS - [1, 1, 3, 5][n])
 }
 
 /// One collision of the compressible operator in the integers (spec 17.4, force.md 2.4).

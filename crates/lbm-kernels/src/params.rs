@@ -117,7 +117,7 @@ pub mod range {
     pub const STRESS: u32 = ffi::LBM_RANGE_STRESS;
     /// R4: `nu + nu_t` or `r_zeta (nu + nu_t)` above 1/8.
     pub const VISCOSITY: u32 = ffi::LBM_RANGE_VISCOSITY;
-    /// R5: a value written above 1/2 (rest direction), 1/4 (faces), 1/8 (edges) or 1/32
+    /// R5: a value written above 1/2 (rest direction), 1/2 (faces), 1/8 (edges) or 1/32
     /// (corners).
     pub const VALUE: u32 = ffi::LBM_RANGE_VALUE;
     /// [`super::RangeCheck::Full`] only: an operation left the 64-bit range.

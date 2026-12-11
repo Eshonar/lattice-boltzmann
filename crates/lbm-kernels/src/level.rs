@@ -168,10 +168,10 @@ impl HostLevel {
             return 0;
         };
         let f = &self.f[self.src];
-        // limits 1/2 (rest), 1/4 (faces), 1/8 (edges), 1/32 (corners) as raw integers
+        // limits 1/2 (rest), 1/2 (faces), 1/8 (edges), 1/32 (corners) as raw integers
         let limit: [u64; Q] = std::array::from_fn(|q| {
             let n = lbm_core::C[q].iter().filter(|&&c| c != 0).count();
-            let exp = [1, 2, 3, 5][n];
+            let exp = [1, 1, 3, 5][n];
             1u64 << (u32::from(frac).saturating_sub(exp))
         });
         for p in 0..self.n_patches {

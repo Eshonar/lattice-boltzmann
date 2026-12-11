@@ -1379,13 +1379,13 @@ fn wanted_of(fields: &[Field]) -> Wanted {
     }
 }
 
-/// The R5 limit of the stored value of direction `q`: 1/2 at rest, 1/4, 1/8 and 1/32 along
+/// The R5 limit of the stored value of direction `q`: 1/2 at rest, 1/2, 1/8 and 1/32 along
 /// faces, edges and corners (`docs/spec/fixedpoint.md` section 9).
 fn r5_limit(q: usize) -> f64 {
     let c = lbm_core::C[q];
     match c.iter().filter(|&&v| v != 0).count() {
         0 => 0.5,
-        1 => 0.25,
+        1 => 0.5,
         2 => 0.125,
         _ => 1.0 / 32.0,
     }
