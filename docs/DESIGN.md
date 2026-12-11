@@ -102,6 +102,8 @@ J:\workspace\lbm
 `source tools/env.sh` 후 `cargo build --release`. `lbm-kernels/build.rs`가 MSVC와 nvcc를 직접 부른다
 (지금은 Windows 전용이다. Linux에서는 GCC나 Clang과 nvcc를 부르도록 넓힌다, 3.3).
 CUDA 런타임은 정적으로 링크해서 실행 파일은 그래픽 드라이버만 있으면 된다.
+Linux용 빌드 환경은 Docker 이미지로 둔다 (`docs/docker.md`, `tools/docker.sh`): Linux 기기용 CPU 전용
+이미지와, Windows의 Docker Desktop(WSL 2)에서 GPU까지 쓰는 CUDA 이미지다.
 
 ### 3.3 운영체제와의 경계
 

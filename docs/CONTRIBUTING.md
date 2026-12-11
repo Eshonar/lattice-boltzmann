@@ -10,6 +10,9 @@ These apply to everyone editing this repository, including subagents working in 
 - GPU: RTX 3090 24 GB (sm_86). CPU: Threadripper 3970X, 32 cores / 64 threads (AVX2, no AVX-512).
   128 GB RAM. Other agents share the GPU and the CPU: keep benchmarks short and say in your
   report when a timing may have been disturbed by other load.
+- Linux builds use the containers of `docker/` instead (`docs/docker.md`): run a command as
+  `tools/docker.sh <linux|windows> <command...>`. They carry the same Rust and Python versions
+  and GCC 13; build output goes to `target-docker-<linux|windows>/`.
 
 ## Parallel work
 

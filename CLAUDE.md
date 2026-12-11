@@ -14,6 +14,13 @@ cargo test -p <crate> --release
 python tools/check_collision_spec.py     # checks the collision spec itself
 ```
 
+On Linux, or for a Linux build on Windows, the toolchain is a container (`docs/docker.md`):
+
+```bash
+tools/docker.sh linux cargo test -p <crate> --release     # CPU-only image
+tools/docker.sh windows cargo test -p <crate> --release   # CUDA image, Docker Desktop (WSL 2)
+```
+
 ## Rules
 
 - Do not create git commits; the user commits.
