@@ -7,6 +7,14 @@
 //! written, is not valid TOML or fails validation never replaces the configuration in
 //! effect: the error is reported once and the run goes on with what it had.
 //!
+//! The modification time has the resolution of the file system's clock (1 ms to 10 ms on
+//! the Linux file systems, 2 s on FAT). A version read soon after it was written can
+//! therefore be replaced by another of the same length while the time and the size stay
+//! what they were. Two things keep such an edit from being lost: a version that was that
+//! fresh when it was read is read once more when no later version can share its time
+//! ([`ConfigWatcher::with_stamp_resolution`]), and a file that was gone is read when it is
+//! back whatever its time and size.
+//!
 //! [`RunControl`](crate::RunControl) does not call `poll` at every step: its file
 //! probe (a background thread) makes the metadata query, and `poll` is called when the
 //! probe saw the file change and again when [`ConfigWatcher::retry_at`] says so.
@@ -31,6 +39,12 @@ impl Stamp {
             modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             len: meta.len(),
         })
+    }
+
+    /// How old the modification time is at `now`. A time in the future (clocks that
+    /// disagree) counts as no age.
+    fn age(&self, now: SystemTime) -> Duration {
+        now.duration_since(self.modified).unwrap_or(Duration::ZERO)
     }
 }
 
@@ -85,6 +99,11 @@ pub struct ConfigWatcher {
     /// The last version of the file that was valid.
     file: Config,
     settle: Duration,
+    /// Resolution assumed for the file system's modification times.
+    resolution: Duration,
+    /// Set while `stamp` may not tell the version examined last from a later one: when
+    /// that version was read, and how old its modification time was then.
+    unconfirmed: Option<(Instant, Duration)>,
     missing_since: Option<Instant>,
     missing_reported: bool,
     read_failures: u32,
@@ -94,18 +113,24 @@ pub struct ConfigWatcher {
     reads: u64,
     parses: u64,
     unchanged_saves: u64,
+    confirmations: u64,
 }
 
 impl ConfigWatcher {
     /// Default time a file must have been left alone before it is read.
     pub const DEFAULT_SETTLE: Duration = Duration::from_millis(200);
 
+    /// Default of [`ConfigWatcher::with_stamp_resolution`]: the coarsest modification
+    /// times among the file systems in common use (FAT: 2 s).
+    pub const DEFAULT_STAMP_RESOLUTION: Duration = Duration::from_secs(2);
+
     /// Reads the configuration at `path` and starts watching it. Returns the watcher
     /// and the configuration the run starts with.
     pub fn open(path: &Path) -> Result<(ConfigWatcher, Config), ConfigError> {
         let mut attempt = 0;
-        let (stamp, loaded) = loop {
+        let (stamp, read, loaded) = loop {
             attempt += 1;
+            let read = (Instant::now(), SystemTime::now());
             let before = Stamp::of(path).ok();
             let loaded = fs::read_to_string(path)
                 .map_err(|source| ConfigError::Io {
@@ -118,12 +143,13 @@ impl ConfigWatcher {
             let after = Stamp::of(path).ok();
             // A file that changed while it was read is read again.
             if before == after || attempt >= READ_ATTEMPTS {
-                break (after, loaded);
+                break (after, read, loaded);
             }
         };
         let (config, digest) = loaded?;
         let mut watcher = ConfigWatcher::with_stamp(path, config.clone(), stamp);
         watcher.digest = Some(digest);
+        watcher.unconfirmed = stamp.map(|stamp| (read.0, stamp.age(read.1)));
         Ok((watcher, config))
     }
 
@@ -141,6 +167,8 @@ impl ConfigWatcher {
             digest: None,
             file,
             settle: Self::DEFAULT_SETTLE,
+            resolution: Self::DEFAULT_STAMP_RESOLUTION,
+            unconfirmed: None,
             missing_since: None,
             missing_reported: false,
             read_failures: 0,
@@ -149,6 +177,7 @@ impl ConfigWatcher {
             reads: 0,
             parses: 0,
             unchanged_saves: 0,
+            confirmations: 0,
         }
     }
 
@@ -156,6 +185,20 @@ impl ConfigWatcher {
     /// that writes a file in several steps is given this time to finish.
     pub fn with_settle(mut self, settle: Duration) -> ConfigWatcher {
         self.settle = settle;
+        self
+    }
+
+    /// Sets the resolution assumed for the modification times of the file system. A
+    /// version that is read less than this after its modification time can be replaced
+    /// by another of the same length within the same tick of the file system's clock,
+    /// which changes neither the time nor the size. Such a version is therefore read once
+    /// more when its modification time is this old, and the content is compared. Zero
+    /// trusts every modification time.
+    ///
+    /// The file system is taken to stamp files with the clock of this machine, as the
+    /// settle time takes it to.
+    pub fn with_stamp_resolution(mut self, resolution: Duration) -> ConfigWatcher {
+        self.resolution = resolution;
         self
     }
 
@@ -191,12 +234,32 @@ impl ConfigWatcher {
         self.unchanged_saves
     }
 
-    /// When the last [`ConfigWatcher::poll`] ended without a verdict (the file was
-    /// modified less than the settle time ago, could not be read, changed while it was
-    /// read, or has just disappeared): the time at which to poll again. `None` when
-    /// there is nothing to look at until the file changes again.
+    /// Number of times the file was read again although its modification time and size
+    /// had not changed, to compare its content with the version that was read too soon
+    /// after it was written ([`ConfigWatcher::with_stamp_resolution`]). These reads are
+    /// among [`ConfigWatcher::reads`].
+    pub fn confirmations(&self) -> u64 {
+        self.confirmations
+    }
+
+    /// The time at which to poll again although the file has not changed. Either the
+    /// last [`ConfigWatcher::poll`] ended without a verdict (the file was modified less
+    /// than the settle time ago, could not be read, changed while it was read, or has
+    /// just disappeared), or the version examined last is to be read once more
+    /// ([`ConfigWatcher::with_stamp_resolution`]). `None` when there is nothing to look
+    /// at until the file changes again.
     pub fn retry_at(&self) -> Option<Instant> {
-        self.retry_at
+        match (self.retry_at, self.confirm_at()) {
+            (Some(retry), Some(confirm)) => Some(retry.min(confirm)),
+            (retry, confirm) => retry.or(confirm),
+        }
+    }
+
+    /// When the version examined last is to be read once more because a later version
+    /// could have its stamp. `None` when its stamp tells it from any later version.
+    fn confirm_at(&self) -> Option<Instant> {
+        let (read, age) = self.unconfirmed?;
+        (age < self.resolution).then(|| read + (self.resolution - age))
     }
 
     /// Checks the file. `effective` is the configuration the run is using, which may
@@ -211,14 +274,18 @@ impl ConfigWatcher {
         };
         self.missing_since = None;
         self.missing_reported = false;
-        if self.stamp == Some(stamp) {
+        // The stamp of the version examined last: nothing new, unless that version was
+        // read too soon after it was written and it is time to read the file once more.
+        let confirming = self.stamp == Some(stamp);
+        if confirming && self.confirm_at().is_none_or(|at| Instant::now() < at) {
             return WatchEvent::Unchanged;
         }
+        let read = (Instant::now(), SystemTime::now());
         // A file modified a moment ago may still be growing.
-        if let Ok(age) = SystemTime::now().duration_since(stamp.modified)
+        if let Ok(age) = read.1.duration_since(stamp.modified)
             && age < self.settle
         {
-            self.retry_at = Some(Instant::now() + (self.settle - age));
+            self.retry_at = Some(read.0 + (self.settle - age));
             return WatchEvent::Unchanged;
         }
 
@@ -235,6 +302,7 @@ impl ConfigWatcher {
                 }
                 self.read_failures = 0;
                 self.stamp = Some(stamp);
+                self.unconfirmed = None;
                 return WatchEvent::Rejected {
                     error: format!("cannot read {}: {error}", self.path.display()),
                 };
@@ -249,12 +317,24 @@ impl ConfigWatcher {
         // From here on this version counts as examined, whatever becomes of it: a
         // version that is rejected is not parsed again on every step.
         self.stamp = Some(stamp);
+        // The read that confirms a version is the last one of it: by now no later
+        // version can have its stamp. A version read for the first time is confirmed
+        // later if it is younger than the resolution of the modification times.
+        if confirming {
+            self.confirmations += 1;
+            self.unconfirmed = None;
+        } else {
+            self.unconfirmed = Some((read.0, stamp.age(read.1)));
+        }
         // The second gate: a new stamp on the content examined last (the file was
         // saved without changes, or touched) is neither parsed nor reported. The
-        // verdict on that content, accepted or rejected, has already been given.
+        // verdict on that content, accepted or rejected, has already been given. So
+        // is a confirming read that finds what was read before.
         let digest = Digest::of(text.as_bytes());
         if self.digest == Some(digest) {
-            self.unchanged_saves += 1;
+            if !confirming {
+                self.unchanged_saves += 1;
+            }
             return WatchEvent::Unchanged;
         }
         self.digest = Some(digest);
@@ -285,6 +365,11 @@ impl ConfigWatcher {
     /// this is reported only once it has lasted longer than the settle time.
     fn missing(&mut self, error: std::io::Error) -> WatchEvent {
         let since = *self.missing_since.get_or_insert_with(Instant::now);
+        // When the file comes back it is read again, whatever its time and size: a file
+        // that was deleted and written again within one tick of the file system's clock
+        // can have the stamp it had.
+        self.stamp = None;
+        self.unconfirmed = None;
         if self.missing_reported {
             return WatchEvent::Unchanged;
         }
@@ -293,8 +378,6 @@ impl ConfigWatcher {
             return WatchEvent::Unchanged;
         }
         self.missing_reported = true;
-        // When the file comes back it is read again, whatever its time and size.
-        self.stamp = None;
         WatchEvent::Rejected {
             error: format!("cannot read {}: {error}", self.path.display()),
         }

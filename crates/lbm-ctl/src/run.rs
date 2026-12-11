@@ -88,6 +88,8 @@ pub struct ControlOptions {
     pub interrupt: Interrupt,
     /// See [`ConfigWatcher::with_settle`].
     pub settle: Duration,
+    /// See [`ConfigWatcher::with_stamp_resolution`].
+    pub stamp_resolution: Duration,
     /// How the file system is looked at, that is the configuration file's modification
     /// time and size and the presence of the `STOP` file.
     ///
@@ -117,6 +119,7 @@ impl Default for ControlOptions {
         Self {
             interrupt: Interrupt::CtrlC,
             settle: ConfigWatcher::DEFAULT_SETTLE,
+            stamp_resolution: ConfigWatcher::DEFAULT_STAMP_RESOLUTION,
             file_check_interval: Self::DEFAULT_FILE_CHECK_INTERVAL,
         }
     }
@@ -320,7 +323,10 @@ impl RunControl {
     /// watching the file and, if `control.tcp` is set, starts the control server.
     pub fn start(config_path: &Path, options: ControlOptions) -> Result<RunControl, ControlError> {
         let (watcher, config) = ConfigWatcher::open(config_path)?;
-        Self::build(config, Some(watcher.with_settle(options.settle)), options)
+        let watcher = watcher
+            .with_settle(options.settle)
+            .with_stamp_resolution(options.stamp_resolution);
+        Self::build(config, Some(watcher), options)
     }
 
     /// Like [`RunControl::start`] for a configuration that is already loaded. With
@@ -332,7 +338,9 @@ impl RunControl {
         options: ControlOptions,
     ) -> Result<RunControl, ControlError> {
         let watcher = config_path.map(|path| {
-            ConfigWatcher::with_config(path, config.clone()).with_settle(options.settle)
+            ConfigWatcher::with_config(path, config.clone())
+                .with_settle(options.settle)
+                .with_stamp_resolution(options.stamp_resolution)
         });
         Self::build(config, watcher, options)
     }

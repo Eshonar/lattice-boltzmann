@@ -60,6 +60,35 @@ pub fn rewrite(path: &Path, text: &str) {
     std::fs::write(path, text).expect("write the configuration file");
 }
 
+/// Sets the modification time of `path` and nothing else.
+pub fn set_modified(path: &Path, time: std::time::SystemTime) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open the file to set its time");
+    file.set_modified(time).expect("set the modification time");
+}
+
+/// Replaces the content of `path` by `text`, of the same length, and leaves the
+/// modification time as it was: what a second save within one tick of the file system's
+/// clock leaves behind. The file is replaced in one step, so that nobody sees another
+/// time or a missing file in between.
+pub fn rewrite_keeping_the_stamp(path: &Path, text: &str) {
+    let before = std::fs::metadata(path).expect("the file to replace");
+    assert_eq!(before.len(), text.len() as u64, "the edit keeps the length");
+    let modified = before.modified().expect("a modification time");
+    let staged = path.with_extension("staged");
+    std::fs::write(&staged, text).expect("write the new version");
+    set_modified(&staged, modified);
+    std::fs::rename(&staged, path).expect("replace the file");
+    let after = std::fs::metadata(path).expect("the replaced file");
+    assert_eq!(
+        (after.modified().expect("a modification time"), after.len()),
+        (modified, before.len()),
+        "the stamp of the new version"
+    );
+}
+
 /// The Python 3 interpreter: `LBM_PYTHON` if set, else the first of `python`,
 /// `python3` and `py` that runs.
 pub fn python() -> Command {
