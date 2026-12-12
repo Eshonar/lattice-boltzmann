@@ -1452,12 +1452,12 @@ pub(crate) fn check_int_accel(commands: &CompCommands) -> Result<(), SimError> {
 /// The checks of the integer path that a range record names (spec 17.5).
 pub fn describe_range(record: u32) -> String {
     let checks = [
-        (range_bit::DENSITY, "R1 |drho| above 5/8"),
-        (range_bit::VELOCITY, "R2 a velocity component above 3/4"),
-        (range_bit::STRESS, "R3 a non-equilibrium second moment above 1/4"),
-        (range_bit::VISCOSITY, "R4 a collision coefficient (nu + nu_t above 1/8, bulk stress, sigma or a gradient)"),
+        (range_bit::DENSITY, "R1 drho outside -15/16 to 5/8"),
+        (range_bit::VELOCITY, "R2 a velocity component above 3/4, or a momentum above the density"),
+        (range_bit::STRESS, "R3 a non-equilibrium second moment above min(1/4, 2 rho / 3)"),
+        (range_bit::VISCOSITY, "R4 a collision coefficient (nu + nu_t above 1/8, bulk stress, sigma, a gradient, or a source above min(1/4, 2 rho / 3))"),
         (range_bit::VALUE, "R5 a stored value above its limit"),
-        (comp::RANGE_THERMAL, "R6 a temperature ratio outside (0, 2]"),
+        (comp::RANGE_THERMAL, "R6 a temperature ratio outside (0, 2] or an entropy variable above 3"),
     ];
     let named: Vec<&str> = checks.iter().filter(|(b, _)| record & b != 0).map(|(_, s)| *s).collect();
     let rest = record & !checks.iter().fold(0, |m, (b, _)| m | b);

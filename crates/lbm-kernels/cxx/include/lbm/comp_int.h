@@ -55,6 +55,26 @@ constexpr uint32_t R6 = LBM_COMP_RANGE_THERMAL;
 
 LBM_HD LBM_INLINE I64 mul(I64 a, I64 b) { return I64(fx_mul(a.v, b.v, BITS)); }
 
+// v / rho from the quarter inverse q = 1 / (4 rho) of density(): a product with two bits less
+// in the shift. 1 / rho itself leaves the unit format (below 8) at rho = 1 / 8; its quarter
+// holds down to rho = 1 / 32, twice below the 1 / 16 that R1 lets through (spec 17.5).
+constexpr int INV_SHIFT = 2;
+LBM_HD LBM_INLINE I64 over_rho(I64 v, I64 qinv) {
+    return I64(fx_mul(v.v, qinv.v, BITS - INV_SHIFT));
+}
+
+// The bound of a non-equilibrium second moment and of a source of the cell (R3, R4; spec
+// 17.5): 1/4, and 2 rho / 3 where that is less (rho < 3/8).
+LBM_HD LBM_INLINE uint64_t second_limit(I64 rho) {
+    const int64_t rel = mul(rho, I64(TWO_THIRDS)).v;
+    const int64_t quarter = (int64_t)1 << (BITS - 2);
+    return (uint64_t)(rel < 0 ? 0 : rel < quarter ? rel : quarter);
+}
+
+// R1 (spec 17.5): -15/16 <= drho <= 5/8, the density between 1/16 and 13/8.
+constexpr int64_t R1_LOW = (int64_t)15 << (BITS - 4);
+constexpr int64_t R1_HIGH = (int64_t)5 << (BITS - 3);
+
 // x 2^60 to the nearest integer, ties to even; false outside the range or for a value that
 // is not finite.
 LBM_HD LBM_INLINE bool fix(double x, int64_t& out) { return energy_to_fix(x, out); }
@@ -114,17 +134,18 @@ LBM_HD LBM_INLINE void record(uint32_t* range, uint32_t flags) {
 #endif
 }
 
-// (rho, 1 / rho) from the density deviation, fixedpoint.md 4.2: seven factors of the series.
-LBM_HD LBM_INLINE void density(I64 drho, I64& rho, I64& inv_rho) {
+// (rho, 1 / (4 rho)) from the density deviation: the series of fixedpoint.md 4.2 with ten
+// factors (its error drho^1024 is 2^-95 at drho = -15/16) and every term quartered.
+LBM_HD LBM_INLINE void density(I64 drho, I64& rho, I64& qinv) {
     rho = I64(ONE) + drho;
-    I64 x = I64(ONE) - drho;
+    I64 x = half(half(I64(ONE) - drho));
     I64 p = mul(drho, drho);
     x = x + mul(x, p);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 8; ++i) {
         p = mul(p, p);
         x = x + mul(x, p);
     }
-    inv_rho = x;
+    qinv = x;
 }
 
 // The body force of one cell on the integer path (docs/spec/force.md 2.4): the force values
@@ -164,15 +185,23 @@ LBM_HD LBM_INLINE uint32_t cell_force(const lbm_comp_params& prm, const double* 
 // R1, R2: U within 3/4, W within 13/16 (force.md 2.4, the bound 0.81 rounded up to a binary
 // fraction). Without a force U = W, the bits of the former j / rho + 0 / 2.
 LBM_HD LBM_INLINE uint32_t velocity(const lbm_comp_params& prm, const CellForce& cf, I64 m0,
-                                    const I64* j, I64 inv_rho, I64* w, I64* u) {
+                                    const I64* j, I64 qinv, I64* w, I64* u) {
     uint32_t flags = 0;
-    for (int a = 0; a < 3; ++a) w[a] = mul(j[a], inv_rho);
+    for (int a = 0; a < 3; ++a) w[a] = over_rho(j[a], qinv);
     if (cf.on) {
         force::kick_fix(prm.force, cf.fm, BITS, cf.cp, cf.cn, w, u);
     } else {
         for (int a = 0; a < 3; ++a) u[a] = w[a];
     }
-    if (ik::outside_of(m0.v, (uint64_t)5 << (BITS - 3))) flags |= R1;
+    if (m0.v > R1_HIGH || m0.v < -R1_LOW) flags |= R1;
+    // |j| <= rho on the values before the division: the quotient of a larger momentum may
+    // leave the format (1 / rho reaches 16, and R5 lets |j| up to 9/4) and come back inside R2
+    const int64_t rho_v = (I64(ONE) + m0).v;
+    const uint64_t lim_j = rho_v > 0 ? (uint64_t)rho_v : 0;
+    if (ik::outside_of(j[0].v, lim_j) | ik::outside_of(j[1].v, lim_j) |
+        ik::outside_of(j[2].v, lim_j)) {
+        flags |= R2;
+    }
     const uint64_t lim = (uint64_t)3 << (BITS - 2);
     if (ik::outside_of(u[0].v, lim) | ik::outside_of(u[1].v, lim) | ik::outside_of(u[2].v, lim)) {
         flags |= R2;
@@ -197,13 +226,13 @@ LBM_HD LBM_INLINE I64 kinetic(I64 rho, const I64* u) {
 LBM_HD LBM_INLINE lbm_comp_int_macro macro_of(const lbm_comp_params& prm, const I64* f,
                                               int64_t e, double a_in, const double* x) {
     const ik::Moments<I64> mo = ik::raw_moments(f);
-    I64 rho, inv_rho;
-    density(mo.m0, rho, inv_rho);
+    I64 rho, qinv;
+    density(mo.m0, rho, qinv);
     CellForce cf;
     uint32_t flags = cell_force(prm, x, cf);
     // E pairs with the stored velocity w = j / rho (force.md 2.3); M takes u = kick(w)
     I64 vk[3], u[3];
-    flags |= velocity(prm, cf, mo.m0, mo.j, inv_rho, vk, u);
+    flags |= velocity(prm, cf, mo.m0, mo.j, qinv, vk, u);
     const I64 ke = kinetic(rho, vk);
     const double gamma = prm.gamma;
     const double rho_f = to_f64(rho.v);
@@ -232,7 +261,8 @@ LBM_HD LBM_INLINE lbm_comp_int_macro macro_of(const lbm_comp_params& prm, const 
             if (((fi ^ s) & (ke.v ^ s)) >= 0) out.e = s;
         }
     }
-    if (!(out.theta > 0.0 && out.theta <= 2.0)) flags |= R6;
+    // R6 (spec 17.5): the temperature, and the entropy variable that the face sums carry
+    if (!(out.theta > 0.0 && out.theta <= 2.0 && out.a <= 3.0)) flags |= R6;
     out.drho = mo.m0.v;
     for (int k = 0; k < 3; ++k) out.u[k] = u[k].v;
     out.drho_f = to_f64(mo.m0.v);
@@ -331,7 +361,7 @@ LBM_HD LBM_INLINE uint32_t coefficients(const lbm_comp_params& prm,
 // d u_b / d x_a) or null without gradients; cf the force of the cell. The second central
 // moments about the stored velocity W, the first ones after the collision zero, the momentum
 // closed on j + rho K with the impulse K = U - W, the inverse transform about U. work_e
-// receives KE(U) - KE(W) (0 without a force). Returns R3 and R5.
+// receives KE(U) - KE(W) (0 without a force). Returns R3, R4 (a source above its bound) and R5.
 LBM_HD LBM_INLINE uint32_t collide(const I64* df, const lbm_comp_params& prm,
                                    const CellForce& cf, const I64* g, const Coef& c, I64* f,
                                    int64_t& work_e) {
@@ -339,10 +369,10 @@ LBM_HD LBM_INLINE uint32_t collide(const I64* df, const lbm_comp_params& prm,
     const ik::Moments<I64> mo = ik::raw_moments(df);
     const I64 m0 = mo.m0;
     const I64* j = mo.j;
-    I64 rho, inv_rho;
-    density(m0, rho, inv_rho);
+    I64 rho, qinv;
+    density(m0, rho, qinv);
     I64 w[3], u[3];
-    velocity(prm, cf, m0, j, inv_rho, w, u);
+    velocity(prm, cf, m0, j, qinv, w, u);
     I64 rk[3];
     for (int a = 0; a < 3; ++a) rk[a] = cf.on ? mul(u[a] - w[a], rho) : I64(0);
     work_e = cf.on ? (kinetic(rho, u) - kinetic(rho, w)).v : 0;
@@ -354,7 +384,9 @@ LBM_HD LBM_INLINE uint32_t collide(const I64* df, const lbm_comp_params& prm,
     I64 nxz = mo.p2[4] - mul(w[0], j[2]) - mul(w[2], j[0] - rw[0]);
     I64 nyz = mo.p2[5] - mul(w[1], j[2]) - mul(w[2], j[1] - rw[1]);
     uint32_t flags = 0;
-    const int r3 = BITS - ik::R3_EXP;
+    // R3 and the bound of the source (spec 17.5): 1/4, and 2 rho / 3 below rho = 3/8, the
+    // ratio to the density that 1/4 is at rho = 3/8. The closure divides by rho twice in a row.
+    const uint64_t lim3 = second_limit(rho);
 
     // spec 3.2, 4.1: non-equilibrium part about the theta equilibrium
     const I64 dr3 = mul(m0, I64(THIRD));
@@ -362,11 +394,15 @@ LBM_HD LBM_INLINE uint32_t collide(const I64* df, const lbm_comp_params& prm,
     nxx = nxx - dr3 - eth;
     nyy = nyy - dr3 - eth;
     nzz = nzz - dr3 - eth;
-    if (ik::outside(nxx.v, r3) | ik::outside(nyy.v, r3) | ik::outside(nzz.v, r3) |
-        ik::outside(nxy.v, r3) | ik::outside(nxz.v, r3) | ik::outside(nyz.v, r3)) {
+    if (ik::outside_of(nxx.v, lim3) | ik::outside_of(nyy.v, lim3) | ik::outside_of(nzz.v, lim3) |
+        ik::outside_of(nxy.v, lim3) | ik::outside_of(nxz.v, lim3) | ik::outside_of(nyz.v, lim3)) {
         flags |= R3;
     }
     const I64 src[3] = {I64(c.source[0]), I64(c.source[1]), I64(c.source[2])};
+    if (ik::outside_of(src[0].v, lim3) | ik::outside_of(src[1].v, lim3) |
+        ik::outside_of(src[2].v, lim3)) {
+        flags |= R4;
+    }
 
     // spec 5.1: finite-difference stress and blending
     if (g != nullptr) {
@@ -388,8 +424,9 @@ LBM_HD LBM_INLINE uint32_t collide(const I64* df, const lbm_comp_params& prm,
         nxy = nxy + mul(fxy - nxy, t);
         nxz = nxz + mul(fxz - nxz, t);
         nyz = nyz + mul(fyz - nyz, t);
-        if (ik::outside(nxx.v, r3) | ik::outside(nyy.v, r3) | ik::outside(nzz.v, r3) |
-            ik::outside(nxy.v, r3) | ik::outside(nxz.v, r3) | ik::outside(nyz.v, r3)) {
+        if (ik::outside_of(nxx.v, lim3) | ik::outside_of(nyy.v, lim3) |
+            ik::outside_of(nzz.v, lim3) | ik::outside_of(nxy.v, lim3) |
+            ik::outside_of(nxz.v, lim3) | ik::outside_of(nyz.v, lim3)) {
             flags |= R3;
         }
     }
@@ -425,12 +462,12 @@ LBM_HD LBM_INLINE uint32_t collide(const I64* df, const lbm_comp_params& prm,
     const I64 pp = mul(P, P), qq = mul(Qm, Qm), rr = mul(R, R);
     const I64 pq = mul(P, Qm), pr = mul(P, R), qr = mul(Qm, R);
     const I64 third(THIRD);
-    const I64 a2 = mul(ab + (pp + pp) + mul(A + B, third) - dr9, inv_rho);
-    const I64 b2 = mul(ac + (qq + qq) + mul(A + C, third) - dr9, inv_rho);
-    const I64 c2 = mul(bc + (rr + rr) + mul(B + C, third) - dr9, inv_rho);
-    const I64 d1 = mul(mul(A, R) + mul(R, third) + (pq + pq), inv_rho);
-    const I64 d2 = mul(mul(B, Qm) + mul(Qm, third) + (pr + pr), inv_rho);
-    const I64 d3 = mul(mul(C, P) + mul(P, third) + (qr + qr), inv_rho);
+    const I64 a2 = over_rho(ab + (pp + pp) + mul(A + B, third) - dr9, qinv);
+    const I64 b2 = over_rho(ac + (qq + qq) + mul(A + C, third) - dr9, qinv);
+    const I64 c2 = over_rho(bc + (rr + rr) + mul(B + C, third) - dr9, qinv);
+    const I64 d1 = over_rho(mul(A, R) + mul(R, third) + (pq + pq), qinv);
+    const I64 d2 = over_rho(mul(B, Qm) + mul(Qm, third) + (pr + pr), qinv);
+    const I64 d3 = over_rho(mul(C, P) + mul(P, third) + (qr + qr), qinv);
     f[8] = a2;
     f[20] = b2;
     f[24] = c2;
@@ -439,21 +476,22 @@ LBM_HD LBM_INLINE uint32_t collide(const I64* df, const lbm_comp_params& prm,
     f[22] = d3;
     const I64 x1 = mul(R, d1) + mul(Qm, d2) + mul(P, d3);
     const I64 x1_2 = x1 + x1;
-    const I64 t1 = mul(mul(A, c2) + mul(B, b2) + mul(C, a2) + mul(A + B + C, I64(NINTH)) +
-                           mul(a2 + b2 + c2, third) + (x1_2 + x1_2),
-                       inv_rho);
-    const I64 inv_rho2 = mul(inv_rho, inv_rho);
+    const I64 t1 = over_rho(mul(A, c2) + mul(B, b2) + mul(C, a2) + mul(A + B + C, I64(NINTH)) +
+                                mul(a2 + b2 + c2, third) + (x1_2 + x1_2),
+                            qinv);
     const I64 x2 = mul(pq, R);
     const I64 x2_4 = (x2 + x2) + (x2 + x2);
     const I64 x3 = mul(qq, B) + mul(rr, A) + mul(pp, C);
     const I64 x3_2 = x3 + x3;
     const I64 x4 = mul(ab, C);
-    const I64 t2 = mul(((x2_4 + x2_4) + (x2_4 + x2_4)) + (x3_2 + x3_2) +
-                           mul(pp + qq + rr, I64(FOUR_THIRDS)) + (x4 + x4) +
-                           mul(ab + bc + ac, I64(TWO_THIRDS)) + mul(A + B + C, I64(TWO_NINTHS)),
-                       inv_rho2);
-    const I64 t3 = mul(mul(m0 - mul(m0, m0), I64(INV27)), inv_rho2);
-    f[26] = t1 - t2 + t3;
+    // The two terms over rho^2 of fixedpoint.md 5.6 (t2, t3) each grow as 2 / (27 rho^2) and
+    // cancel; here their numerators are subtracted first and the difference, of the order
+    // of rho, is divided twice (spec 17.4): nothing larger than 1 / (9 rho) is formed.
+    const I64 n2 = ((x2_4 + x2_4) + (x2_4 + x2_4)) + (x3_2 + x3_2) +
+                   mul(pp + qq + rr, I64(FOUR_THIRDS)) + (x4 + x4) +
+                   mul(ab + bc + ac, I64(TWO_THIRDS)) + mul(A + B + C, I64(TWO_NINTHS));
+    const I64 n3 = mul(m0 - mul(m0, m0), I64(INV27));
+    f[26] = t1 + over_rho(over_rho(n3 - n2, qinv), qinv);
 
     // fixedpoint.md 5.7: inverse transform, x then y then z; the closing line of each axis
     // takes what the other lines that carry its momentum leave of J = j + rk
