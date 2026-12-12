@@ -363,6 +363,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lbm-slice"
+version = "0.1.0"
+dependencies = [
+ "lbm-geom",
+ "lbm-io",
+]
+
+[[package]]
 name = "lbm-stab"
 version = "0.1.0"
 dependencies = [

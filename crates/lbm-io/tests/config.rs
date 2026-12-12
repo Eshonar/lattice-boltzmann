@@ -763,6 +763,9 @@ fn runtime_key_table_matches_the_schema() {
                 pattern.pattern,
                 "output.slice"
                     | "output.slice[]"
+                    | "output.slice_data"
+                    | "output.slice_data[]"
+                    | "output.slice_data[].*"
                     | "run.max_steps"
                     | "run.steady_tolerance"
                     | "output.forces.reference_area"
@@ -964,6 +967,21 @@ fields = ["density", "fluid_fraction", "flags"]
     );
     assert_eq!(config.output.vtk.fields[1], Field::FluidFraction);
     assert_eq!(Field::FluidFraction.name(), "fluid_fraction");
+    // the numerical schlieren field, by its name in a slice and in the list of all fields
+    let config = minimal_plus(
+        r#"
+[[output.slice]]
+name = "shock"
+plane = "z"
+position = 0.0
+field = "schlieren"
+colormap = "grey"
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.output.slice[0].field, Field::Schlieren);
+    assert_eq!(Field::Schlieren.name(), "schlieren");
+    assert!(Field::ALL.contains(&Field::Schlieren) && !Field::Schlieren.is_vector());
     assert!(is_runtime_key("output.vtk.solid_cells"));
 }
 
@@ -2071,3 +2089,45 @@ fn a_matched_layer_has_its_own_default_and_limit() {
     );
 }
 // ==================== matched layer: end
+
+#[test]
+fn slice_data_files_are_understood_and_checked() {
+    let text = format!(
+        "{MINIMAL}\n[[output.slice_data]]\nname = \"wing\"\nplane = \"z\"\nposition = 0.5\nfields = [\"velocity\", \"pressure\", \"schlieren\"]\ninterval = 1\nwindow = [0.0, 0.5, 0.0, 0.5]\n"
+    );
+    let config = Config::from_toml_str(&text).unwrap();
+    assert_eq!(config.output.slice_data.len(), 1);
+    let data = &config.output.slice_data[0];
+    assert_eq!(data.fields, [Field::Velocity, Field::Pressure, Field::Schlieren]);
+    assert_eq!((data.interval, data.compress, data.max_side), (1, true, 4096));
+    assert_eq!(data.plane().position, 0.5);
+    let options = data.options();
+    assert_eq!((options.window, options.pixel_size, options.scale), (Some([0.0, 0.5, 0.0, 0.5]), None, 1));
+    // written out and read again it is the same
+    let again = Config::from_toml_str(&config.to_toml_string().unwrap()).unwrap();
+    assert_eq!(again.output.slice_data, config.output.slice_data);
+
+    // no fields, a field twice, a name twice, a plane outside the domain
+    for (change, key) in [
+        ("fields = [\"velocity\", \"pressure\", \"schlieren\"]", "fields = []"),
+        ("fields = [\"velocity\", \"pressure\", \"schlieren\"]", "fields = [\"pressure\", \"pressure\"]"),
+        ("position = 0.5", "position = 1.0e3"),
+        ("window = [0.0, 0.5, 0.0, 0.5]", "window = [0.5, 0.0, 0.0, 0.5]"),
+    ] {
+        let bad = text.replace(change, key);
+        assert_ne!(bad, text);
+        let error = Config::from_toml_str(&bad).unwrap_err().to_string();
+        assert!(error.contains("output.slice_data[0]"), "{key}: {error}");
+    }
+    let twice = format!("{text}\n[[output.slice_data]]\nname = \"wing\"\nplane = \"x\"\nposition = 0.5\nfields = [\"density\"]\n");
+    let error = Config::from_toml_str(&twice).unwrap_err().to_string();
+    assert!(error.contains("output.slice_data[1].name"), "{error}");
+
+    // a change of the list while the run goes replaces the list, and leaves the PNG slices
+    let more = text.replace("interval = 1", "interval = 4");
+    let new = Config::from_toml_str(&more).unwrap();
+    let (applied, diff) = config.apply_runtime_changes(&new).unwrap();
+    assert_eq!(applied.output.slice_data[0].interval, 4);
+    assert_eq!(applied.output.slice, config.output.slice);
+    assert!(diff.ignored.is_empty(), "{diff:?}");
+}

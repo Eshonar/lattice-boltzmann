@@ -38,9 +38,11 @@ use std::time::{Duration, Instant};
 use lbm_comp::CompParams as RefParams;
 use lbm_core::{FLAG_FLUID, FLAG_INACTIVE, PATCH_CELLS, Q};
 use lbm_ctl::due;
-use lbm_io::config::{CompArithmetic, CompUnits, Field, POOL_BYTES_PER_CELL, SliceConfig, SurfaceField};
+use lbm_io::config::{CompArithmetic, CompUnits, Field, POOL_BYTES_PER_CELL, SliceConfig, SliceDataConfig, SurfaceField};
 use lbm_io::vtp::{SurfaceArray, SurfaceMesh, VtpOptions, write_vtp};
-use lbm_io::{CheckpointInfo, CheckpointReader, CheckpointStore, Config, Dtype, OutputLayout, PatchGeom, PatchSet, Plane, SliceImage};
+use lbm_io::{
+    CheckpointInfo, CheckpointReader, CheckpointStore, Config, Dtype, OutputLayout, PatchGeom, PatchSet, Plane, SliceDataSummary, SliceImage,
+};
 use lbm_kernels::comp::{self, COMP_M_THETA, CompParams, ENERGY_NONE, INT_BITS};
 use lbm_kernels::comp_open::{Counters, OpenParams, OpenSnapshot, counters_of};
 use lbm_kernels::force::Force;
@@ -61,12 +63,12 @@ use lbm_pool::{CpuTree, GpuTree, Split};
 use lbm_ref::Neighbor;
 use serde_json::json;
 
-use super::fields::{LevelFields, cell_fields, velocity_gradient};
+use super::fields::{LevelFields, cell_fields, schlieren, velocity_gradient};
 use super::command::CompCommands;
 use super::pool_place::{self as place, LevelLoad, Room};
 use super::{
     CompCase, CompSample, ENERGY_FRAC, Outputs, describe_gas, kernel_faces, kernel_layers,
-    kernel_params, r5_limit, reference_params, slice_of, snapshot_f64, snapshot_f64_mut, snapshot_i64,
+    kernel_params, r5_limit, reference_params, slice_data_of, slice_of, snapshot_f64, snapshot_f64_mut, snapshot_i64,
     snapshot_i64_mut, storage_json, volume_of, wanted_of,
 };
 use crate::device::Owner;
@@ -3613,7 +3615,11 @@ impl CompPoolRun {
                         let minus: [Neighbor<f64>; 3] = std::array::from_fn(|a| neighbour(l as usize, slot, c, a, -1));
                         let plus: [Neighbor<f64>; 3] = std::array::from_fn(|a| neighbour(l as usize, slot, c, a, 1));
                         let g = velocity_gradient(&uu, &minus, &plus);
-                        derived.set(j, c, &cell_fields(&g, theta, par).to_si(dx, dt));
+                        let mut f = cell_fields(&g, theta, par);
+                        if wanted.schlieren {
+                            f.schlieren = schlieren(drho, &minus, &plus);
+                        }
+                        derived.set(j, c, &f.to_si(dx, dt));
                     }
                 }
             }
@@ -3642,6 +3648,13 @@ impl CompPoolRun {
     pub fn render_slice(&mut self, slice: &SliceConfig, config: &Config) -> Result<SliceImage, SimError> {
         let out = self.outputs(config, &[slice.field], Some((slice.plane(), Some(&slice.options(None)))))?;
         slice_of(&out, slice, self.time(), self.step)
+    }
+
+    /// Writes the slice data file `data` of the current step to `path` (spec 16.10): the
+    /// patches its raster shows and the fields it lists, gathered once for all of them.
+    pub fn write_slice_data(&mut self, data: &SliceDataConfig, config: &Config, path: &Path) -> Result<(SliceDataSummary, Vec<Field>), SimError> {
+        let out = self.outputs(config, &data.fields, Some((data.plane(), Some(&data.options()))))?;
+        slice_data_of(&out, data, path, self.time(), self.step)
     }
 
     // ==================== slice view: begin (amr_pool.md 14.46, C-D76)
@@ -5331,6 +5344,9 @@ impl CompCase for CompPoolRun {
     }
     fn render_slice(&mut self, slice: &SliceConfig, config: &Config) -> Result<SliceImage, SimError> {
         CompPoolRun::render_slice(self, slice, config)
+    }
+    fn write_slice_data(&mut self, data: &SliceDataConfig, config: &Config, path: &Path) -> Result<(SliceDataSummary, Vec<Field>), SimError> {
+        CompPoolRun::write_slice_data(self, data, config, path)
     }
     fn write_checkpoint(&mut self, store: &CheckpointStore, config: &Config, diverged: bool) -> Result<CheckpointInfo, SimError> {
         CompPoolRun::write_checkpoint(self, store, config, diverged)

@@ -1345,16 +1345,128 @@ O(u δj) 바꾸는 것을 식으로 확인했고, 비평형 부분을 그대로 
 - 와도 ω = (g₁₂ − g₂₁, g₂₀ − g₀₂, g₀₁ − g₁₀), Q = ½(|W|² − |S|²) (W, S는 g의 반대칭, 대칭 부분), 와점성은 충돌의
   WALE (`lbm_ref::wale`, `[collision] wale_constant`), 센서는 총에너지 커널의 충격파 센서 (`lbm_comp::sensor_of`,
   7절)를 셀의 θ로 부른 값이다.
-- SI 단위: 와도 ÷ dt, Q ÷ dt², 와점성 × dx²/dt (레벨의 dx, dt). 센서는 무차원.
+- 수치 슐리렌 (2026-12-12, 사용자 요청: 충격파를 보는 그림): `schlieren` = |∇ρ| / ρ. 밀도 구배는 충돌의 밀도
+  구배와 같은 축 중앙차분이다 (`lbm_ref::density_slope`: 이웃이 고체면 그 자리에 셀 자신의 밀도를 둔다. 벽에서
+  법선 구배 0. 이웃이 없으면 그 축은 0). 세 축의 성분을 모두 넣으므로 단면의 법선 방향 구배도 들어간다. 밀도가
+  몇 셀 사이에 바뀌는 곳(충격파, 경계층, 와류의 중심)에서 크다. 압축성 실행만 만든다.
+- SI 단위: 와도 ÷ dt, Q ÷ dt², 와점성 × dx²/dt, 슐리렌 ÷ dx로 1/m (레벨의 dx, dt). 센서는 무차원.
 - 고체 셀(벽 작업의 `solid_mask`, 셀당 비트)은 0이고 이웃에게는 정지 벽이다. 잘린 셀과 둘레 셀은 유체로 센다.
 - 부피 파일: `fields`의 density, pressure, temperature, mach, velocity (성분과 크기), vorticity (벡터),
-  q_criterion, eddy_viscosity, shock_sensor, level. 늘 mach를 더한다. 압축성 실행이 만들지 않는 필드(flags,
+  q_criterion, eddy_viscosity, shock_sensor, schlieren, level. 늘 mach를 더한다. 압축성 실행이 만들지 않는 필드(flags,
   fluid_fraction)는 빼고 설정 검사가 알린다 (lint).
 - 슬라이스: `[[output.slice]]`의 주기 슬라이스와 요청한 슬라이스 (`lbm-ctl`의 `Action::Slice`). 벡터는 크기로,
   vorticity는 와도 크기로 그린다. 유체 셀만 그린다.
 - 시험: `comp/fields.rs`의 단위 시험 (강체 회전의 와도 2ω와 Q = ω², 압축에서 센서, 단순 전단의 Q = 0과 WALE 0,
-  벽 옆 한쪽 차분), `tests/comp.rs`의 `the_run_writes_derived_fields_and_draws_slices` (부피 파일의 배열, 주기
-  슬라이스 PNG, 빠진 필드를 한 번 알림, 직접 그린 슬라이스).
+  벽 옆 한쪽 차분, 선형 밀도에서 슐리렌 = |∇ρ|/ρ와 고체, 빈 이웃, SI 단위), `tests/comp.rs`의
+  `the_run_writes_derived_fields_and_draws_slices` (부피 파일의 배열, 주기 슬라이스 PNG, 빠진 필드를 한 번 알림,
+  직접 그린 슬라이스, 슐리렌 그림의 범위가 0보다 큼), `tests/comp_pool.rs`의 P8 (풀의 다단 격자에서 창의 슐리렌
+  그림이 평면 전체에서 그린 것과 같음).
+
+### 16.10 단면의 값 파일과 나중에 그리는 그림 (2026-12-12)
+
+사용자 요청 (2026-12-12): 레벨 0 스텝마다 단면을 저장해 두고 속도, 압력, 와도, 슐리렌, 와점성의 GIF를 만든다.
+색 지도와 색 범위는 나중에 바꿀 수 있어야 하므로 그림이 아니라 값을 남긴다. 그림에는 물체의 STL 단면을 셀
+위에 덮어 그려 계단 모양의 셀이 보이지 않게 하고, 해상도를 4배로 올려 계단 현상을 줄인다.
+
+결정:
+
+- **실행은 값만 남긴다.** `[[output.slice_data]]` 하나가 출력 스텝마다 파일 하나를 쓴다:
+  `<run>/slice_data/<name>_<스텝 8자리>.vti`. 그림(PNG, GIF)은 실행이 그리지 않고, 그 파일에서 따로
+  그린다 (`lbm-slice`). 같은 파일로 색 지도, 범위, 창, 배율을 바꿔 몇 번이든 다시 그릴 수 있고, ParaView로도
+  열린다. 스텝마다 쓰는 `[[output.slice]]` PNG는 값이 색으로 굳어 버리므로 이 용도에 쓰지 않는다.
+- **격자는 슬라이스 그림의 격자다.** 같은 평면, 창, 픽셀 크기의 `[[output.slice]]`가 그리는 그 격자에,
+  픽셀마다 그 중심을 덮는 셀의 값 하나 (`lbm_io::rasterize`: 그림과 같은 `raster_of`, `for_each_cell`).
+  픽셀 크기의 기본값은 평면이 자르는 가장 작은 셀이라서, 가장 고운 레벨의 셀은 픽셀 하나가 되고 거친 셀은
+  여러 픽셀을 같은 값으로 채운다. 보간하지 않는다: 파일의 값은 계산한 셀의 값 그대로다.
+- **유체 셀이 없는 픽셀**(물체 안, 영역 밖)의 값은 NaN이고 레벨은 255다.
+- **물체는 그릴 때 STL에서 얻는다.** 파일에는 물체의 모양을 넣지 않는다. `lbm-slice --case`가 케이스의
+  `[[geometry]]`를 읽어 (실행과 같은 변환) 삼각형을 평면으로 잘라 선분을 얻고 (`lbm_io::plane_section`),
+  그 선분이 둘러싼 안쪽을 셀 위에 칠한다 (짝홀 규칙의 주사선 채움). 벽의 모양은 셀이 아니라 표면 자체가
+  된다. 삼각형의 꼭짓점이 평면 위에 있으면 위쪽으로 세고, 모서리의 교점은 아래쪽 끝점에서부터 계산해서
+  이웃 삼각형이 같은 점을 비트까지 같게 얻는다 (윤곽이 닫힌다).
+- **4배와 평균.** `--scale N`은 데이터의 픽셀 하나를 N × N 픽셀로 그린다 (기본 4). 값은 늘지 않고, 늘어난
+  해상도는 물체의 윤곽과 글자에 쓰인다. `--shrink M`은 그린 것을 M × M 픽셀씩 평균해 줄인다: 윤곽이
+  픽셀을 가르는 자리가 중간색이 되어 가장자리가 매끈해진다 (GIF의 기본 8, PNG의 기본 1).
+- **셀 사이를 잇는 것은 그릴 때의 선택이다.** `--smooth`는 배율이 1보다 클 때, 그리는 픽셀의 값을 가장 가까운
+  데이터 픽셀 네 개의 중심 사이에서 두 축으로 선형 보간한다 (기본은 끔: 셀 하나가 한 색). 축 방향 이웃에 값이
+  없으면(물체, 데이터의 가장자리) 그 자리에 자기 값을 쓰고, 대각 이웃만 없으면 나머지 셋을 지나는 평면을 쓴다.
+  어느 경우에도 네 값의 범위를 벗어나지 않고, 값이 없는 픽셀에는 아무것도 그리지 않는다. 파일의 값은 그대로다.
+  데이터 픽셀 사이의 보간이므로, 거친 레벨의 셀(여러 픽셀이 같은 값)은 셀의 경계에서만 한 픽셀 폭으로 이어진다.
+
+파일 형식 (VTK XML ImageData, `lbm-io` `slice_data.rs`):
+
+- 평면의 법선 방향으로 픽셀 하나 두께이고 평면이 그 가운데다. `WholeExtent`는 법선 축이 1, 나머지 두 축이
+  그림의 가로, 세로 픽셀 수다. `Origin`, `Spacing`은 m.
+- CellData: 필드마다 `Float32` 배열 하나 (벡터는 3성분: 크기와 성분을 나중에 고른다), 그리고 `UInt8` 배열
+  `level`. SI 단위다 (16.9). 단정밀도라서 유효 숫자는 일곱 자리이고 1.2e−38보다 작은 값은 0이 된다: 창 안에서
+  평균값의 1e−6배보다 좁게 변하는 필드(자유류의 밀도처럼 반올림만큼만 다른 값)는 그 차이가 남지 않는다. 배열은 첫 그림 축이 가장 빨리 돌고 아래 줄부터 위로 간다. 세 평면 모두에서
+  VTK의 셀 순서와 같다.
+- FieldData: `TimeValue` (s), `Step`, `SlicePlane` (법선 축의 번호 0, 1, 2와 평면의 위치).
+- 리틀 엔디언, `header_type="UInt64"`, appended raw. `compress = true`(기본)면 1 MiB 블록의 zlib 1단계
+  (`vtkZLibDataCompressor`).
+- `lbm_io::read_slice_data`가 이 형식을 읽는다. 모양이 다르면 이유를 붙여 거부한다 (`SliceError::Format`).
+
+케이스 파일:
+
+```toml
+[[output.slice_data]]
+name = "wing"
+plane = "z"
+position = 0.0
+fields = ["velocity", "pressure", "density", "vorticity_z", "eddy_viscosity", "schlieren"]
+interval = 1                          # 레벨 0 스텝마다. 0이면 쓰지 않는다 (기본)
+window = [-0.25, 1.5, -0.625, 0.625]  # 없으면 단면 전체
+# pixel_size (기본: 가장 작은 셀), max_side (기본 4096), compress (기본 true)
+```
+
+- 검사 (`validate.rs`): 이름은 파일에 쓸 수 있는 글자이고 겹치지 않음, `fields`가 비지 않고 같은 필드가 두 번
+  없음, 위치가 영역 안, `pixel_size` > 0, 창의 순서.
+- `level`은 늘 들어가므로 `fields`에 써도 배열이 더 생기지 않는다. 압축성 실행이 만들지 않는 필드는 빼고
+  이름마다 한 번 알린다. 비압축 실행은 값 파일을 쓰지 않고 한 번 알린다.
+- 실행 중 키다 (`output.slice_data`, `output.slice_data[]`, `output.slice_data[].*`): 케이스 파일을 고치면
+  다음 스텝 경계에서 표 전체가 바뀐다 (`output.slice`와 같은 규칙). 필드를 줄이거나 주기를 바꾸는 데 실행을
+  멈추지 않아도 된다.
+- 풀 실행은 창이 보이는 patch만, `fields`의 필드만 모은다 (amr_pool.md 14.46의 슬라이스 보기). 파일 쓰기가
+  실패하면 로그에 남기고 실행은 계속한다 (출력이 실행을 죽이지 않는다).
+
+그리기 도구 (`crates/lbm-slice`, 실행 파일 `lbm-slice`; `lbm-io`와 `lbm-geom`만 쓰므로 솔버를 다시 빌드하지
+않고 고친다):
+
+```bash
+lbm-slice info runs/<case>/slice_data/wing_00000310.vti
+lbm-slice png --field velocity_magnitude --range 0,400 --colormap rainbow \
+    --case cases/rae2822_case10.toml --out runs/<case>/plots runs/<case>/slice_data/wing_*.vti
+lbm-slice gif --field schlieren --colormap grey --range 0,60 --case cases/rae2822_case10.toml \
+    --out runs/<case>/plots/schlieren.gif runs/<case>/slice_data/wing_*.vti
+```
+
+- `--field`: 파일의 스칼라 배열, 벡터의 `_x`, `_y`, `_z`, `_magnitude`, 또는 `level`.
+- 옵션과 값은 두 낱말(`--scale 8`) 또는 `=`로 이은 한 낱말(`--scale=8`)이다. 그 밖에 `--scale`, `--shrink`,
+  `--smooth`, `--window`, `--body-color`, `--delay`, `--text-scale`, `--no-colorbar` (`lbm-slice --help`).
+- `--range auto`(기본)는 PNG에서는 파일마다의 최소와 최대, GIF에서는 모든 파일을 합친 최소와 최대다: GIF의
+  색은 모든 프레임에서 같은 값을 뜻해야 한다.
+- GIF는 직접 쓴다 (`gif.rs`: GIF89a, 프레임 전체, 8비트 LZW, 끝없이 반복, 마지막 프레임은 4배 길게). 팔레트는
+  색 지도의 색 약 210개와 그림의 고정색, 그리고 물체색과 색 지도의 혼합색(매끈한 가장자리)으로 256색을
+  만들고, 픽셀은 가장 가까운 색을 쓴다.
+
+시험:
+
+- `lbm-io` `slice_data.rs` 단위 시험: 쓴 파일을 읽으면 값, 레벨, 평면, 시간이 그대로 (압축 유무, 세 평면),
+  깨진 파일의 거부, 값에서 그린 그림의 색, 물체 채움이 픽셀 중심의 안팎과 픽셀 단위로 같고 평균하면
+  가장자리가 중간색, 꼭짓점이 평면 위에 있는 삼각형들의 윤곽이 닫힘, 선형 보간이 선형인 값을 그대로 내고
+  값이 없는 픽셀 옆에서 그 값을 끌어오지 않음.
+- `lbm-io` `tests/config.rs`: `[[output.slice_data]]`의 읽기, 기본값, 검사, 실행 중 표 교체.
+- `lbm-slice` 단위 시험: LZW를 풀면 원래 기호 (사전이 여러 번 차는 길이까지), 팔레트, 블록 구조 (`gif.rs`),
+  옵션 읽기의 두 꼴과 잘못된 옵션의 거부, 애니메이션 팔레트가 그림의 고정색을 그대로 가짐 (`main.rs`).
+- `lbm-sim` `tests/comp.rs`의 `the_run_writes_derived_fields_and_draws_slices`: 실행이 주기대로 파일을 쓰고,
+  파일의 배열 이름과 성분 수가 맞고, 파일의 압력과 슐리렌 값의 범위가 같은 스텝에 직접 그린 슬라이스의 범위와
+  같다 (fp64, int64). `tests/comp_pool.rs`의 P8d: 풀의 다단 격자에서 값 파일의 필드 7개 × 창 3개가 같은 창의
+  슬라이스가 그리는 값이고, 파일의 값으로 그린 그림이 슬라이스 그림과 같다 (float32 반올림 안에서). 값의
+  범위는 21개 모두 견주고, 그림은 단정밀도가 범위를 담는 17개만 견준다: 자유류 쪽 창의 밀도(범위의 폭
+  4e−16), x 속도, 레벨(창 안에서 하나), 난류 점성(3e−65 이하)은 창 안에서 반올림만큼만 달라, 슬라이스는 그
+  반올림을 그리고 파일에는 남지 않는다.
+- 결과 (2026-12-12, 본 소스의 CUDA 빌드): `lbm-io` 단위 59개, `tests/slice.rs` 11개, `tests/config.rs` 26개,
+  `lbm-slice` 5개, `lbm-sim`의 위 두 시험과 `p8_`, `--lib fields` 3개 통과.
 
 ## 17. 정수 경로 (2026-12-07, 13.10절의 4번)
 

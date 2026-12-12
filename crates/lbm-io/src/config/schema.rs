@@ -928,11 +928,14 @@ pub enum Field {
     /// Part of the cell volume that holds fluid, 0 to 1: below 1 in the cells the wall
     /// cuts.
     FluidFraction,
+    /// Numerical schlieren `|grad rho| / rho` in 1/m: large across a shock and wherever the
+    /// density changes over a few cells. The compressible run computes it.
+    Schlieren,
 }
 
 impl Field {
     /// Every field, in declaration order.
-    pub const ALL: [Field; 19] = [
+    pub const ALL: [Field; 20] = [
         Field::Density,
         Field::Pressure,
         Field::Velocity,
@@ -952,6 +955,7 @@ impl Field {
         Field::Level,
         Field::Flags,
         Field::FluidFraction,
+        Field::Schlieren,
     ];
 
     /// Name used in configuration files and as the array name in VTK files.
@@ -976,6 +980,7 @@ impl Field {
             Field::Level => "level",
             Field::Flags => "flags",
             Field::FluidFraction => "fluid_fraction",
+            Field::Schlieren => "schlieren",
         }
     }
 
@@ -1233,6 +1238,60 @@ impl SliceConfig {
     }
 }
 
+/// `[[output.slice_data]]`: the values of a cross-section as a ParaView image file (`.vti`),
+/// one file per output step with every field of `fields`, to draw later with any colour map
+/// and range (`lbm-slice`). The raster is the one a `[[output.slice]]` of the same plane,
+/// window and pixel size draws: one value per pixel, that of the cell under its centre.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceDataConfig {
+    /// Start of the file name: letters, digits, `_`, `-` and `.` only.
+    pub name: String,
+    /// Normal of the cutting plane: `x`, `y` or `z`.
+    pub plane: Axis,
+    /// Coordinate of the plane along its normal, in m.
+    pub position: f64,
+    /// Fields to store. A vector is stored with its three components.
+    pub fields: Vec<Field>,
+    /// Steps between two files; 0 writes none. Default 0.
+    #[serde(default)]
+    pub interval: u64,
+    /// Edge length of a pixel in m. Default: the finest cell the plane cuts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_size: Option<f64>,
+    /// Upper limit for the longer side of the raster in pixels: the pixel size is doubled
+    /// until it fits, which leaves out detail. Default 4096.
+    #[serde(default = "default_slice_max_side")]
+    pub max_side: u32,
+    /// Part of the plane to store, `[u_min, u_max, v_min, v_max]` in m, in the image axes of
+    /// `[[output.slice]]`. Default: the whole cross-section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<[f64; 4]>,
+    /// Compress the arrays with zlib. Default true.
+    #[serde(default = "yes")]
+    pub compress: bool,
+}
+
+impl SliceDataConfig {
+    /// The raster of the file as the options of a plot.
+    pub fn options(&self) -> SliceOptions {
+        SliceOptions {
+            pixel_size: self.pixel_size,
+            window: self.window,
+            max_side: self.max_side,
+            ..SliceOptions::default()
+        }
+    }
+
+    /// The cutting plane.
+    pub fn plane(&self) -> crate::slice::Plane {
+        crate::slice::Plane {
+            axis: self.plane,
+            position: self.position,
+        }
+    }
+}
+
 /// `[output]`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1241,6 +1300,8 @@ pub struct OutputConfig {
     pub surface: SurfaceConfig,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub slice: Vec<SliceConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slice_data: Vec<SliceDataConfig>,
     /// `[output.forces]`.
     pub forces: ForcesConfig,
 }
@@ -1779,6 +1840,10 @@ fn air_bulk_viscosity_ratio() -> f64 {
 
 fn default_slice_max_side() -> u32 {
     SliceOptions::default().max_side
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn one_u32() -> u32 {

@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::Path;
 
-use lbm_core::{PATCH_N, cell_index};
+use lbm_core::{PATCH_CELLS, PATCH_N, cell_index};
 use serde::de::{self, SeqAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -195,6 +195,8 @@ pub enum SliceError {
     },
     #[error("encoding PNG: {0}")]
     Png(#[from] png::EncodingError),
+    #[error("{path}: {reason}")]
+    Format { path: String, reason: String },
 }
 
 /// Position of the data pixels inside a [`SliceImage`].
@@ -366,7 +368,7 @@ fn sample(set: &PatchSet<'_>, source: &SliceSource<'_>, patch: usize, cell: usiz
     }
 }
 
-fn validate_source(source: &SliceSource<'_>, patches: usize) -> Result<(), SliceError> {
+pub(crate) fn validate_source(source: &SliceSource<'_>, patches: usize) -> Result<(), SliceError> {
     let bad = |reason: &str| {
         SliceError::Field(FieldError::BadField {
             name: "slice".into(),
@@ -633,6 +635,241 @@ pub fn patches_in_view(set: &PatchSet<'_>, plane: Plane, options: &SliceOptions)
 }
 // ==================== slice view: end
 
+// ==================== slice raster: begin (compressible.md 16.10)
+/// Which cell each pixel of a plot shows: the plot of [`render_slice`] as indices instead of
+/// colours, for a writer that stores the values themselves (`slice_data`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SliceRaster {
+    /// Pixels along the first and along the second image axis.
+    pub width: usize,
+    pub height: usize,
+    /// Coordinates of the lower left corner of the plot along the two image axes.
+    pub origin: [f64; 2],
+    /// Edge length of a pixel.
+    pub pixel_size: f64,
+    /// Coordinate of the cut along the normal of the plane.
+    pub position: f64,
+    /// `cells[j * width + i]` for pixel `i` from the left in row `j` from the bottom:
+    /// `patch * 64 + cell` of the cell that covers its centre, the finest one where levels
+    /// overlap, or [`SliceRaster::NONE`] where no visible patch does. A cell the mask of the
+    /// set leaves out is named like any other.
+    pub cells: Vec<u32>,
+}
+
+impl SliceRaster {
+    /// The entry of a pixel no patch covers.
+    pub const NONE: u32 = u32::MAX;
+}
+
+/// The raster of the plot of `options` (its window, pixel size, scale and largest side) through
+/// `set`: the cell of every pixel that [`render_slice`] would colour.
+pub fn rasterize(set: &PatchSet<'_>, plane: Plane, options: &SliceOptions) -> Result<SliceRaster, SliceError> {
+    set.validate()?;
+    check_raster_options(options)?;
+    if set.len() >= SliceRaster::NONE as usize / PATCH_CELLS {
+        return Err(SliceError::BadOption(format!(
+            "{} patches are too many for a raster of cell indices",
+            set.len()
+        )));
+    }
+    let position = effective_position(set, plane)?;
+    let cut_list = cuts(set, plane.axis, position);
+    if cut_list.is_empty() {
+        return Err(SliceError::Empty);
+    }
+    let (raster, _) = raster_of(set, plane.axis, &cut_list, options)?;
+    let mut cells = vec![SliceRaster::NONE; raster.width * raster.height];
+    for_each_cell(set, plane.axis, &cut_list, &raster, |patch, cell, _, (x0, x1, j0, j1), _| {
+        let id = (patch * PATCH_CELLS + cell) as u32;
+        for j in j0..j1 {
+            cells[j * raster.width + x0..j * raster.width + x1].fill(id);
+        }
+    });
+    Ok(SliceRaster {
+        width: raster.width,
+        height: raster.height,
+        origin: [raster.u0, raster.v0],
+        pixel_size: raster.h,
+        position,
+        cells,
+    })
+}
+// ==================== slice raster: end
+
+// ==================== plot frame: begin
+/// The values at the two ends of the colour map: the fixed range, or the smallest and the
+/// largest value drawn (symmetric about zero for the diverging map; a range of non-zero width
+/// around a constant field; 0 to 1 without data).
+pub(crate) fn color_limits(range: ColorRange, colormap: Colormap, data_range: Option<(f64, f64)>) -> (f64, f64) {
+    match range {
+        ColorRange::Fixed { min, max } => (min, max),
+        ColorRange::Auto => match data_range {
+            None => (0.0, 1.0),
+            Some((min, max)) => {
+                let (mut lo, mut hi) = if colormap == Colormap::Diverging {
+                    let m = min.abs().max(max.abs());
+                    (-m, m)
+                } else {
+                    (min, max)
+                };
+                if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
+                    // A constant field: centre it in a range of non-zero width.
+                    let d = if lo == 0.0 { 1.0 } else { lo.abs() * 0.5 };
+                    lo -= d;
+                    hi += d;
+                }
+                (lo, hi)
+            }
+        },
+    }
+}
+
+/// Where a plot and its decorations go on the canvas: the title above the plot, the colour
+/// bar with its tick labels to the right and a line with the smallest and the largest value
+/// below. [`render_slice`] and the plots of slice data files (`slice_data`) share it.
+pub(crate) struct Frame {
+    fs: usize,
+    line_h: usize,
+    margin: usize,
+    plot_w: usize,
+    plot_h: usize,
+    bar_h: usize,
+    ticks: Vec<f64>,
+    labels: Vec<String>,
+    bar_gap: usize,
+    bar_w: usize,
+    tick_len: usize,
+    footer: Option<String>,
+    colorbar: bool,
+    decorated: bool,
+    /// The upper left corner of the plot on the canvas.
+    pub(crate) plot_x: usize,
+    pub(crate) plot_y: usize,
+    /// The size of the canvas.
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+impl Frame {
+    /// The layout around a plot of `plot_w` by `plot_h` pixels coloured from `lo` to `hi`.
+    /// `text_scale` is the size of a font pixel in image pixels; `None` follows the size of
+    /// the plot (1 to 4).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        plot_w: usize,
+        plot_h: usize,
+        (lo, hi): (f64, f64),
+        colorbar: bool,
+        title: Option<&str>,
+        data_range: Option<(f64, f64)>,
+        non_finite: usize,
+        text_scale: Option<usize>,
+    ) -> Self {
+        let decorated = colorbar || title.is_some();
+        let fs = match text_scale {
+            Some(scale) => scale.max(1),
+            None => ((plot_w.max(plot_h) as f64 / 360.0).round() as usize).clamp(1, 4),
+        };
+        let line_h = text_height(fs);
+        let margin = if decorated { 6 * fs } else { 0 };
+        let title_h = if title.is_some() { line_h + 4 * fs } else { 0 };
+        let bar_h = if colorbar { plot_h.max(64 * fs) } else { plot_h };
+        let (ticks, step) = nice_ticks(lo, hi, (bar_h / (3 * line_h)).clamp(2, 8));
+        let labels = tick_labels(&ticks, step);
+        let bar_gap = 8 * fs;
+        let bar_w = 12 * fs;
+        let tick_len = 3 * fs;
+        let label_w = labels.iter().map(|l| text_width(l, fs)).max().unwrap_or(0);
+        let right_w = if colorbar {
+            bar_gap + bar_w + tick_len + 3 * fs + label_w
+        } else {
+            0
+        };
+        let footer = if colorbar {
+            let mut text = match data_range {
+                Some((min, max)) => format!("min {}  max {}", format_value(min), format_value(max)),
+                None => "no data".to_string(),
+            };
+            if non_finite > 0 {
+                text.push_str(&format!("  non-finite cells {non_finite}"));
+            }
+            Some(text)
+        } else {
+            None
+        };
+        let footer_h = if footer.is_some() { line_h + 4 * fs } else { 0 };
+        let plot_x = margin;
+        let plot_y = margin + title_h;
+        let mut width = plot_x + plot_w + right_w + margin;
+        for text in [title, footer.as_deref()].into_iter().flatten() {
+            width = width.max(2 * margin + text_width(text, fs));
+        }
+        let height = plot_y + bar_h + footer_h + margin;
+        Self {
+            fs,
+            line_h,
+            margin,
+            plot_w,
+            plot_h,
+            bar_h,
+            ticks,
+            labels,
+            bar_gap,
+            bar_w,
+            tick_len,
+            footer,
+            colorbar,
+            decorated,
+            plot_x,
+            plot_y,
+            width,
+            height,
+        }
+    }
+
+    /// Draws the frame of the plot, the title, the colour bar and the line below it.
+    pub(crate) fn decorate(&self, canvas: &mut Canvas, (lo, hi): (f64, f64), colormap: Colormap, title: Option<&str>) {
+        let (fs, plot_x, plot_y) = (self.fs, self.plot_x, self.plot_y);
+        let inv = 1.0 / (hi - lo);
+        if self.decorated {
+            canvas.frame(plot_x - 1, plot_y - 1, self.plot_w + 2, self.plot_h + 2, COLOR_INK);
+        }
+        if let Some(title) = title {
+            canvas.text(self.margin, self.margin, title, fs, COLOR_INK);
+        }
+        if self.colorbar {
+            let (bar_h, bar_w) = (self.bar_h, self.bar_w);
+            let bar_x = plot_x + self.plot_w + self.bar_gap;
+            for y in 0..bar_h {
+                let t = 1.0 - (y as f64 + 0.5) / bar_h as f64;
+                canvas.fill_rect(bar_x, plot_y + y, bar_w, 1, colormap.color(t));
+            }
+            canvas.frame(bar_x - 1, plot_y - 1, bar_w + 2, bar_h + 2, COLOR_INK);
+            for (tick, label) in self.ticks.iter().zip(&self.labels) {
+                let t = ((tick - lo) * inv).clamp(0.0, 1.0);
+                let y = plot_y + ((1.0 - t) * (bar_h - 1) as f64).round() as usize;
+                canvas.fill_rect(bar_x + bar_w, y, self.tick_len, 1, COLOR_INK);
+                let text_y = (y + 1).saturating_sub(self.line_h.div_ceil(2));
+                canvas.text(bar_x + bar_w + self.tick_len + 3 * fs, text_y, label, fs, COLOR_INK);
+            }
+            if let Some(text) = &self.footer {
+                canvas.text(self.margin, plot_y + bar_h + 4 * fs, text, fs, COLOR_INK);
+            }
+        }
+    }
+
+    /// Where the colour bar is, if there is one.
+    pub(crate) fn colorbar_rect(&self) -> Option<PlotRect> {
+        self.colorbar.then_some(PlotRect {
+            x: (self.plot_x + self.plot_w + self.bar_gap) as u32,
+            y: self.plot_y as u32,
+            width: self.bar_w as u32,
+            height: self.bar_h as u32,
+        })
+    }
+}
+// ==================== plot frame: end
+
 /// The options the raster of a plot is made from.
 fn check_raster_options(options: &SliceOptions) -> Result<(), SliceError> {
     if options.scale == 0 {
@@ -712,79 +949,22 @@ pub fn render_slice(
     );
     let data_range = (cells > 0).then_some((data_min, data_max));
 
-    let (lo, hi) = match options.range {
-        ColorRange::Fixed { min, max } => (min, max),
-        ColorRange::Auto => match data_range {
-            None => (0.0, 1.0),
-            Some((min, max)) => {
-                let (mut lo, mut hi) = if options.colormap == Colormap::Diverging {
-                    let m = min.abs().max(max.abs());
-                    (-m, m)
-                } else {
-                    (min, max)
-                };
-                if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
-                    // A constant field: centre it in a range of non-zero width.
-                    let d = if lo == 0.0 { 1.0 } else { lo.abs() * 0.5 };
-                    lo -= d;
-                    hi += d;
-                }
-                (lo, hi)
-            }
-        },
-    };
+    let (lo, hi) = color_limits(options.range, options.colormap, data_range);
 
     // Layout of the decorations around the plot.
-    let decorated = options.colorbar || options.title.is_some();
-    let fs = ((raster.width.max(raster.height) as f64 / 360.0).round() as usize).clamp(1, 4);
-    let line_h = text_height(fs);
-    let margin = if decorated { 6 * fs } else { 0 };
-    let title_h = if options.title.is_some() {
-        line_h + 4 * fs
-    } else {
-        0
-    };
-    let bar_h = if options.colorbar {
-        raster.height.max(64 * fs)
-    } else {
-        raster.height
-    };
-    let (ticks, step) = nice_ticks(lo, hi, (bar_h / (3 * line_h)).clamp(2, 8));
-    let labels = tick_labels(&ticks, step);
-    let bar_gap = 8 * fs;
-    let bar_w = 12 * fs;
-    let tick_len = 3 * fs;
-    let label_w = labels.iter().map(|l| text_width(l, fs)).max().unwrap_or(0);
-    let right_w = if options.colorbar {
-        bar_gap + bar_w + tick_len + 3 * fs + label_w
-    } else {
-        0
-    };
-    let footer = if options.colorbar {
-        let mut text = match data_range {
-            Some((min, max)) => format!("min {}  max {}", format_value(min), format_value(max)),
-            None => "no data".to_string(),
-        };
-        if non_finite > 0 {
-            text.push_str(&format!("  non-finite cells {non_finite}"));
-        }
-        Some(text)
-    } else {
-        None
-    };
-    let footer_h = if footer.is_some() { line_h + 4 * fs } else { 0 };
-    let plot_x = margin;
-    let plot_y = margin + title_h;
-    let mut width = plot_x + raster.width + right_w + margin;
-    for text in [options.title.as_deref(), footer.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        width = width.max(2 * margin + text_width(text, fs));
-    }
-    let height = plot_y + bar_h + footer_h + margin;
+    let frame = Frame::new(
+        raster.width,
+        raster.height,
+        (lo, hi),
+        options.colorbar,
+        options.title.as_deref(),
+        data_range,
+        non_finite,
+        None,
+    );
+    let (plot_x, plot_y) = (frame.plot_x, frame.plot_y);
 
-    let mut canvas = Canvas::new(width, height, COLOR_CANVAS);
+    let mut canvas = Canvas::new(frame.width, frame.height, COLOR_CANVAS);
     canvas.fill_rect(plot_x, plot_y, raster.width, raster.height, COLOR_EMPTY);
 
     // Second pass: the cells.
@@ -869,42 +1049,7 @@ pub fn render_slice(
         }
     }
 
-    if decorated {
-        canvas.frame(
-            plot_x - 1,
-            plot_y - 1,
-            raster.width + 2,
-            raster.height + 2,
-            COLOR_INK,
-        );
-    }
-    if let Some(title) = &options.title {
-        canvas.text(margin, margin, title, fs, COLOR_INK);
-    }
-    if options.colorbar {
-        let bar_x = plot_x + raster.width + bar_gap;
-        for y in 0..bar_h {
-            let t = 1.0 - (y as f64 + 0.5) / bar_h as f64;
-            canvas.fill_rect(bar_x, plot_y + y, bar_w, 1, options.colormap.color(t));
-        }
-        canvas.frame(bar_x - 1, plot_y - 1, bar_w + 2, bar_h + 2, COLOR_INK);
-        for (tick, label) in ticks.iter().zip(&labels) {
-            let t = ((tick - lo) * inv).clamp(0.0, 1.0);
-            let y = plot_y + ((1.0 - t) * (bar_h - 1) as f64).round() as usize;
-            canvas.fill_rect(bar_x + bar_w, y, tick_len, 1, COLOR_INK);
-            let text_y = (y + 1).saturating_sub(line_h.div_ceil(2));
-            canvas.text(
-                bar_x + bar_w + tick_len + 3 * fs,
-                text_y,
-                label,
-                fs,
-                COLOR_INK,
-            );
-        }
-        if let Some(text) = &footer {
-            canvas.text(margin, plot_y + bar_h + 4 * fs, text, fs, COLOR_INK);
-        }
-    }
+    frame.decorate(&mut canvas, (lo, hi), options.colormap, options.title.as_deref());
 
     Ok(SliceImage {
         width: canvas.width as u32,
@@ -916,12 +1061,7 @@ pub fn render_slice(
             width: raster.width as u32,
             height: raster.height as u32,
         },
-        colorbar: options.colorbar.then_some(PlotRect {
-            x: (plot_x + raster.width + bar_gap) as u32,
-            y: plot_y as u32,
-            width: bar_w as u32,
-            height: bar_h as u32,
-        }),
+        colorbar: frame.colorbar_rect(),
         extent: [
             extent[0],
             extent[0] + raster.width as f64 * h,

@@ -85,6 +85,9 @@ pub const RUNTIME_KEYS: &[RuntimeKey] = &[
     key("output.slice", "the whole list of PNG slices"),
     key("output.slice[]", "one PNG slice"),
     key("output.slice[].*", "any key of one PNG slice"),
+    key("output.slice_data", "the whole list of slice data files"),
+    key("output.slice_data[]", "one slice data file"),
+    key("output.slice_data[].*", "any key of one slice data file"),
     key(
         "checkpoint.interval",
         "steps between checkpoints, 0 for only at the end",
@@ -186,8 +189,17 @@ const LOCK_EXEMPT: &[&str] = &["boundary.*.layer", "boundary.*.layer.*"];
 /// Tables whose variant is selected by a `type` key.
 const TAGGED_TABLES: &[&str] = &["boundary.*", "rotating[].shape"];
 
-/// Array of tables that is replaced as a whole when any part of it changes.
-const SLICE_LIST: &str = "output.slice";
+/// Arrays of tables that are replaced as a whole when any part of them changes.
+const WHOLE_LISTS: &[&str] = &["output.slice", "output.slice_data"];
+
+/// The list of [`WHOLE_LISTS`] that the key `stripped` (a key without its indices) lies in.
+fn whole_list_of(stripped: &str) -> Option<&'static str> {
+    WHOLE_LISTS.iter().copied().find(|list| {
+        stripped
+            .strip_prefix(list)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('['))
+    })
+}
 
 /// `output.slice[3].name` becomes `output.slice[].name`.
 fn strip_indices(key: &str) -> String {
@@ -671,22 +683,25 @@ impl Config {
         }
 
         let mut tree = self.to_value()?;
-        let mut slices_changed = false;
+        let mut lists_changed: Vec<&str> = Vec::new();
         let apply_error = |message: String| ConfigError::Key {
             key: String::new(),
             line: None,
             message,
         };
         for change in &diff.applied {
-            if strip_indices(&change.key).starts_with(SLICE_LIST) {
-                slices_changed = true;
-            } else {
-                set_path(&mut tree, &change.key, change.new.clone()).map_err(apply_error)?;
+            match whole_list_of(&strip_indices(&change.key)) {
+                Some(list) => {
+                    if !lists_changed.contains(&list) {
+                        lists_changed.push(list);
+                    }
+                }
+                None => set_path(&mut tree, &change.key, change.new.clone()).map_err(apply_error)?,
             }
         }
-        if slices_changed {
-            let slices = get_path(&new_tree, SLICE_LIST).cloned();
-            set_path(&mut tree, SLICE_LIST, slices).map_err(apply_error)?;
+        for list in lists_changed {
+            let tables = get_path(&new_tree, list).cloned();
+            set_path(&mut tree, list, tables).map_err(apply_error)?;
         }
         Ok((Config::from_value(tree)?, diff))
     }
@@ -889,6 +904,13 @@ mod tests {
         assert!(is_runtime_key("output.slice"));
         assert!(is_runtime_key("output.slice[2]"));
         assert!(is_runtime_key("output.slice[2].position"));
+        assert!(is_runtime_key("output.slice_data"));
+        assert!(is_runtime_key("output.slice_data[0]"));
+        assert!(is_runtime_key("output.slice_data[0].fields"));
+        assert_eq!(whole_list_of("output.slice[].name"), Some("output.slice"));
+        assert_eq!(whole_list_of("output.slice_data[].interval"), Some("output.slice_data"));
+        assert_eq!(whole_list_of("output.slice_data"), Some("output.slice_data"));
+        assert_eq!(whole_list_of("output.surface.interval"), None);
         assert!(is_runtime_key("boundary.zmax.velocity"));
         assert!(is_runtime_key("rotating[0].omega"));
         assert!(is_runtime_key("amr.sensors.vorticity"));

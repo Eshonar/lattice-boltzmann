@@ -369,12 +369,22 @@ fn derived_fields_and_slices(variant: &str) {
     let text = variant_text(&output, variant, 20)
         .replace(
             "fields = [\"density\", \"velocity\", \"pressure\", \"temperature\", \"vorticity\"]",
-            "fields = [\"density\", \"velocity\", \"vorticity\", \"vorticity_magnitude\", \"q_criterion\", \"eddy_viscosity\", \"sensor\", \"level\", \"flags\"]\ncompress = false",
+            "fields = [\"density\", \"velocity\", \"vorticity\", \"vorticity_magnitude\", \"q_criterion\", \"eddy_viscosity\", \"sensor\", \"schlieren\", \"level\", \"flags\"]\ncompress = false",
         )
         .replace(
             "[checkpoint]",
             "[[output.slice]]\nname = \"vort\"\nplane = \"z\"\nposition = 0.04\nfield = \"vorticity_magnitude\"\ninterval = 10\n[[output.slice]]\nname = \"temp\"\nplane = \"y\"\nposition = 0.04\nfield = \"temperature\"\ninterval = 20\n[checkpoint]",
         );
+    // the numerical schlieren picture (spec 16.9)
+    let text = text.replace(
+        "[checkpoint]",
+        "[[output.slice]]\nname = \"schl\"\nplane = \"z\"\nposition = 0.04\nfield = \"schlieren\"\ncolormap = \"grey\"\ninterval = 10\n[checkpoint]",
+    );
+    // the values of the same plane as a data file (spec 16.10)
+    let text = text.replace(
+        "[checkpoint]",
+        "[[output.slice_data]]\nname = \"mid\"\nplane = \"z\"\nposition = 0.04\nfields = [\"velocity\", \"pressure\", \"density\", \"vorticity_z\", \"eddy_viscosity\", \"schlieren\"]\ninterval = 10\n[checkpoint]",
+    );
     std::fs::write(&path, text).unwrap();
     let mut lines = Vec::new();
     let outcome = run(&path, run_options(Owner::Cpu), &mut |l| {
@@ -383,11 +393,20 @@ fn derived_fields_and_slices(variant: &str) {
     })
     .expect("run");
     assert_eq!(outcome.last_step, 20);
+    assert_eq!(lines.iter().filter(|l| l.starts_with("slice data of step")).count(), 2, "a line for each of the steps 10 and 20");
+    assert!(output.join("slice_data").join("mid_00000010.vti").exists());
+    let data = lbm_io::read_slice_data(&output.join("slice_data").join("mid_00000020.vti")).expect("slice data file");
+    assert_eq!((data.step, data.plane.position), (Some(20), 0.04));
+    assert!(data.time.is_some_and(|t| t > 0.0));
+    let names: Vec<&str> = data.arrays.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["velocity", "pressure", "density", "vorticity_z", "eddy_viscosity", "schlieren"]);
+    assert_eq!(data.array("velocity").expect("velocity").components, 3);
+    assert_eq!(data.level.len(), data.width * data.height);
     let slices: Vec<String> = std::fs::read_dir(output.join("slices"))
         .expect("slice directory")
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    for name in ["vort_00000010.png", "vort_00000020.png", "temp_00000020.png", "vort_latest.png"] {
+    for name in ["vort_00000010.png", "vort_00000020.png", "temp_00000020.png", "vort_latest.png", "schl_00000020.png"] {
         assert!(slices.iter().any(|s| s == name), "{name} in {slices:?}");
     }
     let vtu = std::fs::read_dir(output.join("vtk"))
@@ -396,7 +415,7 @@ fn derived_fields_and_slices(variant: &str) {
         .find(|p| p.to_string_lossy().contains("15"))
         .expect("volume file of step 15");
     let head = String::from_utf8_lossy(&std::fs::read(&vtu).unwrap()[..20000.min(std::fs::metadata(&vtu).unwrap().len() as usize)]).into_owned();
-    for name in ["vorticity", "vorticity_magnitude", "q_criterion", "eddy_viscosity", "sensor", "mach"] {
+    for name in ["vorticity", "vorticity_magnitude", "q_criterion", "eddy_viscosity", "sensor", "schlieren", "mach"] {
         assert!(head.contains(&format!("Name=\"{name}\"")), "{name} in the volume file");
     }
     // flags are left out and said so once
@@ -408,6 +427,27 @@ fn derived_fields_and_slices(variant: &str) {
     let slice = &Config::load(&path).unwrap().output.slice[0];
     let image = sim.render_slice(slice, &Config::load(&path).unwrap()).expect("slice");
     assert!(image.width > 0 && image.height > 0);
+    // the density changes in this flow: the schlieren picture has a range above zero
+    let config = Config::load(&path).unwrap();
+    let schlieren = config.output.slice.iter().find(|s| s.name == "schl").expect("the schlieren slice");
+    let image = sim.render_slice(schlieren, &config).expect("schlieren slice");
+    let (low, high) = image.range;
+    assert!(low >= 0.0 && high > low && high.is_finite(), "{variant}: schlieren from {low} to {high} 1/m");
+    println!("{variant}: schlieren from {low:e} to {high:e} 1/m");
+    // the data file of step 20 holds the values the slices of its plane draw at that step
+    for (name, field) in [("pressure", lbm_io::config::Field::Pressure), ("schlieren", lbm_io::config::Field::Schlieren)] {
+        let mut drawn = slice.clone();
+        drawn.field = field;
+        let image = sim.render_slice(&drawn, &config).expect("slice of a stored field");
+        assert_eq!((data.width as u32, data.height as u32), (image.plot.width, image.plot.height), "{variant} {name}");
+        let stored: Vec<f64> = data.scalar(name).expect("stored field").iter().filter(|v| v.is_finite()).map(|&v| f64::from(v)).collect();
+        assert_eq!(stored.len(), image.cells, "{variant} {name}: a value for every fluid cell of the plane");
+        let (min, max) = stored.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+        let (lo, hi) = image.data_range.expect("values");
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * lo.abs().max(hi.abs());
+        assert!(near(min, lo) && near(max, hi), "{variant} {name}: stored {min:e} to {max:e}, drawn {lo:e} to {hi:e}");
+    }
+    println!("{variant}: the slice data file of step 20 holds the values of the slices of its plane");
     println!("{variant}: derived fields in the volume file, slices drawn");
 }
 

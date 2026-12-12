@@ -1048,6 +1048,18 @@ impl Config {
             }
         }
 
+        let mut names = BTreeSet::new();
+        for (i, d) in self.output.slice_data.iter().enumerate() {
+            let key = format!("output.slice_data[{i}]");
+            self.check_one_slice_data(issues, &key, d, domain_ok);
+            if is_file_safe(&d.name) && !names.insert(d.name.as_str()) {
+                issues.add(
+                    format!("{key}.name"),
+                    format!("the name `{}` is used by more than one slice data file", d.name),
+                );
+            }
+        }
+
         issues.count("checkpoint.interval", self.checkpoint.interval);
         if self.checkpoint.keep == 0 {
             issues.add(
@@ -1119,6 +1131,55 @@ impl Config {
             issues.add(
                 format!("{key}.grid"),
                 "wireframe and grid are two ways to draw the cells: choose one",
+            );
+        }
+    }
+
+    /// The checks on one slice data file; `key` is the path of its table.
+    fn check_one_slice_data(&self, issues: &mut Issues, key: &str, d: &SliceDataConfig, domain_ok: bool) {
+        if !is_file_safe(&d.name) {
+            issues.add(format!("{key}.name"), FILE_SAFE_RULE);
+        }
+        if d.fields.is_empty() {
+            issues.add(format!("{key}.fields"), "needs at least one field");
+        }
+        let mut seen = BTreeSet::new();
+        for field in &d.fields {
+            if !seen.insert(*field) {
+                issues.add(
+                    format!("{key}.fields"),
+                    format!("`{}` is listed more than once", field.name()),
+                );
+            }
+        }
+        let axis = d.plane.index();
+        if issues.finite(&format!("{key}.position"), d.position)
+            && domain_ok
+            && !(self.domain.min[axis]..=self.domain.max[axis]).contains(&d.position)
+        {
+            issues.add(
+                format!("{key}.position"),
+                format!(
+                    "{} is outside the domain, which spans {} to {} along {}",
+                    d.position,
+                    self.domain.min[axis],
+                    self.domain.max[axis],
+                    d.plane.name()
+                ),
+            );
+        }
+        issues.count(&format!("{key}.interval"), d.interval);
+        if let Some(size) = d.pixel_size {
+            issues.positive(&format!("{key}.pixel_size"), size);
+        }
+        if let Some(w) = d.window
+            && !(w.iter().all(|v| v.is_finite()) && w[0] < w[1] && w[2] < w[3])
+        {
+            issues.add(
+                format!("{key}.window"),
+                format!(
+                    "must be [u_min, u_max, v_min, v_max] with u_min < u_max and v_min < v_max (got {w:?})"
+                ),
             );
         }
     }
