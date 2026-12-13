@@ -16,8 +16,9 @@
 //! | checkpoint section | type | content |
 //! | --- | --- | --- |
 //! | `pool/patches` | `u64` | `[level, Morton key, role]` of every patch of the patch list (role 0 real, 1 ghost, 2 covered) |
-//! | `pool/f` | `u64` | the raw slots of F of those patches, `[27][64]` each (AA: the layout of each level's parity, from the header) |
-//! | `pool/a`, `pool/e`, `pool/r` | `f64`, `i64`, `u32` | A, E, the remainders |
+//! | `pool/f` | `u64` | the raw slots of F of the stored patches, `[27][64]` each (AA: the layout of each level's parity, from the header) |
+//! | `pool/a`, `pool/e`, `pool/r` | `f64`, `i64`, `u32` | A, E, the remainders of the stored patches |
+//! | `pool/f.pack`, `pool/a.pack`, ... | `u8` | in place of the four above with `checkpoint.compress`: their `lbm-pack` streams (`pool_pack`, `amr_pool.md` 14.54, C-D85) |
 //! | `pool/thresholds` | `f64` | the thresholds of the last regrid (refine, coarsen, acoustic); empty before the first |
 //! | `pool/open/<buffer>` | `f64`, `i64` | the open boundaries' integrals and counters; only non-empty buffers |
 // ==================== compressible pool walls: begin (amr_pool.md 14.26)
@@ -25,8 +26,12 @@
 // ==================== compressible pool walls: end
 //! | `config.toml` | text | the configuration in effect |
 //!
-//! The raw slots are written per patch position, so the swapped AA layout of an odd step
-//! comes back whatever slots the rebuilt tree gives the patches (spec 18.7, P-D6). Every
+//! The stored patches are those of the patch list but the ghosts (content version 2,
+//! `amr_pool.md` 14.54, C-D84): the step writes a ghost before it reads it, and the restore
+//! leaves the ghost slots as fresh fields hold them. Files of content version 1 (every
+//! patch's rows, raw) are read as well. The raw slots are written per patch position, so the
+//! swapped AA layout of an odd step comes back whatever slots the rebuilt tree gives the
+//! patches (spec 18.7, P-D6). Every
 //! section is in the order of the patch list or the tables, whatever devices wrote it, so a
 //! file of several devices continues on one and the other way round (14.32, C-D42).
 
@@ -65,6 +70,7 @@ use serde_json::json;
 
 use super::fields::{LevelFields, cell_fields, schlieren, velocity_gradient};
 use super::command::CompCommands;
+use super::pool_pack::{self, FSink, FSource, WordSink, WordSource};
 use super::pool_place::{self as place, LevelLoad, Room};
 use super::{
     CompCase, CompSample, ENERGY_FRAC, Outputs, describe_gas, kernel_faces, kernel_layers,
@@ -86,8 +92,21 @@ use lbm_pool::comp_wall::{CompWallExec, CompWallPartExec};
 /// refuses those.
 const WRITER: &str = "lbm-sim-comp-pool";
 
-/// Version of the checkpoint sections of the module documentation.
-pub const POOL_CONTENT_VERSION: u64 = 1;
+/// Version of the checkpoint sections of the module documentation: 2 stores the rows of
+/// every patch but the ghosts (`amr_pool.md` 14.54, C-D84).
+pub const POOL_CONTENT_VERSION: u64 = 2;
+
+/// The oldest content version the restore reads: 1 stores the rows of every patch.
+const POOL_CONTENT_OLDEST: u64 = 1;
+
+/// Whether a checkpoint of content version 2 stores the rows of a patch of `role` on a level
+/// at `parity` (`amr_pool.md` 14.54, C-D84): all but the ghosts of a level at parity 0. A
+/// level at parity 1 holds values of its real cells in the slots of their neighbours, the
+/// ghosts too (14.16); between steps of level 0 that is only level 0 (C-D16), which has no
+/// ghosts.
+fn stores_row(role: u8, parity: u8) -> bool {
+    role != GHOST || parity != 0
+}
 
 /// Cells per patch edge.
 const PATCH_N: i64 = 4;
@@ -4501,8 +4520,20 @@ impl CompPoolRun {
 
     /// Writes the present state through `store` (spec 18.7; the sections of every device
     /// joined, 14.32 C-D42; after an odd step the owners take what their peers hold of their
-    /// patches first, [`CompPoolRun::settle`]).
+    /// patches first, [`CompPoolRun::settle`]): the rows of every patch but the ghosts
+    /// (14.54, C-D84), compressed with `checkpoint.compress` (C-D85).
     pub fn write_checkpoint(&mut self, store: &CheckpointStore, config: &Config, diverged: bool) -> Result<CheckpointInfo, SimError> {
+        self.write_checkpoint_as(store, config, diverged, false)
+    }
+
+    /// The checkpoint as content version 1 wrote it (the rows of every patch, raw), for the
+    /// tests of the reader of such files.
+    #[doc(hidden)]
+    pub fn write_checkpoint_v1(&mut self, store: &CheckpointStore, config: &Config) -> Result<CheckpointInfo, SimError> {
+        self.write_checkpoint_as(store, config, false, true)
+    }
+
+    fn write_checkpoint_as(&mut self, store: &CheckpointStore, config: &Config, diverged: bool, v1: bool) -> Result<CheckpointInfo, SimError> {
         self.settle()?;
         let snapshot = self.open_snapshot()?;
         // ==================== compressible pool walls: begin (amr_pool.md 14.26)
@@ -4514,33 +4545,48 @@ impl CompPoolRun {
         for k in 0..n {
             patches.extend([u64::from(layout.level[k]), layout.key[k], u64::from(layout.role[k])]);
         }
-        let mut writer = store.begin(self.step, self.time(), self.meta(&config.case.name, diverged))?;
+        // ==================== checkpoint rows: begin (amr_pool.md 14.54, C-D84, C-D85)
+        // the rows of every patch but the ghosts of the levels at parity 0 (content version 1:
+        // of every patch, raw)
+        let parities = self.parities();
+        let stored: Vec<usize> = (0..n).filter(|&k| v1 || stores_row(layout.role[k], parities.get(usize::from(layout.level[k])).copied().unwrap_or(0))).collect();
+        let packed = config.checkpoint.compress && !v1;
+        let mut meta = self.meta(&config.case.name, diverged);
+        meta["content"] = json!(if v1 { 1 } else { POOL_CONTENT_VERSION });
+        meta["compression"] = json!(if packed { "lbm-pack" } else { "none" });
+        let mut writer = store.begin(self.step, self.time(), meta)?;
         writer.write("pool/patches", &patches)?;
         drop(patches);
         // every section in list order, a piece of the list at a time from the patches' owners
         // (14.39, C-D53: no host copy of the fields)
-        let all: Vec<usize> = (0..n).collect();
-        let cells = (n * PATCH_CELLS) as u64;
+        let cells = (stored.len() * PATCH_CELLS) as u64;
         {
-            let mut s = writer.begin("pool/f", Dtype::U64, cells * Q as u64)?;
-            self.pieces(Read::rows(&[CompRows::F(0)]), &all, &mut |p| Ok(s.write(&p.host.f[0][..p.n * Q * PATCH_CELLS])?))?;
+            let nbr = packed.then(|| {
+                let level = stored.iter().map(|&k| layout.level[k]).collect();
+                let key = stored.iter().map(|&k| layout.key[k]).collect();
+                (pool_pack::BackNeighbours::new(level, key), self.int_arithmetic())
+            });
+            let mut s = FSink::open(&mut writer, "pool/f", stored.len(), nbr)?;
+            self.pieces(Read::rows(&[CompRows::F(0)]), &stored, &mut |p| s.write(&p.host.f[0][..p.n * Q * PATCH_CELLS]))?;
             s.finish()?;
         }
         {
-            let mut s = writer.begin("pool/a", Dtype::F64, cells)?;
-            self.pieces(Read::rows(&[CompRows::A]), &all, &mut |p| Ok(s.write(&p.host.comp.a[..p.n * PATCH_CELLS])?))?;
+            let mut s = WordSink::open(&mut writer, "pool/a", Dtype::F64, cells, packed)?;
+            self.pieces(Read::rows(&[CompRows::A]), &stored, &mut |p| s.write(bytemuck::cast_slice(&p.host.comp.a[..p.n * PATCH_CELLS])))?;
             s.finish()?;
         }
         {
-            let mut s = writer.begin("pool/e", Dtype::I64, cells)?;
-            self.pieces(Read::rows(&[CompRows::E]), &all, &mut |p| Ok(s.write(&p.host.comp.e[..p.n * PATCH_CELLS])?))?;
+            let mut s = WordSink::open(&mut writer, "pool/e", Dtype::I64, cells, packed)?;
+            self.pieces(Read::rows(&[CompRows::E]), &stored, &mut |p| s.write(bytemuck::cast_slice(&p.host.comp.e[..p.n * PATCH_CELLS])))?;
             s.finish()?;
         }
         {
-            let mut s = writer.begin("pool/r", Dtype::U32, cells)?;
-            self.pieces(Read::rows(&[CompRows::R]), &all, &mut |p| Ok(s.write(&p.host.comp.r[..p.n * PATCH_CELLS])?))?;
+            let mut s = WordSink::open(&mut writer, "pool/r", Dtype::U32, cells, packed)?;
+            self.pieces(Read::rows(&[CompRows::R]), &stored, &mut |p| s.write(bytemuck::cast_slice(&p.host.comp.r[..p.n * PATCH_CELLS])))?;
             s.finish()?;
         }
+        drop(stored);
+        // ==================== checkpoint rows: end
         let t: Vec<f64> = self.previous.map(|t| vec![t.refine, t.coarsen, t.acoustic]).unwrap_or_default();
         writer.write("pool/thresholds", &t)?;
         // ==================== compressible pool walls: begin (amr_pool.md 14.26)
@@ -4585,9 +4631,10 @@ impl CompPoolRun {
         };
         let mut reader = CheckpointReader::open(path)?;
         let meta = reader.meta().clone();
-        if meta["writer"] != WRITER || meta["content"] != POOL_CONTENT_VERSION {
+        let version = meta["content"].as_u64().unwrap_or(0);
+        if meta["writer"] != WRITER || !(POOL_CONTENT_OLDEST..=POOL_CONTENT_VERSION).contains(&version) {
             return Err(mismatch(format!(
-                "written by `{}` with content version {}, this build reads {WRITER} version {POOL_CONTENT_VERSION}",
+                "written by `{}` with content version {}, this build reads {WRITER} versions {POOL_CONTENT_OLDEST} to {POOL_CONTENT_VERSION}",
                 meta["writer"], meta["content"]
             )));
         }
@@ -4624,12 +4671,21 @@ impl CompPoolRun {
             return Err(mismatch(format!("`pool/patches` holds {} values", patches.len())));
         }
         let n = patches.len() / 3;
+        // ==================== checkpoint rows: begin (amr_pool.md 14.54, C-D84, C-D85)
+        // the rows the file stores: of every patch (content version 1) or all but the ghosts,
+        // raw or compressed
+        let kept = |level: u8, role: u8| version == 1 || stores_row(role, parities.get(usize::from(level)).copied().unwrap_or(0));
+        let stored_count = (0..n).filter(|&k| kept(patches[3 * k] as u8, patches[3 * k + 2] as u8)).count();
         for (name, per) in [("pool/f", Q * PATCH_CELLS), ("pool/a", PATCH_CELLS), ("pool/e", PATCH_CELLS), ("pool/r", PATCH_CELLS)] {
+            if reader.has_section(&pool_pack::packed_name(name)) {
+                continue;
+            }
             let count = reader.section(name)?.count;
-            if count != (n * per) as u64 {
-                return Err(mismatch(format!("`{name}` holds {count} values, not those of {n} patches")));
+            if count != (stored_count * per) as u64 {
+                return Err(mismatch(format!("`{name}` holds {count} values, not those of {stored_count} patches")));
             }
         }
+        // ==================== checkpoint rows: end
         let t: Vec<f64> = reader.read_vec("pool/thresholds")?;
         // ==================== compressible pool walls: begin (amr_pool.md 14.26)
         let wall_state = match self.setup.walls {
@@ -4747,14 +4803,21 @@ impl CompPoolRun {
         if order.contains(&usize::MAX) {
             return Err(mismatch("it holds a patch twice".into()));
         }
+        // ==================== checkpoint rows: begin (amr_pool.md 14.54, C-D84)
+        // the list positions of the stored rows in the order of the file; the ghost slots keep
+        // the values of fresh fields (F 0, A 0, E none, r 0), which the step writes before it
+        // reads them
+        let order: Vec<usize> = order.into_iter().filter(|&k| kept(layout.level[k], layout.role[k])).collect();
+        let cells = (order.len() * PATCH_CELLS) as u64;
+        // ==================== checkpoint rows: end
         // every section in the order of the file, a piece at a time
         let int = self.int_arithmetic();
         let mut outside = 0u64;
         {
-            let mut s = reader.stream("pool/f")?;
+            let mut s = FSource::open(&mut reader, "pool/f", order.len()).map_err(|e| mismatch(e.to_string()))?;
             fill_pieces(&mut raws, &layout, &order, &[CompRows::F(0)], &mut |piece, host| {
                 let f = &mut host.f[0][..piece.len() * Q * PATCH_CELLS];
-                s.read(f)?;
+                s.fill(f)?;
                 if int {
                     // the values written into F between steps (fixedpoint.md 9, spec 17.10)
                     for (j, &k) in piece.iter().enumerate() {
@@ -4778,23 +4841,23 @@ impl CompPoolRun {
             )));
         }
         {
-            let mut s = reader.stream("pool/a")?;
+            let mut s = WordSource::open(&mut reader, "pool/a", Dtype::F64, cells).map_err(|e| mismatch(e.to_string()))?;
             fill_pieces(&mut raws, &layout, &order, &[CompRows::A], &mut |piece, host| {
-                Ok(s.read(&mut host.comp.a[..piece.len() * PATCH_CELLS])?)
+                s.fill(bytemuck::cast_slice_mut(&mut host.comp.a[..piece.len() * PATCH_CELLS]))
             })?;
             s.finish()?;
         }
         {
-            let mut s = reader.stream("pool/e")?;
+            let mut s = WordSource::open(&mut reader, "pool/e", Dtype::I64, cells).map_err(|e| mismatch(e.to_string()))?;
             fill_pieces(&mut raws, &layout, &order, &[CompRows::E], &mut |piece, host| {
-                Ok(s.read(&mut host.comp.e[..piece.len() * PATCH_CELLS])?)
+                s.fill(bytemuck::cast_slice_mut(&mut host.comp.e[..piece.len() * PATCH_CELLS]))
             })?;
             s.finish()?;
         }
         {
-            let mut s = reader.stream("pool/r")?;
+            let mut s = WordSource::open(&mut reader, "pool/r", Dtype::U32, cells).map_err(|e| mismatch(e.to_string()))?;
             fill_pieces(&mut raws, &layout, &order, &[CompRows::R], &mut |piece, host| {
-                Ok(s.read(&mut host.comp.r[..piece.len() * PATCH_CELLS])?)
+                s.fill(bytemuck::cast_slice_mut(&mut host.comp.r[..piece.len() * PATCH_CELLS]))
             })?;
             s.finish()?;
         }

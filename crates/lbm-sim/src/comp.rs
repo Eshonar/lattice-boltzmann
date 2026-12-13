@@ -57,6 +57,7 @@ pub mod command;
 pub mod fields;
 pub mod initial;
 pub mod pool;
+mod pool_pack;
 mod pool_place;
 // ==================== compressible pool walls: begin (amr_pool.md 14.26)
 mod pool_wall;
@@ -1863,6 +1864,12 @@ fn start_control(config_path: &Path, options: &RunOptions, log: &mut dyn FnMut(S
     Ok(control)
 }
 
+/// The size of a checkpoint and the time it took since `since`, for the run log
+/// (`amr_pool.md` 14.54).
+fn written_in(info: &CheckpointInfo, since: Instant) -> String {
+    format!(", {:.2} GiB in {:.1} s", info.bytes as f64 / (1u64 << 30) as f64, since.elapsed().as_secs_f64())
+}
+
 /// The time loop of a compressible case: history, face counters, volume files, slices,
 /// checkpoints, the stops of `control`, and the final checkpoint.
 fn drive<C: CompCase>(
@@ -1974,11 +1981,12 @@ fn drive<C: CompCase>(
                     log("the compressible run reads the run limits and output intervals of the new configuration; the values of faces and of the fluid stay as they were".to_string());
                 }
                 Action::Checkpoint(request) => {
+                    let since = Instant::now();
                     let written = sim
                         .write_checkpoint(&store, control.config(), false)
                         .map_err(|e| e.to_string());
                     if let Ok(info) = &written {
-                        log(format!("checkpoint on request: {}", info.path.display()));
+                        log(format!("checkpoint on request: {}{}", info.path.display(), written_in(info, since)));
                     }
                     control.complete_checkpoint(request, written);
                 }
@@ -2138,8 +2146,9 @@ fn drive<C: CompCase>(
         }
         // ==================== slice data: end
         if due(step, config.checkpoint.interval) {
+            let since = Instant::now();
             let info = sim.write_checkpoint(&store, config, false)?;
-            log(format!("checkpoint: {}", info.path.display()));
+            log(format!("checkpoint: {}{}", info.path.display(), written_in(&info, since)));
             control.checkpoint_written(&info);
         }
         if due(step, sample_interval) {
@@ -2173,15 +2182,17 @@ fn drive<C: CompCase>(
     let last_step = sim.step_count();
     let overall = cells * (last_step - first_step) as f64 / wall_seconds.max(1e-9) / 1e6;
     let config = control.config().clone();
+    let since = Instant::now();
     let finalised = control
         .finalise(&progress(&sim, overall), |_reason| {
             sim.write_checkpoint(&store, &config, diverged)
         })
         .map_err(|e| SimError::Finalise(e.to_string()))?;
     log(format!(
-        "final checkpoint: {} (step {})",
+        "final checkpoint: {} (step {}){}",
         finalised.checkpoint.path.display(),
-        finalised.checkpoint.step
+        finalised.checkpoint.step,
+        written_in(&finalised.checkpoint, since)
     ));
     Ok(CompOutcome {
         finalised,

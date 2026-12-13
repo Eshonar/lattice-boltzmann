@@ -585,6 +585,93 @@ fn a_large_section_is_streamed_both_ways() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A section of open length takes what an encoder writes into it through `io::Write`,
+/// and a decoder reads it back through `io::Read`; the end is checked like any section.
+#[test]
+fn a_section_of_open_length_takes_a_stream() {
+    use std::io::{Read, Write};
+    let dir = scratch("chk_stream");
+    let path = dir.join("stream.chk");
+    let data: Vec<u8> = noise(11, 40_000).iter().map(|v| (*v >> 13) as u8).collect();
+    let mut writer = CheckpointWriter::create(&path, 3, 0.5, meta()).unwrap();
+    writer.write("before", &[1u32, 2, 3]).unwrap();
+    {
+        let mut section = writer.begin_stream("packed", Dtype::U8).unwrap();
+        assert_eq!(section.remaining(), u64::MAX);
+        for piece in data.chunks(7_777) {
+            section.write_all(piece).unwrap();
+        }
+        assert_eq!(section.written(), data.len() as u64);
+        section.finish().unwrap();
+    }
+    // An open section of 8-byte elements, written in pieces that split elements.
+    let words: Vec<u64> = noise(12, 999);
+    {
+        let mut section = writer.begin_stream("words", Dtype::U64).unwrap();
+        let bytes: &[u8] = bytemuck::cast_slice(&words);
+        for piece in bytes.chunks(13) {
+            section.write_all(piece).unwrap();
+        }
+        section.finish().unwrap();
+    }
+    writer.write("after", &[4.5f64]).unwrap();
+    writer.finish().unwrap();
+
+    let mut reader = CheckpointReader::open(&path).unwrap();
+    let info = reader.section("packed").unwrap().clone();
+    assert_eq!(
+        (info.dtype, info.count, info.bytes),
+        (Dtype::U8, 40_000, 40_000)
+    );
+    assert_eq!(reader.section("words").unwrap().count, 999);
+    let mut back = Vec::new();
+    reader
+        .stream("packed")
+        .unwrap()
+        .read_to_end(&mut back)
+        .unwrap();
+    assert_eq!(back, data);
+    assert_eq!(reader.read_vec::<u64>("words").unwrap(), words);
+    assert_eq!(reader.read_vec::<u32>("before").unwrap(), vec![1, 2, 3]);
+    assert_eq!(reader.read_vec::<f64>("after").unwrap(), vec![4.5]);
+    reader.verify().unwrap();
+    drop(reader);
+
+    // A damaged byte shows at the end of the stream.
+    let offset = CheckpointReader::open(&path)
+        .unwrap()
+        .section("packed")
+        .unwrap()
+        .offset;
+    flip(&path, offset + 20_000);
+    let mut reader = CheckpointReader::open(&path).unwrap();
+    let err = reader
+        .stream("packed")
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("checksum mismatch"), "{err}");
+    drop(reader);
+
+    // A stream that ends inside an element cannot be finished, and the file cannot either.
+    let path = dir.join("partial.chk");
+    let mut writer = CheckpointWriter::create(&path, 3, 0.5, meta()).unwrap();
+    let mut section = writer.begin_stream("words", Dtype::U64).unwrap();
+    section.write_all(&[0u8; 12]).unwrap();
+    assert!(matches!(
+        section.finish(),
+        Err(CheckpointError::PartialElement {
+            written: 12,
+            size: 8,
+            ..
+        })
+    ));
+    assert!(writer.finish().is_err());
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_reader_does_not_block_the_next_checkpoint() {
     // On Windows a file that is open cannot be replaced or deleted by default; the

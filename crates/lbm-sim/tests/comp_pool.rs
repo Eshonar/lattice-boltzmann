@@ -345,6 +345,31 @@ fn p4_a_run_continued_from_a_checkpoint_at_an_odd_step_is_the_run_in_one_piece()
     assert_eq!(resumed.counters().unwrap(), straight.counters().unwrap(), "face counters");
     println!("checkpoint at step 13 (odd), continued to step 30: the same mesh {want_mesh:?} and bits");
 
+    // the same state written raw (`checkpoint.compress = false`) and as content version 1
+    // wrote it (the rows of every patch, the ghosts too, raw): the same continuation from
+    // each, and the compressed file without ghosts is the smallest (amr_pool.md 14.54)
+    let mut raw_config = config.clone();
+    raw_config.checkpoint.compress = false;
+    let raw = first
+        .write_checkpoint(&CheckpointStore::new(dir.join("chk_raw")), &raw_config, false)
+        .expect("raw checkpoint");
+    let v1 = first
+        .write_checkpoint_v1(&CheckpointStore::new(dir.join("chk_v1")), &config)
+        .expect("checkpoint of content version 1");
+    assert!(info.bytes < raw.bytes && raw.bytes < v1.bytes, "bytes: packed {}, raw {}, version 1 {}", info.bytes, raw.bytes, v1.bytes);
+    for (what, file) in [("raw", &raw.path), ("version 1", &v1.path)] {
+        let mut resumed = CompPoolRun::new(&config, Owner::Cpu, Some(2)).expect("pool");
+        resumed.restore(file).expect("restore");
+        advance(&mut resumed, &config, 17, &mut regrids);
+        let got = resumed.patch_states().unwrap();
+        let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!((got.len(), differ), (want.len(), 0), "patches differing after the continuation from the {what} file");
+    }
+    println!(
+        "packed {} bytes, raw without ghosts {}, version 1 {}: the same continuation from each",
+        info.bytes, raw.bytes, v1.bytes
+    );
+
     if gpu_present() {
         let mut moved = CompPoolRun::new(&config, Owner::Gpu, None).expect("GPU pool");
         moved.restore(&info.path).expect("restore on the GPU");

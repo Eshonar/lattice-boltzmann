@@ -1343,6 +1343,10 @@ pub struct CheckpointConfig {
     pub interval: u64,
     /// Number of most recent checkpoints kept on disk, at least 1.
     pub keep: u32,
+    /// Whether the multi-level compressible run compresses the rows of its checkpoints
+    /// (`lbm-pack`, `amr_pool.md` 14.54); the other runs write them raw. Files of either kind
+    /// are read whatever this says.
+    pub compress: bool,
 }
 
 impl Default for CheckpointConfig {
@@ -1350,6 +1354,7 @@ impl Default for CheckpointConfig {
         Self {
             interval: 0,
             keep: 2,
+            compress: true,
         }
     }
 }

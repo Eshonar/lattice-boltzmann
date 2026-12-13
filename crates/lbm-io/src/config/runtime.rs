@@ -93,6 +93,10 @@ pub const RUNTIME_KEYS: &[RuntimeKey] = &[
         "steps between checkpoints, 0 for only at the end",
     ),
     key("checkpoint.keep", "number of checkpoints kept on disk"),
+    key(
+        "checkpoint.compress",
+        "whether checkpoints of the multi-level compressible run are compressed",
+    ),
     key("amr.max_cells", "cell budget, used from the next regrid"),
     key(
         "amr.memory_gb",

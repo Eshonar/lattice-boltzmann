@@ -50,7 +50,7 @@ TCP 제어 서버, 중지 처리. 두 크레이트는 격자, 커널, 시간 루
 | `output.vtk.interval`, `.fields`, `.compress`, `.solid_cells`, `.precision` | 체적 파일의 주기, 필드, 압축, 고체 셀 포함 여부, 실수 배열의 정밀도 |
 | `output.surface.interval`, `.fields`, `.compress` | 벽 표면 파일의 주기, 필드, 압축 |
 | `output.slice`, `output.slice[i]`, `output.slice[i].*` | PNG 단면 목록 전체, 단면 하나, 단면의 키 하나 |
-| `checkpoint.interval`, `checkpoint.keep` | 체크포인트 주기와 보관 개수 |
+| `checkpoint.interval`, `checkpoint.keep`, `checkpoint.compress` | 체크포인트 주기, 보관 개수, 다단계 압축성 실행의 압축 (`amr_pool.md` 14.54) |
 | `amr.max_cells`, `amr.memory_gb`, `amr.quality`, `amr.buffer_width` | 다음 재격자화부터 쓰인다 |
 | `amr.regrid_interval` | 레벨별 재격자화 주기 배열. l번째 값이 레벨 l의 주기이고 단위는 그 레벨의 스텝이다 |
 | `amr.sensors.*` | 세분화 센서의 가중치 |
@@ -304,7 +304,7 @@ TOML이다. 주석을 단 예제가 `cases/cavity3d.toml`과 `cases/flatplate.to
 | `[output.vtk]` | `interval`, `fields`, `compress`, `solid_cells`, `precision` (2.4절) |
 | `[output.surface]` | `interval`, `fields`, `compress` |
 | `[[output.slice]]` | 1.8절 |
-| `[checkpoint]` | `interval`, `keep` |
+| `[checkpoint]` | `interval`, `keep`, `compress` (기본 `true`, 다단계 압축성 실행만) |
 | `[control]` | `tcp`, `port`(기본 47800, 0이면 시스템이 고른다), `poll_file` |
 | `[run]` | `max_steps`, `max_time`, `max_wall_hours`, `steady_tolerance`(2.4절), `stop`, `restart` |
 | `[devices]` | `cpu_threads`(0이면 논리 코어 전부), `gpus`, `[devices.balance]` |

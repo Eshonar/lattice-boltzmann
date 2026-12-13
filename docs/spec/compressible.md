@@ -1941,6 +1941,9 @@ E − ρ|u|²/2 > 0인 셀마다 E에서 다시 쓰인다. 쓰이는 곳은 E가
 
 - 헤더 `writer` = `lbm-sim-comp-pool` (단일 레벨 체크포인트와 서로 거절), 16.7의 비트 검사에 max_level과
   상자 patch 수를 더한다.
+- 지금의 구역은 `crates/lbm-sim/src/comp/pool.rs`의 모듈 문서에 있다 (`pool/patches`는 모든 patch의 [레벨, 키,
+  역할]). 2026-12-13부터 행 구역은 ghost가 아닌 patch만 담고 (내용 판 2, `amr_pool.md` 14.54 C-D84),
+  `checkpoint.compress`이면 `lbm-pack`으로 압축한 `pool/f.pack` 등이다 (C-D85). 판 1의 파일도 읽는다.
 - **결정 P-D6 (이어가기).** 잎에서 트리를 다시 만들고(`Forest::from_leaves`, `derive`) 실제 patch의 F를 짝 0
   배치로, A, E, r을 넣은 뒤 `restrict_all`로 덮인 셀을 만든다. 모든 레벨이 짝 0에서 다시 시작한다. 이유: 덮인 셀은
   자식에서, ghost는 다음 `Prolong`이 다시 만들고, AA의 짝과 홀, 슬롯 번호는 실제 셀의 비트를 바꾸지 않는다

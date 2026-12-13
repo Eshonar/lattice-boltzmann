@@ -29,3 +29,6 @@ lbm-init = { path = "../lbm-init" }
 # ==================== compressible: end
 # the band of wall nodes in parallel (amr_pool.md 14.36): `comp/pool_wall.rs`
 rayon = "1"
+# the compressed sections of pool checkpoints (amr_pool.md 14.54, C-D85): `comp/pool_pack.rs`
+lbm-pack = { path = "../lbm-pack" }
+bytemuck = "1.25"

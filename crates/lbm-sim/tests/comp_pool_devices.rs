@@ -690,6 +690,17 @@ fn same_files(one: &Path, several: &Path, what: &str) {
     }
 }
 
+/// The compressed row sections of the checkpoint files `one` and `several` are the same bytes.
+fn same_packed(one: &Path, several: &Path, what: &str) {
+    use lbm_io::CheckpointReader;
+    let a = CheckpointReader::open(one).expect("the file of one device");
+    let b = CheckpointReader::open(several).expect("the file of several devices");
+    for name in ["pool/f.pack", "pool/a.pack", "pool/e.pack", "pool/r.pack"] {
+        let (x, y) = (a.section(name).expect("packed section"), b.section(name).expect("packed section"));
+        assert_eq!((x.bytes, x.crc32), (y.bytes, y.crc32), "{what}: `{name}` differs");
+    }
+}
+
 /// `steps` steps of `config` on one device and on `devices`, a checkpoint of both after every
 /// step: the same files.
 fn files_against_one(config: &Config, dir: &Path, devices: &[PoolDevice], shares: &[f64], steps: u64, what: &str) {
@@ -699,9 +710,15 @@ fn files_against_one(config: &Config, dir: &Path, devices: &[PoolDevice], shares
     for step in 1..=steps {
         advance(&mut one, config, 1, &mut scratch);
         advance(&mut several, config, 1, &mut scratch);
-        let a = one.write_checkpoint(&CheckpointStore::new(dir.join("one")), config, false).expect("checkpoint of one device");
-        let b = several.write_checkpoint(&CheckpointStore::new(dir.join("several")), config, false).expect("checkpoint of several devices");
+        // the rows of every patch, raw (content version 1), so that the ghosts are compared too
+        let a = one.write_checkpoint_v1(&CheckpointStore::new(dir.join("one")), config).expect("checkpoint of one device");
+        let b = several.write_checkpoint_v1(&CheckpointStore::new(dir.join("several")), config).expect("checkpoint of several devices");
         same_files(&a.path, &b.path, &format!("{what}, step {step}"));
+        // and the files the run writes (no ghost rows, compressed, amr_pool.md 14.54): the
+        // same coded rows
+        let a = one.write_checkpoint(&CheckpointStore::new(dir.join("one_packed")), config, false).expect("checkpoint of one device");
+        let b = several.write_checkpoint(&CheckpointStore::new(dir.join("several_packed")), config, false).expect("checkpoint of several devices");
+        same_packed(&a.path, &b.path, &format!("{what}, step {step}"));
     }
     println!(
         "  {what}: {steps} checkpoints of {} devices (shares {shares:.3?}, {} regrids, {} moved the cuts) hold what those of one device hold",
