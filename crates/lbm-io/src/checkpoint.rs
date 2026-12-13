@@ -26,6 +26,12 @@
 //! A checkpoint is written under `<name>.tmp`, flushed to the device and renamed, so a
 //! crash while writing leaves the previous checkpoint intact. Section data passes
 //! through in chunks: writing and reading need no second copy of a buffer.
+//!
+//! A section is declared with its element count ([`CheckpointWriter::begin`]) or, for data
+//! whose length is known only at its end (a compressed stream), without one
+//! ([`CheckpointWriter::begin_stream`]); its entry is the same either way. A
+//! [`SectionWriter`] is an [`io::Write`] and a [`SectionReader`] an [`io::Read`], so that an
+//! encoder can write into a section and a decoder read from one.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -211,6 +217,14 @@ pub enum CheckpointError {
         expected: u64,
         written: u64,
     },
+    #[error(
+        "section `{name}` received {written} bytes, which is not a whole number of {size}-byte elements"
+    )]
+    PartialElement {
+        name: String,
+        written: u64,
+        size: u64,
+    },
     #[error("the simulated time {0} is not a finite number")]
     BadTime(f64),
     #[error("cannot encode the header: {0}")]
@@ -373,6 +387,25 @@ impl CheckpointWriter {
         dtype: Dtype,
         count: u64,
     ) -> Result<SectionWriter<'_>, CheckpointError> {
+        self.open_section(name, dtype, Some(count))
+    }
+
+    /// Starts a section whose length is what it receives before it is finished (a whole
+    /// number of elements), for data whose length is known only at its end.
+    pub fn begin_stream(
+        &mut self,
+        name: &str,
+        dtype: Dtype,
+    ) -> Result<SectionWriter<'_>, CheckpointError> {
+        self.open_section(name, dtype, None)
+    }
+
+    fn open_section(
+        &mut self,
+        name: &str,
+        dtype: Dtype,
+        count: Option<u64>,
+    ) -> Result<SectionWriter<'_>, CheckpointError> {
         self.check_poisoned()?;
         if !valid_name(name) {
             return Err(CheckpointError::BadName(name.to_string()));
@@ -390,15 +423,17 @@ impl CheckpointWriter {
             .write_all(&padding)
             .map_err(io_error(&self.path))?;
         self.position = offset;
+        let declared = count.map(|count| count * dtype.size());
         Ok(SectionWriter {
             info: SectionInfo {
                 name: name.to_string(),
                 dtype,
-                count,
+                count: count.unwrap_or(0),
                 offset,
-                bytes: count * dtype.size(),
+                bytes: declared.unwrap_or(0),
                 crc32: 0,
             },
+            declared,
             hasher: crc32fast::Hasher::new(),
             written: 0,
             finished: false,
@@ -481,6 +516,8 @@ fn preamble(capacity: u32, header_len: u64, header_crc: u32, file_len: u64) -> [
 pub struct SectionWriter<'a> {
     writer: &'a mut CheckpointWriter,
     info: SectionInfo,
+    /// The byte length declared at the start; `None` for a section of open length.
+    declared: Option<u64>,
     hasher: crc32fast::Hasher,
     written: u64,
     finished: bool,
@@ -489,10 +526,12 @@ pub struct SectionWriter<'a> {
 impl SectionWriter<'_> {
     /// Appends raw bytes.
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CheckpointError> {
-        if self.written + bytes.len() as u64 > self.info.bytes {
+        if let Some(declared) = self.declared
+            && self.written + bytes.len() as u64 > declared
+        {
             return Err(CheckpointError::SectionSize {
                 name: self.info.name.clone(),
-                expected: self.info.bytes,
+                expected: declared,
                 written: self.written + bytes.len() as u64,
             });
         }
@@ -520,16 +559,35 @@ impl SectionWriter<'_> {
         self.write_bytes(bytemuck::cast_slice(data))
     }
 
-    /// Bytes still expected.
+    /// Bytes still expected; `u64::MAX` for a section of open length.
     pub fn remaining(&self) -> u64 {
-        self.info.bytes - self.written
+        self.declared
+            .map_or(u64::MAX, |declared| declared - self.written)
+    }
+
+    /// Bytes received so far.
+    pub fn written(&self) -> u64 {
+        self.written
     }
 
     /// Closes the section after all of its data has been written.
     pub fn finish(mut self) -> Result<(), CheckpointError> {
-        if self.written != self.info.bytes {
+        match self.declared {
             // Dropping `self` poisons the checkpoint with the same error.
-            return Err(self.size_error());
+            Some(declared) if self.written != declared => return Err(self.size_error()),
+            Some(_) => {}
+            None => {
+                let size = self.info.dtype.size();
+                if !self.written.is_multiple_of(size) {
+                    return Err(CheckpointError::PartialElement {
+                        name: self.info.name.clone(),
+                        written: self.written,
+                        size,
+                    });
+                }
+                self.info.bytes = self.written;
+                self.info.count = self.written / size;
+            }
         }
         self.finished = true;
         self.info.crc32 = self.hasher.clone().finalize();
@@ -541,16 +599,30 @@ impl SectionWriter<'_> {
     fn size_error(&self) -> CheckpointError {
         CheckpointError::SectionSize {
             name: self.info.name.clone(),
-            expected: self.info.bytes,
+            expected: self.declared.unwrap_or(self.written),
             written: self.written,
         }
+    }
+}
+
+/// An encoder writes into a section; the errors of the container arrive as
+/// [`io::ErrorKind::Other`] with the [`CheckpointError`] inside.
+impl Write for SectionWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_bytes(bytes).map_err(io::Error::other)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
 impl Drop for SectionWriter<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.writer.poisoned = Some((self.info.name.clone(), self.info.bytes, self.written));
+            let expected = self.declared.unwrap_or(self.written);
+            self.writer.poisoned = Some((self.info.name.clone(), expected, self.written));
         }
     }
 }
@@ -873,6 +945,10 @@ impl SectionReader<'_> {
 
     /// Checks the checksum after the whole section has been read.
     pub fn finish(self) -> Result<(), CheckpointError> {
+        self.check()
+    }
+
+    fn check(&self) -> Result<(), CheckpointError> {
         if self.remaining != 0 {
             return Err(CheckpointError::LengthMismatch {
                 name: self.info.name.clone(),
@@ -880,15 +956,34 @@ impl SectionReader<'_> {
                 requested: self.info.bytes - self.remaining,
             });
         }
-        let actual = self.hasher.finalize();
+        let actual = self.hasher.clone().finalize();
         if actual != self.info.crc32 {
             return Err(CheckpointError::Checksum {
-                name: self.info.name,
+                name: self.info.name.clone(),
                 expected: self.info.crc32,
                 actual,
             });
         }
         Ok(())
+    }
+}
+
+/// A decoder reads from a section: the bytes of the section and then the end, where the
+/// checksum is checked (a mismatch is an [`io::ErrorKind::InvalidData`] error with the
+/// [`CheckpointError`] inside). Reading past the end gives the end again;
+/// [`SectionReader::finish`] stays the way to close the section.
+impl Read for SectionReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = (self.remaining.min(out.len() as u64)) as usize;
+        if n == 0 {
+            if !out.is_empty() {
+                self.check()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            }
+            return Ok(0);
+        }
+        self.read_chunk(&mut out[..n]).map_err(io::Error::other)?;
+        Ok(n)
     }
 }
 

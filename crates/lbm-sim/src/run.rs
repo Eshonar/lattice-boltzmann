@@ -427,6 +427,7 @@ pub fn run(
     let mut interval_start = (Instant::now(), first_step);
     let mut mlups = 0.0;
     let mut steady = false;
+    let mut slice_data_reported = false;
     let mut diverged = false;
     let mut gpu_memory = sim.gpu_memory_bytes()?;
     let progress = |sim: &Simulation, mlups: f64, gpu_memory: u64| Progress {
@@ -517,6 +518,10 @@ pub fn run(
             });
         if due(step, config.output.vtk.interval) {
             writer.volume(&mut sim, config, log)?;
+        }
+        if !config.output.slice_data.is_empty() && !slice_data_reported {
+            log("output.slice_data: only the compressible run writes slice data files; none are written".to_string());
+            slice_data_reported = true;
         }
         for slice in &config.output.slice {
             if due(step, slice.interval) {

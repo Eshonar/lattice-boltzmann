@@ -33,22 +33,24 @@ use crate::thermo::{ENERGY_NONE, rho_pow};
 /// Fractional bits of every integer of this path (`fixedpoint.md` section 1, S = W = 60).
 pub const BITS: u32 = 60;
 
-/// Range-record bits (`fixedpoint.md` section 9 and spec 17.5). The first five have the
+/// Range-record bits (spec 17.5; R5 as `fixedpoint.md` section 9). The first five have the
 /// numbers of the isothermal integer kernel.
 pub mod range {
-    /// R1: `|drho| > 5/8`.
+    /// R1: `drho` outside `-15/16 ..= 5/8` (spec 17.5).
     pub const DENSITY: u8 = 1;
     /// R2: a component of the collision velocity above 3/4 or of the stored velocity above
-    /// 13/16 (`docs/spec/force.md` 2.4).
+    /// 13/16 (`docs/spec/force.md` 2.4), or of the momentum above the density.
     pub const VELOCITY: u8 = 2;
-    /// R3: a non-equilibrium second moment above 1/4, before or after blending.
+    /// R3: a non-equilibrium second moment above `min(1/4, 2 rho / 3)`, before or after
+    /// blending.
     pub const STRESS: u8 = 4;
     /// R4: a coefficient of the cell outside its bound (viscosity, bulk stress, source,
-    /// blend factor, body force) or not finite.
+    /// blend factor, body force) or not finite; a source above `min(1/4, 2 rho / 3)`.
     pub const VISCOSITY: u8 = 8;
     /// R5: a stored value above the limit of its direction.
     pub const STORED: u8 = 16;
-    /// R6: the temperature ratio not in `(0, 2]` or not finite.
+    /// R6: the temperature ratio not in `(0, 2]`, the entropy variable above 3, or one of them
+    /// not finite.
     pub const THERMAL: u8 = 32;
 }
 
@@ -81,6 +83,33 @@ pub fn mul(a: i64, b: i64) -> i64 {
     p as i64
 }
 
+/// `v / rho` from the quarter inverse `1 / (4 rho)` of [`density`]: a product with two bits
+/// less in the shift. `1 / rho` itself leaves the unit format (below 8) at `rho = 1 / 8`; its
+/// quarter holds down to `rho = 1 / 32`, twice below the `1 / 16` that R1 lets through (spec
+/// 17.5).
+pub fn over_rho(v: i64, qinv: i64) -> i64 {
+    let shift = BITS - INV_SHIFT;
+    let p = (i128::from(v) * i128::from(qinv) + (1i128 << (shift - 1))) >> shift;
+    if p != i128::from(p as i64) {
+        raise_overflow();
+    }
+    p as i64
+}
+
+/// The inverse density is carried as `1 / (2^INV_SHIFT rho)`.
+pub const INV_SHIFT: u32 = 2;
+
+/// The bound of a non-equilibrium second moment and of a source of the cell (R3, R4; spec
+/// 17.5): 1/4, and `2 rho / 3` where that is less (`rho < 3/8`).
+pub fn second_limit(rho: i64, k: &IntConsts) -> u64 {
+    mul(rho, k.two_thirds).clamp(0, 1i64 << (BITS - 2)) as u64
+}
+
+/// R1 (spec 17.5): `-15/16 <= drho <= 5/8`, the density between 1/16 and 13/8.
+pub const R1_LOW: i64 = 15i64 << (BITS - 4);
+/// The upper side of R1.
+pub const R1_HIGH: i64 = 5i64 << (BITS - 3);
+
 /// Nearest of `v / 2`, ties to even.
 pub fn half(v: i64) -> i64 {
     (v >> 1) + (v & (v >> 1) & 1)
@@ -109,12 +138,13 @@ fn times(v: i64, n: i64) -> i64 {
 }
 
 /// Factors of the `1 / rho` series (`fixedpoint.md` 4.2).
-pub const SERIES_FACTORS: u32 = 7;
+pub const SERIES_FACTORS: u32 = 10;
 
-/// `(rho, 1 / rho)` of a density deviation, `fixedpoint.md` 4.2.
+/// `(rho, 1 / (4 rho))` of a density deviation: the series of `fixedpoint.md` 4.2 with every
+/// term quartered (its error `drho^1024` is `2^-95` at `drho = -15/16`).
 pub fn density(drho: i64, k: &IntConsts) -> (i64, i64) {
     let rho = add(k.one, drho);
-    let mut x = sub(k.one, drho);
+    let mut x = half(half(sub(k.one, drho)));
     let mut p = mul(drho, drho);
     x = add(x, mul(x, p));
     for _ in 0..SERIES_FACTORS - 2 {
@@ -250,12 +280,19 @@ pub fn mass_and_momentum(df: &[i64; Q]) -> (i64, [i64; 3]) {
 /// The stored velocity `W = j / rho`, the collision velocity `U = kick(W)` (force.md 2.4) and
 /// the range bits R1, R2 of `fixedpoint.md` section 9: `U` within 3/4, `W` within 13/16 (the
 /// bound 0.81 of force.md 2.4 rounded up to a binary fraction). Without a force `U = W`.
-fn velocity(m0: i64, j: &[i64; 3], inv_rho: i64, f: &IntForce) -> ([i64; 3], [i64; 3], u8) {
-    let w = [0, 1, 2].map(|a| mul(j[a], inv_rho));
+fn velocity(m0: i64, j: &[i64; 3], qinv: i64, f: &IntForce) -> ([i64; 3], [i64; 3], u8) {
+    let w = [0, 1, 2].map(|a| over_rho(j[a], qinv));
     let u = if f.on { f.step.kick_fix(BITS, f.cp, f.cn, w) } else { w };
     let mut range = 0;
-    if m0.unsigned_abs() > 5u64 << (BITS - 3) {
+    if !(-R1_LOW..=R1_HIGH).contains(&m0) {
         range |= range::DENSITY;
+    }
+    // |j| <= rho on the values before the division: the quotient of a larger momentum may
+    // leave the format (1 / rho reaches 16, and R5 lets |j| up to 9/4) and come back inside R2
+    let rho = (1i64 << BITS).wrapping_add(m0);
+    let lim_j = if rho > 0 { rho as u64 } else { 0 };
+    if j.iter().any(|v| v.unsigned_abs() > lim_j) {
+        range |= range::VELOCITY;
     }
     if u.iter().any(|v| v.unsigned_abs() > 3u64 << (BITS - 2))
         || w.iter().any(|v| v.unsigned_abs() > 13u64 << (BITS - 4))
@@ -285,8 +322,8 @@ pub fn macros(
 ) -> IntMacro {
     let gamma = par.gamma;
     let (m0, j) = mass_and_momentum(df);
-    let (rho, inv_rho) = density(m0, k);
-    let (v, u, range_v) = velocity(m0, &j, inv_rho, force);
+    let (rho, qinv) = density(m0, k);
+    let (v, u, range_v) = velocity(m0, &j, qinv, force);
     let mut range = force.range | range_v;
     let ke = kinetic(rho, &v);
     let rho_f = to_f64(rho);
@@ -312,7 +349,7 @@ pub fn macros(
             (theta, a, e_new)
         }
     };
-    if !(theta > 0.0 && theta <= 2.0) {
+    if !(theta > 0.0 && theta <= 2.0 && a_new <= 3.0) {
         range |= range::THERMAL;
     }
     IntMacro {
@@ -439,7 +476,7 @@ pub struct IntCollided {
     /// The work of the body force in the units of `E`, `KE(U) - KE(W)` (force.md 2.3, F-D1);
     /// 0 without a force.
     pub work_e: i64,
-    /// Range bits R3 and R5 of this collision.
+    /// Range bits R3, R4 (a source above its bound) and R5 of this collision.
     pub range: u8,
 }
 
@@ -475,8 +512,8 @@ pub fn collide(
             }
         }
     }
-    let (rho, inv_rho) = density(m0, k);
-    let (w, u, _) = velocity(m0, &j, inv_rho, force);
+    let (rho, qinv) = density(m0, k);
+    let (w, u, _) = velocity(m0, &j, qinv, force);
     let rk = [0, 1, 2].map(|a| if force.on { mul(sub(u[a], w[a]), rho) } else { 0 });
     let work_e = if force.on { sub(kinetic(rho, &u), kinetic(rho, &w)) } else { 0 };
     let momentum = [0, 1, 2].map(|a| add(j[a], rk[a]));
@@ -490,7 +527,9 @@ pub fn collide(
         };
     }
     let mut range = 0u8;
-    let stress_limit = 1u64 << (BITS - 2);
+    // R3 and the bound of the source (spec 17.5): 1/4, and 2 rho / 3 below rho = 3/8, the
+    // ratio to the density that 1/4 is at rho = 3/8. The closure divides by rho twice in a row.
+    let stress_limit = second_limit(rho, k);
 
     // spec 3.2, 4.1: non-equilibrium part about the theta equilibrium,
     // rho theta / 3 = rho / 3 + rho (theta - 1) / 3 = (1 + drho) / 3 + e_theta
@@ -507,6 +546,9 @@ pub fn collide(
         range |= range::STRESS;
     }
     let src = c.source;
+    if src.iter().any(|v| v.unsigned_abs() > stress_limit) {
+        range |= range::VISCOSITY;
+    }
 
     // spec 5.1: finite-difference stress and blending
     if let Some(grad) = grad {
@@ -557,7 +599,7 @@ pub fn collide(
     let q = mul(nxz, c.omw1);
     let r = mul(nyz, c.omw1);
 
-    let f = closure_and_back(m0, momentum, [a2, b2, c2, p, q, r], &u, inv_rho, k);
+    let f = closure_and_back(m0, momentum, [a2, b2, c2, p, q, r], &u, qinv, k);
     for (q, &v) in f.iter().enumerate() {
         if v.unsigned_abs() > stored_limit(q) {
             range |= range::STORED;
@@ -574,7 +616,7 @@ fn closure_and_back(
     momentum: [i64; 3],
     second: [i64; 6],
     u: &[i64; 3],
-    inv_rho: i64,
+    qinv: i64,
     k: &IntConsts,
 ) -> [i64; Q] {
     let [a, b, c, p, q, r] = second;
@@ -591,21 +633,21 @@ fn closure_and_back(
     let (ab, ac, bc) = (mul(a, b), mul(a, c), mul(b, c));
     let (pp, qq, rr) = (mul(p, p), mul(q, q), mul(r, r));
     let (pq, pr, qr) = (mul(p, q), mul(p, r), mul(q, r));
-    let a2 = mul(
+    let a2 = over_rho(
         sub(add(add(ab, times(pp, 2)), mul(add(a, b), third)), dr9),
-        inv_rho,
+        qinv,
     );
-    let b2 = mul(
+    let b2 = over_rho(
         sub(add(add(ac, times(qq, 2)), mul(add(a, c), third)), dr9),
-        inv_rho,
+        qinv,
     );
-    let c2 = mul(
+    let c2 = over_rho(
         sub(add(add(bc, times(rr, 2)), mul(add(b, c), third)), dr9),
-        inv_rho,
+        qinv,
     );
-    let d1 = mul(add(add(mul(a, r), mul(r, third)), times(pq, 2)), inv_rho);
-    let d2 = mul(add(add(mul(b, q), mul(q, third)), times(pr, 2)), inv_rho);
-    let d3 = mul(add(add(mul(c, p), mul(p, third)), times(qr, 2)), inv_rho);
+    let d1 = over_rho(add(add(mul(a, r), mul(r, third)), times(pq, 2)), qinv);
+    let d2 = over_rho(add(add(mul(b, q), mul(q, third)), times(pr, 2)), qinv);
+    let d3 = over_rho(add(add(mul(c, p), mul(p, third)), times(qr, 2)), qinv);
     m[mi(2, 2, 0)] = a2;
     m[mi(2, 0, 2)] = b2;
     m[mi(0, 2, 2)] = c2;
@@ -620,11 +662,13 @@ fn closure_and_back(
             ),
             times(add(add(mul(r, d1), mul(q, d2)), mul(p, d3)), 4),
         );
-        mul(v, inv_rho)
+        over_rho(v, qinv)
     };
-    let inv_rho2 = mul(inv_rho, inv_rho);
-    let t2 = {
-        let v = add(
+    // The two terms over rho^2 of `fixedpoint.md` 5.6 (t2, t3) each grow as 2 / (27 rho^2)
+    // and cancel; their numerators are subtracted first and the difference, of the order of
+    // rho, is divided twice (spec 17.4): nothing larger than 1 / (9 rho) is formed.
+    let n2 = {
+        add(
             add(
                 add(
                     add(
@@ -639,11 +683,10 @@ fn closure_and_back(
                 mul(add(add(ab, bc), ac), k.two_thirds),
             ),
             mul(add(add(a, b), c), k.two_ninths),
-        );
-        mul(v, inv_rho2)
+        )
     };
-    let t3 = mul(mul(sub(m0, mul(m0, m0)), k.inv27), inv_rho2);
-    m[mi(2, 2, 2)] = add(sub(t1, t2), t3);
+    let n3 = mul(sub(m0, mul(m0, m0)), k.inv27);
+    m[mi(2, 2, 2)] = add(t1, over_rho(over_rho(sub(n3, n2), qinv), qinv));
 
     // 5.7: inverse transform, the closing line of each axis set from the momentum
     let mut f = m;

@@ -428,18 +428,53 @@ scale = 1
 max_side = 8192
 window = [2.5, 10.0, 0.0, 5.0]
 
-# PROPOSED fields for [[output.slice]] (they do not exist in lbm-io): "mach" (|u| / local
-# sound speed) and "schlieren" (|grad rho| / rho, numerical schlieren for the shock).
-# [[output.slice]]
-# name = "schlieren_wing"
-# plane = "z"
-# position = 0.0
-# field = "schlieren"
-# range = "auto"
-# colormap = "grey"
-# interval = 8
-# pixel_size = 0.0009765625
-# window = [-0.25, 1.75, -0.6, 0.6]
+# The values of the wing window at every level-0 step, to draw pictures and animations from
+# later with any colour map and range (user, 2026-12-12; docs/spec/compressible.md 16.10):
+# one ParaView image file per step, runs/rae2822_case10/slice_data/wing_<step>.vti, one pixel
+# per finest cell (1792 x 1280), the cell's values without interpolation. Drawn with
+#   lbm-slice png|gif --field <name> --case cases/rae2822_case10.toml <files>
+# which fills the section of the STL over the cells. The list is a runtime key.
+[[output.slice_data]]
+name = "wing"
+plane = "z"
+position = 0.0
+fields = ["velocity", "pressure", "density", "vorticity_z", "eddy_viscosity", "schlieren"]
+interval = 1
+pixel_size = 0.0009765625
+window = [-0.25, 1.5, -0.625, 0.625]
+
+# The numerical schlieren |grad rho| / rho in 1/m (compressible.md 16.9): the shock, the
+# boundary layers and the cores of the eddies.
+[[output.slice]]
+name = "schlieren_wing"
+plane = "z"
+position = 0.0
+field = "schlieren"            # 1/m
+range = "auto"
+colormap = "grey"
+grid = true
+interval = 8
+pixel_size = 0.0009765625
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+[[output.slice]]
+name = "schlieren_wing_nomesh"
+plane = "z"
+position = 0.0
+field = "schlieren"
+range = "auto"
+colormap = "grey"
+grid = false
+interval = 8
+pixel_size = 0.0009765625
+scale = 4
+max_side = 8192
+window = [-0.25, 1.5, -0.625, 0.625]
+
+# PROPOSED field for [[output.slice]] (it does not exist in lbm-io): "mach" (|u| / local
+# sound speed).
 
 # The wall surface for ParaView: C_p for the C_p(x/c) curve against cases/validation/
 # rae2822_ar138/case10_cp.dat, and the wall shear stress for C_f.

@@ -109,7 +109,8 @@ enum lbm_int_check {
 // The range record (fixedpoint.md section 9): bits OR-ed over the cells of all calls. A
 // nonzero record voids the step in which it was set and every step after it.
 enum lbm_range_flag {
-    LBM_RANGE_DENSITY = 1,   // R1: |drho| above 5/8
+    LBM_RANGE_DENSITY = 1,   // R1: |drho| above 5/8 (the compressible integer path:
+                             // drho outside -15/16 to 5/8, lbm/comp_int.h)
     LBM_RANGE_VELOCITY = 2,  // R2: a velocity component of a cell above 3/4 or of a wall
                              // above 1/4
     LBM_RANGE_STRESS = 4,    // R3: a non-equilibrium second moment above 1/4 (before and,

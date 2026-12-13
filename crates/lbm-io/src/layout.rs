@@ -8,6 +8,7 @@
 //!   vtk/<case>_wall_<step>.vtp     one file per surface output step
 //!   slices/<slice>_<step>.png      PNG slices
 //!   slices/<slice>_latest.png      the most recent image of each slice
+//!   slice_data/<name>_<step>.vti   the values of a cross-section, one file per output step
 //!   checkpoints/chk_<step>.chk     restart files
 //!   checkpoints/latest.json        names the newest checkpoint
 //!   control.json                   port and process id of the running solver
@@ -91,6 +92,16 @@ impl OutputLayout {
         self.slice_dir().join(format!("{name}_latest.png"))
     }
 
+    /// `<root>/slice_data`: made when the first file is written.
+    pub fn slice_data_dir(&self) -> PathBuf {
+        self.root.join("slice_data")
+    }
+
+    /// `<root>/slice_data/<name>_<step, eight digits>.vti`.
+    pub fn slice_data_path(&self, name: &str, step: u64) -> PathBuf {
+        self.slice_data_dir().join(format!("{name}_{step:08}.vti"))
+    }
+
     /// `<root>/checkpoints`.
     pub fn checkpoint_dir(&self) -> PathBuf {
         self.root.join("checkpoints")
@@ -140,6 +151,10 @@ mod tests {
         assert_eq!(
             layout.slice_latest_path("mid"),
             root.join("slices").join("mid_latest.png")
+        );
+        assert_eq!(
+            layout.slice_data_path("wing", 7),
+            root.join("slice_data").join("wing_00000007.vti")
         );
         assert_eq!(layout.checkpoint_dir(), root.join("checkpoints"));
         assert_eq!(layout.stop_file(), root.join("STOP"));

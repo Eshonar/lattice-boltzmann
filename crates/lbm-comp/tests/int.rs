@@ -5,7 +5,8 @@
 mod support;
 
 use lbm_comp::int::{
-    self, CellScalars, FaceScalars, IntConsts, IntForce, IntGrad, coefficients, fix, range, to_f64,
+    self, BITS, CellScalars, FaceScalars, IntConsts, IntForce, IntGrad, coefficients, fix, range,
+    to_f64,
 };
 use lbm_comp::{CellExtras, CompParams, ENERGY_NONE, ForceStep, collide_at, equilibrium, rho_pow};
 use lbm_core::{C, Q};
@@ -45,8 +46,28 @@ struct Case {
 /// a random non-equilibrium part, gradient, source, sensor viscosity and blend factor.
 fn random_case(rng: &mut Rng, par: &CompParams, scale: [f64; 4]) -> Case {
     let [drho_max, u_max, neq, grad_max] = scale;
+    random_case_in(rng, par, [-drho_max, drho_max], [u_max, neq, grad_max], false)
+}
+
+/// The share of the bound 1/4 that a second moment or a source may have at the density `rho`
+/// (spec 17.5: `2 rho / 3` below `rho = 3/8`).
+fn low_density_share(rho: f64) -> f64 {
+    (rho * (8.0 / 3.0)).clamp(0.0, 1.0)
+}
+
+/// As [`random_case`], the density deviation uniform in `drho`; with `relative` the
+/// non-equilibrium part shrinks with the density as the bound of R3 does.
+fn random_case_in(
+    rng: &mut Rng,
+    par: &CompParams,
+    drho: [f64; 2],
+    scale: [f64; 3],
+    relative: bool,
+) -> Case {
+    let [u_max, neq, grad_max] = scale;
     let lat = Lattice::<f64>::new();
-    let drho = drho_max * rng.next();
+    let drho = 0.5 * (drho[0] + drho[1]) + 0.5 * (drho[1] - drho[0]) * rng.next();
+    let neq = if relative { neq * low_density_share(1.0 + drho) } else { neq };
     let u = [0, 1, 2].map(|_| u_max * rng.next());
     let theta = 0.55 + 0.25 * rng.next();
     let eq = equilibrium(&lat, 1.0 + drho, &u, theta);
@@ -136,66 +157,13 @@ fn setups() -> Vec<(&'static str, CompParams)> {
 
 #[test]
 fn the_integer_collision_follows_the_fp64_collision() {
-    let k = IntConsts::new();
-    let lat = Lattice::<f64>::new();
     let mut rng = Rng(0x5eed_1234_abcd_0001);
     println!("integer collision against lbm_comp::collide, 2000 states per setup:");
     for (name, par) in setups() {
-        let mut worst = 0.0f64;
-        let mut worst_out = 0.0f64;
-        let mut flagged = 0;
-        for i in 0..2000 {
-            let c = random_case(&mut rng, &par, [0.3, 0.4, 0.05, 0.02]);
-            let use_grad = i % 4 != 0;
-            let mut s = c.scalars;
-            if !use_grad {
-                s.nu_t = 0.0;
-                s.trace = 0.0;
-            }
-            let s = &s;
-            let (coef, bits) = coefficients(&par, s, &k);
-            assert_eq!(bits, 0, "{name}: coefficients in range");
-            clear_overflow();
-            let out = int::collide(&c.df, &c.force, use_grad.then_some(&c.grad), &coef, &k);
-            assert!(!take_overflow(), "{name}: overflow");
-            if out.range != 0 {
-                flagged += 1;
-            }
-            // exact conservation
-            let (m0, j) = int::mass_and_momentum(&c.df);
-            let (m1, j1) = int::mass_and_momentum(&out.f);
-            assert_eq!(m0, m1, "{name}: mass");
-            // the momentum the force gives: rho (U - W), none without a force (force.md 2.4)
-            let rk = [0, 1, 2].map(|a| {
-                if c.force.on { int::mul(out.u[a] - out.w[a], out.rho) } else { 0 }
+        let (worst, worst_out, flagged) =
+            collisions_against_fp64(&mut rng, name, &par, |rng| {
+                random_case(rng, &par, [0.3, 0.4, 0.05, 0.02])
             });
-            for a in 0..3 {
-                assert_eq!(j1[a], j[a] + rk[a], "{name}: momentum");
-            }
-            let ex = CellExtras {
-                theta: s.theta,
-                nu: s.nu,
-                source: s.source,
-                zeta_a: s.zeta_a,
-                sigma: s.sigma,
-            };
-            let mut p = par;
-            p.base.post_correction = true;
-            let reference = collide_at(
-                &lat,
-                &c.df_f,
-                &ex,
-                use_grad.then_some(&c.grad_f),
-                &c.step,
-                c.x,
-                &p,
-            );
-            for q in 0..Q {
-                let d = (to_f64(out.f[q]) - reference.f[q]).abs();
-                worst = worst.max(d);
-                worst_out = worst_out.max(reference.f[q].abs());
-            }
-        }
         println!(
             "  {name:<28} largest |f* - fp64| {worst:.2e} (largest |f*| {worst_out:.2}; tolerance \
              2e-15), {flagged} with a range bit"
@@ -204,38 +172,145 @@ fn the_integer_collision_follows_the_fp64_collision() {
     }
 }
 
+/// The same below the floor of the density until 2026-12-12 (`rho` 1/16 to 3/8, spec 17.5),
+/// the non-equilibrium part shrunk with the density as R3 is. The closure divides by `rho`
+/// twice, so the rounding of its numerators grows as `1 / rho^2` (256 at the floor); the
+/// tolerance is the one above times that factor.
+#[test]
+fn the_integer_collision_follows_the_fp64_collision_at_low_density() {
+    let mut rng = Rng(0x5eed_1234_abcd_0002);
+    println!("integer collision against lbm_comp::collide at rho 1/16 to 3/8, 2000 states per setup:");
+    for (name, par) in setups() {
+        let mut lowest = 1.0f64;
+        let (worst, worst_out, flagged) =
+            collisions_against_fp64(&mut rng, name, &par, |rng| {
+                let c = random_case_in(rng, &par, [-0.9375, -0.625], [0.3, 0.05, 0.02], true);
+                lowest = lowest.min(1.0 + to_f64(int::mass_and_momentum(&c.df).0));
+                c
+            });
+        let tolerance = 2e-15 / (lowest * lowest);
+        println!(
+            "  {name:<28} largest |f* - fp64| {worst:.2e} (largest |f*| {worst_out:.2}; lowest \
+             rho {lowest:.4}, tolerance {tolerance:.1e}), {flagged} with a range bit"
+        );
+        assert!(worst < tolerance, "{name}: {worst:e}");
+    }
+}
+
+/// 2000 collisions of the states `make` gives, integer against fp64, with exact mass and
+/// momentum: the largest difference, the largest value and the count with a range bit.
+fn collisions_against_fp64(
+    rng: &mut Rng,
+    name: &str,
+    par: &CompParams,
+    mut make: impl FnMut(&mut Rng) -> Case,
+) -> (f64, f64, usize) {
+    let k = IntConsts::new();
+    let lat = Lattice::<f64>::new();
+    let par = *par;
+    let mut worst = 0.0f64;
+    let mut worst_out = 0.0f64;
+    let mut flagged = 0;
+    for i in 0..2000 {
+        let c = make(rng);
+        let use_grad = i % 4 != 0;
+        let mut s = c.scalars;
+        if !use_grad {
+            s.nu_t = 0.0;
+            s.trace = 0.0;
+        }
+        let s = &s;
+        let (coef, bits) = coefficients(&par, s, &k);
+        assert_eq!(bits, 0, "{name}: coefficients in range");
+        clear_overflow();
+        let out = int::collide(&c.df, &c.force, use_grad.then_some(&c.grad), &coef, &k);
+        assert!(!take_overflow(), "{name}: overflow");
+        if out.range != 0 {
+            flagged += 1;
+        }
+        // exact conservation
+        let (m0, j) = int::mass_and_momentum(&c.df);
+        let (m1, j1) = int::mass_and_momentum(&out.f);
+        assert_eq!(m0, m1, "{name}: mass");
+        // the momentum the force gives: rho (U - W), none without a force (force.md 2.4)
+        let rk = [0, 1, 2].map(|a| {
+            if c.force.on { int::mul(out.u[a] - out.w[a], out.rho) } else { 0 }
+        });
+        for a in 0..3 {
+            assert_eq!(j1[a], j[a] + rk[a], "{name}: momentum");
+        }
+        let ex = CellExtras {
+            theta: s.theta,
+            nu: s.nu,
+            source: s.source,
+            zeta_a: s.zeta_a,
+            sigma: s.sigma,
+        };
+        let mut p = par;
+        p.base.post_correction = true;
+        let reference = collide_at(
+            &lat,
+            &c.df_f,
+            &ex,
+            use_grad.then_some(&c.grad_f),
+            &c.step,
+            c.x,
+            &p,
+        );
+        for q in 0..Q {
+            let d = (to_f64(out.f[q]) - reference.f[q]).abs();
+            worst = worst.max(d);
+            worst_out = worst_out.max(reference.f[q].abs());
+        }
+    }
+    (worst, worst_out, flagged)
+}
+
 #[test]
 fn nothing_overflows_inside_the_operating_range() {
     let k = IntConsts::new();
     let mut rng = Rng(0x0ff1_ce00_7777_0003);
     println!(
-        "states inside the operating range (|drho| <= 5/8, |u| <= 3/4, |N| <= 1/4, |G| <= 4/3), \
-         100000 per setup:"
+        "states inside the operating range (-15/16 <= drho <= 5/8, |u| <= 3/4, |N| and |S| <= \
+         min(1/4, 2 rho / 3), |G| <= 4/3), 200000 per setup, half of them with the \
+         non-equilibrium part and the source scaled with the density:"
     );
     for (name, par) in setups() {
         let (mut inside, mut overflowed) = (0, 0);
-        for _ in 0..100_000 {
-            let mut c = random_case(&mut rng, &par, [0.625, 0.75, 1.5, 4.0 / 3.0]);
+        // the inside states by density: below 3/8 (the floor until 2026-12-12) and below 1/8
+        let (mut low, mut lowest) = (0, 0);
+        for i in 0..200_000 {
+            let relative = i % 2 == 1;
+            let scale = [0.75, 1.5, 4.0 / 3.0];
+            let mut c = random_case_in(&mut rng, &par, [-0.9375, 0.625], scale, relative);
+            let rho = 1.0 + to_f64(int::mass_and_momentum(&c.df).0);
+            let share = if relative { low_density_share(rho) } else { 1.0 };
             c.scalars.theta = 0.3 + 1.7 * (0.5 + 0.5 * rng.next());
-            c.scalars.source = [0, 1, 2].map(|_| 0.25 * rng.next());
+            c.scalars.source = [0, 1, 2].map(|_| 0.25 * share * rng.next());
             c.scalars.zeta_a = 1.0 * (0.5 + 0.5 * rng.next());
             let (coef, bits) = coefficients(&par, &c.scalars, &k);
             let m = int::macros(&c.df, &c.force, ENERGY_NONE, 0.6, &par, &k);
             clear_overflow();
             let out = int::collide(&c.df, &c.force, Some(&c.grad), &coef, &k);
             let over = take_overflow();
-            let inside_range =
-                bits == 0 && m.range & (range::DENSITY | range::VELOCITY) == 0
-                    && out.range & range::STRESS == 0;
+            let inside_range = bits == 0
+                && m.range & (range::DENSITY | range::VELOCITY) == 0
+                && out.range & (range::STRESS | range::VISCOSITY) == 0;
             if inside_range {
                 inside += 1;
+                low += usize::from(rho < 0.375);
+                lowest += usize::from(rho < 0.125);
                 if over {
                     overflowed += 1;
                 }
             }
         }
-        println!("  {name:<28} {inside} inside R1 to R4, {overflowed} overflowed (must be 0)");
+        println!(
+            "  {name:<28} {inside} inside R1 to R4 ({low} below rho = 3/8, {lowest} below 1/8), \
+             {overflowed} overflowed (must be 0)"
+        );
         assert_eq!(overflowed, 0, "{name}");
+        assert!(low >= 2000 && lowest >= 200, "{name}: too few states of low density");
     }
 }
 
@@ -330,4 +405,73 @@ fn the_carried_energy_flux_follows_the_fp64_sum() {
     }
     println!("carried energy flux, integer against fp64: largest difference {worst:.2e} (tolerance 1e-15)");
     assert!(worst < 1e-15);
+}
+
+/// The first-order bound of the rounding of [`int::density`]'s series, in units of `2^-60`:
+/// every product and every halving rounds by at most a half, the error of `p` doubles times `p`
+/// in a square, that of `x` grows by `1 + p` in a factor.
+fn quarter_inverse_bound(drho: f64) -> f64 {
+    let (mut ex, mut ep) = (0.75, 0.5);
+    let (mut x, mut p) = ((1.0 - drho) / 4.0, drho * drho);
+    ex = ex * (1.0 + p) + x * ep + 0.5;
+    x *= 1.0 + p;
+    for _ in 0..int::SERIES_FACTORS - 2 {
+        ep = 2.0 * p * ep + 0.5;
+        p *= p;
+        ex = ex * (1.0 + p) + x * ep + 0.5;
+        x *= 1.0 + p;
+    }
+    ex
+}
+
+#[test]
+fn the_quarter_inverse_follows_the_division() {
+    // spec 17.3: 1 / (4 rho) of the series against the correctly rounded quotient over R1
+    let k = IntConsts::new();
+    let mut rng = Rng(0x0dd5_eed5_1234_0007);
+    let (lo, hi) = (-int::R1_LOW, int::R1_HIGH);
+    let exact = |drho: i64| -> i64 {
+        let rho = i128::from(1i64 << BITS) + i128::from(drho);
+        (((1i128 << (2 * BITS - 2)) + rho / 2) / rho) as i64
+    };
+    // by density: below 1/8, below 3/8 (the floor until 2026-12-12), the rest
+    let mut worst = [(0u64, 0.0f64); 3];
+    for i in 0..400_000usize {
+        let drho = match i {
+            0 => lo,
+            1 => hi,
+            2 => 0,
+            3 => lo + 1,
+            4 => -1,
+            _ => {
+                let t = 0.5 + 0.5 * rng.next();
+                // every second one near the floor of the density
+                let t = if i % 2 == 0 { t.powi(6) } else { t };
+                let low_bits = ((0.5 + 0.5 * rng.next()) * 4096.0) as i64;
+                (lo + (t * (hi - lo) as f64) as i64 + low_bits).clamp(lo, hi)
+            }
+        };
+        let (rho, qinv) = int::density(drho, &k);
+        let diff = (i128::from(qinv) - i128::from(exact(drho))).unsigned_abs() as u64;
+        let bound = quarter_inverse_bound(to_f64(drho));
+        // the quotient itself is rounded: half a unit more
+        assert!(
+            diff as f64 <= bound + 0.5,
+            "drho {}: {diff} units, bound {bound}",
+            to_f64(drho)
+        );
+        let bin = if rho < 1i64 << (BITS - 3) {
+            0
+        } else if rho < 3i64 << (BITS - 3) {
+            1
+        } else {
+            2
+        };
+        worst[bin].0 = worst[bin].0.max(diff);
+        worst[bin].1 = worst[bin].1.max(bound);
+    }
+    println!("1 / (4 rho) against the rounded quotient, in units of 2^-60 (largest, first-order bound):");
+    for (name, (diff, bound)) in ["rho < 1/8", "1/8 <= rho < 3/8", "rho >= 3/8"].iter().zip(worst) {
+        println!("  {name:<18} {diff:>3} {bound:>6.1}");
+    }
 }

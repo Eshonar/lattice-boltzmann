@@ -31,11 +31,12 @@ use lbm_core::{FLAG_FLUID, FLAG_INACTIVE, PATCH_CELLS, Q};
 use lbm_ctl::{Action, Finalised, Progress, RunControl, SliceDone, due};
 use lbm_io::config::{
     CompArithmetic, CompUnits, CompressibleConfig, EnergyVariable,
-    Face as ConfigFace, Field, FloatPrecision, LayerKind, SliceConfig, ViscosityLaw,
+    Face as ConfigFace, Field, FloatPrecision, LayerKind, SliceConfig, SliceDataConfig, ViscosityLaw,
 };
 use lbm_io::{
     CellArray, CellMask, CheckpointInfo, CheckpointReader, CheckpointStore, Config, FieldView, OutputLayout,
-    PatchGeom, PatchSet, PvdIndex, SliceImage, SliceSource, VtuOptions, render_slice, write_vtu,
+    PatchGeom, PatchSet, PvdIndex, SliceArray, SliceDataInfo, SliceDataSummary, SliceImage, SliceSource, VtuOptions,
+    render_slice, write_slice_data, write_vtu,
 };
 use lbm_kernels::comp::{self, COMP_M_THETA, CompLayout, CompLevel, ENERGY_NONE, GpuCompLevel, flag};
 use lbm_kernels::comp_open::{
@@ -56,6 +57,7 @@ pub mod command;
 pub mod fields;
 pub mod initial;
 pub mod pool;
+mod pool_pack;
 mod pool_place;
 // ==================== compressible pool walls: begin (amr_pool.md 14.26)
 mod pool_wall;
@@ -978,6 +980,13 @@ impl CompRun {
         slice_of(&out, slice, self.time(), self.step)
     }
 
+    /// Writes the slice data file `data` of the current step to `path` (spec 16.10). Returns
+    /// what the file holds and the fields left out.
+    pub fn write_slice_data(&mut self, data: &SliceDataConfig, config: &Config, path: &Path) -> Result<(SliceDataSummary, Vec<Field>), SimError> {
+        let out = self.outputs(config, &data.fields)?;
+        slice_data_of(&out, data, path, self.time(), self.step)
+    }
+
     /// The checkpoint header; `case` is the case name.
     fn meta(&self, case: &str, diverged: bool) -> serde_json::Value {
         let bits = |v: f64| format!("{:016x}", v.to_bits());
@@ -1294,6 +1303,7 @@ impl Outputs {
             Field::QCriterion => scalar(&d.q),
             Field::EddyViscosity => scalar(&d.eddy_viscosity),
             Field::Sensor => scalar(&d.sensor),
+            Field::Schlieren => scalar(&d.schlieren),
             _ => None,
         }
     }
@@ -1364,6 +1374,38 @@ fn slice_of(out: &Outputs, slice: &SliceConfig, time: f64, step: u64) -> Result<
     Ok(render_slice(&set, slice.plane(), &source, &slice.options(Some(title)))?)
 }
 
+// ==================== slice data: begin (spec 16.10)
+/// Writes the fields of `data` on its raster to the `.vti` file `path`: the fluid cells of
+/// `out`. Returns what the file holds and the fields this run does not compute, which are
+/// left out. The level of the cell under each pixel is in every file.
+fn slice_data_of(out: &Outputs, data: &SliceDataConfig, path: &Path, time: f64, step: u64) -> Result<(SliceDataSummary, Vec<Field>), SimError> {
+    let mut arrays = Vec::new();
+    let mut skipped = Vec::new();
+    for &field in &data.fields {
+        let name = field.name();
+        match (field, out.view(field)) {
+            (Field::Level, _) => {}
+            // one component of a vector is a scalar view of its block
+            (_, Some(SliceSource::Component(view, _))) => arrays.push(SliceArray {
+                name,
+                source: SliceSource::Scalar(view),
+            }),
+            // `Magnitude` holds a whole vector field: stored as the vector
+            (_, Some(source)) => arrays.push(SliceArray { name, source }),
+            (_, None) => skipped.push(field),
+        }
+    }
+    let set = PatchSet::new(&out.patches).with_mask(CellMask::fluid_only(&out.flags)).with_hidden(&out.hidden);
+    let info = SliceDataInfo {
+        time: Some(time),
+        step: Some(step),
+        compression: data.compress.then_some(1),
+    };
+    let summary = write_slice_data(path, &set, data.plane(), &arrays, &data.options(), &info)?;
+    Ok((summary, skipped))
+}
+// ==================== slice data: end
+
 /// The derived fields `fields` asks for (spec 16.9).
 fn wanted_of(fields: &[Field]) -> Wanted {
     Wanted {
@@ -1376,6 +1418,7 @@ fn wanted_of(fields: &[Field]) -> Wanted {
         q: fields.contains(&Field::QCriterion),
         eddy_viscosity: fields.contains(&Field::EddyViscosity),
         sensor: fields.contains(&Field::Sensor),
+        schlieren: fields.contains(&Field::Schlieren),
     }
 }
 
@@ -1410,12 +1453,12 @@ pub(crate) fn check_int_accel(commands: &CompCommands) -> Result<(), SimError> {
 /// The checks of the integer path that a range record names (spec 17.5).
 pub fn describe_range(record: u32) -> String {
     let checks = [
-        (range_bit::DENSITY, "R1 |drho| above 5/8"),
-        (range_bit::VELOCITY, "R2 a velocity component above 3/4"),
-        (range_bit::STRESS, "R3 a non-equilibrium second moment above 1/4"),
-        (range_bit::VISCOSITY, "R4 a collision coefficient (nu + nu_t above 1/8, bulk stress, sigma or a gradient)"),
+        (range_bit::DENSITY, "R1 drho outside -15/16 to 5/8"),
+        (range_bit::VELOCITY, "R2 a velocity component above 3/4, or a momentum above the density"),
+        (range_bit::STRESS, "R3 a non-equilibrium second moment above min(1/4, 2 rho / 3)"),
+        (range_bit::VISCOSITY, "R4 a collision coefficient (nu + nu_t above 1/8, bulk stress, sigma, a gradient, or a source above min(1/4, 2 rho / 3))"),
         (range_bit::VALUE, "R5 a stored value above its limit"),
-        (comp::RANGE_THERMAL, "R6 a temperature ratio outside (0, 2]"),
+        (comp::RANGE_THERMAL, "R6 a temperature ratio outside (0, 2] or an entropy variable above 3"),
     ];
     let named: Vec<&str> = checks.iter().filter(|(b, _)| record & b != 0).map(|(_, s)| *s).collect();
     let rest = record & !checks.iter().fold(0, |m, (b, _)| m | b);
@@ -1502,6 +1545,7 @@ pub trait CompCase {
     fn counters(&mut self) -> Result<Counters, SimError>;
     fn write_volume(&mut self, config: &Config, path: &Path) -> Result<Vec<Field>, SimError>;
     fn render_slice(&mut self, slice: &SliceConfig, config: &Config) -> Result<SliceImage, SimError>;
+    fn write_slice_data(&mut self, data: &SliceDataConfig, config: &Config, path: &Path) -> Result<(SliceDataSummary, Vec<Field>), SimError>;
     fn write_checkpoint(&mut self, store: &CheckpointStore, config: &Config, diverged: bool) -> Result<CheckpointInfo, SimError>;
     fn restore(&mut self, path: &Path) -> Result<(), SimError>;
     fn flush(&mut self) -> Result<(), SimError>;
@@ -1583,6 +1627,9 @@ impl CompCase for CompRun {
     }
     fn render_slice(&mut self, slice: &SliceConfig, config: &Config) -> Result<SliceImage, SimError> {
         CompRun::render_slice(self, slice, config)
+    }
+    fn write_slice_data(&mut self, data: &SliceDataConfig, config: &Config, path: &Path) -> Result<(SliceDataSummary, Vec<Field>), SimError> {
+        CompRun::write_slice_data(self, data, config, path)
     }
     fn write_checkpoint(&mut self, store: &CheckpointStore, config: &Config, diverged: bool) -> Result<CheckpointInfo, SimError> {
         CompRun::write_checkpoint(self, store, config, diverged)
@@ -1817,6 +1864,12 @@ fn start_control(config_path: &Path, options: &RunOptions, log: &mut dyn FnMut(S
     Ok(control)
 }
 
+/// The size of a checkpoint and the time it took since `since`, for the run log
+/// (`amr_pool.md` 14.54).
+fn written_in(info: &CheckpointInfo, since: Instant) -> String {
+    format!(", {:.2} GiB in {:.1} s", info.bytes as f64 / (1u64 << 30) as f64, since.elapsed().as_secs_f64())
+}
+
 /// The time loop of a compressible case: history, face counters, volume files, slices,
 /// checkpoints, the stops of `control`, and the final checkpoint.
 fn drive<C: CompCase>(
@@ -1917,6 +1970,8 @@ fn drive<C: CompCase>(
         extra: json!({ "solver": WRITER, "device": sim.device_name() }),
     };
     let mut skipped_reported = false;
+    // the slice data files whose left-out fields were said
+    let mut slice_data_reported: Vec<String> = Vec::new();
 
     loop {
         for action in control.poll(&progress(&sim, mlups)) {
@@ -1926,11 +1981,12 @@ fn drive<C: CompCase>(
                     log("the compressible run reads the run limits and output intervals of the new configuration; the values of faces and of the fluid stay as they were".to_string());
                 }
                 Action::Checkpoint(request) => {
+                    let since = Instant::now();
                     let written = sim
                         .write_checkpoint(&store, control.config(), false)
                         .map_err(|e| e.to_string());
                     if let Ok(info) = &written {
-                        log(format!("checkpoint on request: {}", info.path.display()));
+                        log(format!("checkpoint on request: {}{}", info.path.display(), written_in(info, since)));
                     }
                     control.complete_checkpoint(request, written);
                 }
@@ -2059,9 +2115,40 @@ fn drive<C: CompCase>(
         if slices_drawn > 0 {
             log(format!("slices of step {step}: {slices_drawn} images in {:.1} s", slices_since.elapsed().as_secs_f64()));
         }
+        // ==================== slice data: begin (spec 16.10)
+        let (data_since, mut data_files, mut data_bytes) = (Instant::now(), 0, 0u64);
+        for data in &config.output.slice_data {
+            if due(step, data.interval) {
+                match sim.write_slice_data(data, config, &layout.slice_data_path(&data.name, step)) {
+                    Ok((summary, skipped)) => {
+                        data_files += 1;
+                        data_bytes += summary.bytes;
+                        if !skipped.is_empty() && !slice_data_reported.contains(&data.name) {
+                            let names: Vec<&str> = skipped.iter().map(|f| f.name()).collect();
+                            log(format!(
+                                "output.slice_data `{}`: {} are not computed by the compressible run and are left out",
+                                data.name,
+                                names.join(", ")
+                            ));
+                            slice_data_reported.push(data.name.clone());
+                        }
+                    }
+                    Err(error) => log(format!("slice data `{}` not written: {error}", data.name)),
+                }
+            }
+        }
+        if data_files > 0 {
+            log(format!(
+                "slice data of step {step}: {data_files} files, {:.1} MiB in {:.1} s",
+                data_bytes as f64 / (1u64 << 20) as f64,
+                data_since.elapsed().as_secs_f64()
+            ));
+        }
+        // ==================== slice data: end
         if due(step, config.checkpoint.interval) {
+            let since = Instant::now();
             let info = sim.write_checkpoint(&store, config, false)?;
-            log(format!("checkpoint: {}", info.path.display()));
+            log(format!("checkpoint: {}{}", info.path.display(), written_in(&info, since)));
             control.checkpoint_written(&info);
         }
         if due(step, sample_interval) {
@@ -2095,15 +2182,17 @@ fn drive<C: CompCase>(
     let last_step = sim.step_count();
     let overall = cells * (last_step - first_step) as f64 / wall_seconds.max(1e-9) / 1e6;
     let config = control.config().clone();
+    let since = Instant::now();
     let finalised = control
         .finalise(&progress(&sim, overall), |_reason| {
             sim.write_checkpoint(&store, &config, diverged)
         })
         .map_err(|e| SimError::Finalise(e.to_string()))?;
     log(format!(
-        "final checkpoint: {} (step {})",
+        "final checkpoint: {} (step {}){}",
         finalised.checkpoint.path.display(),
-        finalised.checkpoint.step
+        finalised.checkpoint.step,
+        written_in(&finalised.checkpoint, since)
     ));
     Ok(CompOutcome {
         finalised,

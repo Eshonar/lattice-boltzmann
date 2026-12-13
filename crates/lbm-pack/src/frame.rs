@@ -631,6 +631,12 @@ impl<R: Read> Reader<R> {
         self.block_patches
     }
 
+    /// The input, positioned after the last frame read (after the end frame once
+    /// [`Reader::read`] has returned 0).
+    pub fn into_inner(self) -> R {
+        self.input
+    }
+
     /// Fills the front of `f` with the next blocks, as many whole blocks as fit, unpacking
     /// them in parallel on the current rayon pool. Returns the number of patches filled;
     /// 0 at the end of the stream, after the end frame has been checked.

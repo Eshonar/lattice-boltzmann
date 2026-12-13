@@ -345,6 +345,31 @@ fn p4_a_run_continued_from_a_checkpoint_at_an_odd_step_is_the_run_in_one_piece()
     assert_eq!(resumed.counters().unwrap(), straight.counters().unwrap(), "face counters");
     println!("checkpoint at step 13 (odd), continued to step 30: the same mesh {want_mesh:?} and bits");
 
+    // the same state written raw (`checkpoint.compress = false`) and as content version 1
+    // wrote it (the rows of every patch, the ghosts too, raw): the same continuation from
+    // each, and the compressed file without ghosts is the smallest (amr_pool.md 14.54)
+    let mut raw_config = config.clone();
+    raw_config.checkpoint.compress = false;
+    let raw = first
+        .write_checkpoint(&CheckpointStore::new(dir.join("chk_raw")), &raw_config, false)
+        .expect("raw checkpoint");
+    let v1 = first
+        .write_checkpoint_v1(&CheckpointStore::new(dir.join("chk_v1")), &config)
+        .expect("checkpoint of content version 1");
+    assert!(info.bytes < raw.bytes && raw.bytes < v1.bytes, "bytes: packed {}, raw {}, version 1 {}", info.bytes, raw.bytes, v1.bytes);
+    for (what, file) in [("raw", &raw.path), ("version 1", &v1.path)] {
+        let mut resumed = CompPoolRun::new(&config, Owner::Cpu, Some(2)).expect("pool");
+        resumed.restore(file).expect("restore");
+        advance(&mut resumed, &config, 17, &mut regrids);
+        let got = resumed.patch_states().unwrap();
+        let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!((got.len(), differ), (want.len(), 0), "patches differing after the continuation from the {what} file");
+    }
+    println!(
+        "packed {} bytes, raw without ghosts {}, version 1 {}: the same continuation from each",
+        info.bytes, raw.bytes, v1.bytes
+    );
+
     if gpu_present() {
         let mut moved = CompPoolRun::new(&config, Owner::Gpu, None).expect("GPU pool");
         moved.restore(&info.path).expect("restore on the GPU");
@@ -513,7 +538,7 @@ fn p8_a_slice_of_a_window_is_the_slice_of_every_patch() {
         "window = [-0.1, 0.07, -0.05, 0.2]",
         "window = [0.6, 0.7, 0.0, 0.1]",
     ];
-    let fields = ["pressure", "velocity_magnitude", "vorticity_magnitude", "eddy_viscosity", "level", "density"];
+    let fields = ["pressure", "velocity_magnitude", "vorticity_magnitude", "eddy_viscosity", "level", "density", "schlieren"];
     let mut extra = String::new();
     let mut k = 0;
     for (w, window) in windows.iter().enumerate() {
@@ -553,3 +578,92 @@ fn p8_a_slice_of_a_window_is_the_slice_of_every_patch() {
     assert!(same == windows.len() * fields.len() && fewer >= 20);
 }
 // ==================== slice view: end
+
+/// P8d: a slice data file of the pool run (spec 16.10) holds, on the raster of a slice of
+/// the same plane and window, the values that slice draws: across levels, with fields of the
+/// cells and fields that read the neighbours, whole planes and windows.
+#[test]
+fn p8d_a_slice_data_file_holds_the_values_its_slices_draw() {
+    let dir = fresh_dir("comp_pool_p8d");
+    let windows = ["", "window = [0.31, 0.47, 0.02, 0.13]", "window = [-0.1, 0.07, -0.05, 0.2]"];
+    let fields = ["pressure", "density", "vorticity_magnitude", "eddy_viscosity", "schlieren", "velocity_x", "level"];
+    let mut extra = String::new();
+    for (w, window) in windows.iter().enumerate() {
+        let plane = ["z", "y", "z"][w];
+        extra += &format!(
+            "[[output.slice_data]]\nname = \"d{w}\"\nplane = \"{plane}\"\nposition = 0.0801\nfields = [\"velocity\", \"pressure\", \"density\", \"vorticity_magnitude\", \"eddy_viscosity\", \"schlieren\"]\n{window}\n"
+        );
+        for field in fields {
+            extra += &format!(
+                "[[output.slice]]\nname = \"s{w}_{field}\"\nplane = \"{plane}\"\nposition = 0.0801\nfield = \"{field}\"\ninterval = 0\n{window}\n"
+            );
+        }
+    }
+    let config = Config::from_toml_str(&wave_text(&dir.join("o"), 2, 4, 1000, &extra)).expect("valid wave case");
+    let mut pool = CompPoolRun::new(&config, Owner::Cpu, Some(4)).expect("pool");
+    let mut regrids = Vec::new();
+    advance(&mut pool, &config, 16, &mut regrids);
+    assert!(pool.real_patches()[1..].iter().any(|&n| n > 0), "refined");
+    let (mut compared, mut plotted) = (0, 0);
+    let mut flat: Vec<String> = Vec::new();
+    for (w, stored) in config.output.slice_data.iter().enumerate() {
+        let path = dir.join(format!("d{w}.vti"));
+        let (summary, skipped) = pool.write_slice_data(stored, &config, &path).expect("slice data file");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let data = lbm_io::read_slice_data(&path).expect("read back");
+        assert_eq!((data.width, data.height), (summary.width, summary.height));
+        assert_eq!((data.plane.axis, data.plane.position), (stored.plane, stored.position));
+        assert_eq!(data.step, Some(16));
+        let pixels = data.level.iter().filter(|&&l| l != 255).count();
+        assert!(pixels > 0 && pixels == summary.cells, "window {w}: {pixels} pixels with a cell, the file says {}", summary.cells);
+        for field in fields {
+            let slice = config.output.slice.iter().find(|s| s.name == format!("s{w}_{field}")).expect("the slice");
+            let image = pool.render_slice(slice, &config).expect("slice");
+            let what = format!("window {w}, {field}");
+            assert_eq!((data.width as u32, data.height as u32), (image.plot.width, image.plot.height), "{what}");
+            let values = data.scalar(field).expect("stored field");
+            let finite: Vec<f64> = values.iter().filter(|v| v.is_finite()).map(|&v| f64::from(v)).collect();
+            assert_eq!(finite.len(), pixels, "{what}: a value under every pixel with a cell");
+            let (min, max) = finite.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+            let (lo, hi) = image.data_range.expect("values");
+            // single precision: seven digits, and nothing below its smallest number (an eddy
+            // viscosity of 3e-65 is stored as 0)
+            let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * lo.abs().max(hi.abs()) + f64::from(f32::MIN_POSITIVE);
+            assert!(near(min, lo) && near(max, hi), "{what}: stored {min:e} to {max:e}, drawn {lo:e} to {hi:e}");
+            compared += 1;
+            // the plot drawn from the stored values is the plot of the slice, to the rounding of
+            // a value to single precision at the edge of a colour. Where the field is constant
+            // in the window to rounding (the density of the free stream: a range 4e-16 wide),
+            // or nothing but numbers single precision takes for 0 (an eddy viscosity of 3e-65),
+            // the slice draws that rounding and single precision does not hold it
+            let scale = lo.abs().max(hi.abs());
+            if hi - lo <= 1e-3 * scale || scale <= 1e6 * f64::from(f32::MIN_POSITIVE) {
+                flat.push(what);
+                continue;
+            }
+            let plot = lbm_io::render_values(
+                &data,
+                &values,
+                &lbm_io::PlotOptions {
+                    colormap: slice.colormap,
+                    range: lbm_io::ColorRange::Fixed { min: image.range.0, max: image.range.1 },
+                    colorbar: false,
+                    ..lbm_io::PlotOptions::default()
+                },
+            )
+            .expect("plot of the stored values");
+            let mut far = 0;
+            for y in 0..image.plot.height {
+                for x in 0..image.plot.width {
+                    let (a, b) = (plot.pixel(x, y), image.pixel(image.plot.x + x, image.plot.y + y));
+                    far += usize::from((0..3).any(|k| a[k].abs_diff(b[k]) > 2));
+                }
+            }
+            assert_eq!(far, 0, "{what}: pixels of the plot of the stored values that differ from the slice (range {lo:e} to {hi:e})");
+            plotted += 1;
+        }
+    }
+    println!("  {compared} fields of 3 slice data files of the refined wave are the values their slices draw; {plotted} plots compared, constant to rounding: {flat:?}");
+    assert_eq!(compared, windows.len() * fields.len());
+    assert!(plotted >= 2 * fields.len(), "{plotted} plots compared, constant to rounding: {flat:?}");
+}

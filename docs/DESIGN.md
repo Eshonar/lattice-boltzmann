@@ -83,6 +83,7 @@ J:\workspace\lbm
 │   ├─ lbm-bc/             경계 조건과 흡수층의 참조 구현
 │   ├─ lbm-stab/           벽 근처 불안정 조사 (실험)
 │   ├─ lbm-fxexp/, lbm-fxgpu/   고정소수점 실험
+│   ├─ lbm-slice/          실행 파일 `lbm-slice`: 단면 값 파일(.vti)에서 PNG와 GIF 그리기 (compressible.md 16.10)
 │   └─ lbm-cli/            실행 파일 `lbm`
 ├─ cases/                  예제 설정
 └─ tools/                  보조 스크립트 (Python), `packbench` (압축기 비교, 솔버 밖)

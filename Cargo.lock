@@ -346,6 +346,7 @@ dependencies = [
 name = "lbm-sim"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "lbm-comp",
  "lbm-core",
  "lbm-ctl",
@@ -354,12 +355,21 @@ dependencies = [
  "lbm-io",
  "lbm-kernels",
  "lbm-mesh",
+ "lbm-pack",
  "lbm-pool",
  "lbm-ref",
  "lbm-wall",
  "rayon",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "lbm-slice"
+version = "0.1.0"
+dependencies = [
+ "lbm-geom",
+ "lbm-io",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@
 //! | [`vtk`], [`pvd`] | `.vtu` unstructured grids and the `.pvd` time series |
 //! | [`vtp`] | `.vtp` triangle surface of the wall with per-triangle arrays |
 //! | [`mod@slice`] | PNG cross-sections with colour bar and patch outlines |
+//! | [`slice_data`] | the values of a cross-section as a `.vti` image file, and plots from such files |
 //! | [`checkpoint`] | sectioned restart file with checksums and rotation |
 //! | [`layout`] | where each kind of file goes in the output directory |
 
@@ -27,6 +28,7 @@ pub mod font;
 pub mod layout;
 pub mod pvd;
 pub mod slice;
+pub mod slice_data;
 pub mod vtk;
 pub mod vtp;
 
@@ -41,6 +43,10 @@ pub use layout::OutputLayout;
 pub use pvd::PvdIndex;
 pub use slice::{
     ColorRange, Plane, SliceError, SliceImage, SliceOptions, SliceSource, render_slice,
+};
+pub use slice_data::{
+    PlotOptions, SliceArray, SliceData, SliceDataInfo, SliceDataSummary, plane_section,
+    read_slice_data, render_values, write_slice_data,
 };
 pub use vtk::{CellArray, PointPrecision, VtkError, VtuOptions, VtuSummary, write_vtu};
 pub use vtp::{SurfaceArray, SurfaceLocation, SurfaceMesh, VtpOptions, VtpSummary, write_vtp};

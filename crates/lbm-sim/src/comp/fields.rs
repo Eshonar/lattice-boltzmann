@@ -1,6 +1,6 @@
 //! Derived fields of the compressible model for output (`docs/spec/compressible.md` 16.9):
-//! velocity gradient, vorticity, Q criterion, WALE eddy viscosity and shock sensor of one
-//! cell, from the macroscopic values of the cell and its six face neighbours.
+//! velocity gradient, vorticity, Q criterion, WALE eddy viscosity, shock sensor and numerical
+//! schlieren of one cell, from the macroscopic values of the cell and its six face neighbours.
 //!
 //! The functions are level independent. [`cell_fields`] takes the gradient in lattice units
 //! of the cell's level and [`CellFields::to_si`] scales by that level's cell size and time
@@ -9,14 +9,15 @@
 //!
 //! Neighbours follow the collision's gradient (`lbm_ref::gradient_row`): central differences
 //! between fluid cells, the one-sided form at a solid neighbour (a wall at rest half a cell
-//! away), zero along an axis with a missing neighbour. The values are for viewing; they are
-//! not the kernel's bits.
+//! away), zero along an axis with a missing neighbour. The density gradient of the schlieren
+//! value is the collision's too (`lbm_ref::density_slope`: a solid neighbour counts with the
+//! cell's own density). The values are for viewing; they are not the kernel's bits.
 
 use lbm_comp::{CompParams as RefParams, sensor_of};
 use lbm_core::PATCH_CELLS;
 use lbm_kernels::comp::{COMP_M_THETA, CompLevel};
 use lbm_kernels::comp_open::PaddedBox;
-use lbm_ref::{Lattice, Neighbor, gradient_row, wale};
+use lbm_ref::{Lattice, Neighbor, density_slope, gradient_row, wale};
 
 /// Derived values of one cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -31,6 +32,9 @@ pub struct CellFields {
     pub eddy_viscosity: f64,
     /// Shock sensor psi, 0 to 1 (spec 7).
     pub sensor: f64,
+    /// Numerical schlieren `|grad rho| / rho` ([`schlieren`]): per cell in lattice units, 1/m
+    /// in SI.
+    pub schlieren: f64,
 }
 
 impl CellFields {
@@ -41,6 +45,7 @@ impl CellFields {
             q: self.q / (dt * dt),
             eddy_viscosity: self.eddy_viscosity * dx * dx / dt,
             sensor: self.sensor,
+            schlieren: self.schlieren / dx,
         }
     }
 
@@ -61,8 +66,21 @@ pub fn velocity_gradient(
     std::array::from_fn(|a| gradient_row(&lat, u, &minus[a], &plus[a]))
 }
 
+/// The numerical schlieren value `|grad rho| / rho` per cell of a cell with density deviation
+/// `drho` (its density is `1 + drho`) from its neighbours along each axis (`minus[a]`,
+/// `plus[a]`).
+pub fn schlieren(drho: f64, minus: &[Neighbor<f64>; 3], plus: &[Neighbor<f64>; 3]) -> f64 {
+    let mut s2 = 0.0;
+    for a in 0..3 {
+        let slope = density_slope(drho, &minus[a], &plus[a]);
+        s2 += slope * slope;
+    }
+    s2.sqrt() / (1.0 + drho)
+}
+
 /// The derived values of a cell with velocity gradient `g` (lattice units of its level) and
-/// temperature ratio `theta`, with the subgrid constant and the sensor of `par`.
+/// temperature ratio `theta`, with the subgrid constant and the sensor of `par`. The
+/// schlieren value needs the densities and is left at zero ([`schlieren`]).
 pub fn cell_fields(g: &[[f64; 3]; 3], theta: f64, par: &RefParams) -> CellFields {
     let vorticity = [g[1][2] - g[2][1], g[2][0] - g[0][2], g[0][1] - g[1][0]];
     let (mut s2, mut w2) = (0.0, 0.0);
@@ -80,6 +98,7 @@ pub fn cell_fields(g: &[[f64; 3]; 3], theta: f64, par: &RefParams) -> CellFields
         q: 0.5 * (w2 - s2),
         eddy_viscosity: if c_w > 0.0 { wale(g, c_w) } else { 0.0 },
         sensor: sensor_of(g, theta, par.gamma, &par.sensor).0,
+        schlieren: 0.0,
     }
 }
 
@@ -90,11 +109,12 @@ pub struct Wanted {
     pub q: bool,
     pub eddy_viscosity: bool,
     pub sensor: bool,
+    pub schlieren: bool,
 }
 
 impl Wanted {
     pub fn any(&self) -> bool {
-        self.vorticity || self.q || self.eddy_viscosity || self.sensor
+        self.vorticity || self.q || self.eddy_viscosity || self.sensor || self.schlieren
     }
 }
 
@@ -108,6 +128,7 @@ pub struct LevelFields {
     pub q: Vec<f64>,
     pub eddy_viscosity: Vec<f64>,
     pub sensor: Vec<f64>,
+    pub schlieren: Vec<f64>,
 }
 
 impl LevelFields {
@@ -121,6 +142,7 @@ impl LevelFields {
             q: sized(wanted.q, 1),
             eddy_viscosity: sized(wanted.eddy_viscosity, 1),
             sensor: sized(wanted.sensor, 1),
+            schlieren: sized(wanted.schlieren, 1),
         }
     }
 
@@ -141,6 +163,9 @@ impl LevelFields {
         }
         if !self.sensor.is_empty() {
             self.sensor[i] = f.sensor;
+        }
+        if !self.schlieren.is_empty() {
+            self.schlieren[i] = f.schlieren;
         }
     }
 }
@@ -206,9 +231,13 @@ pub fn box_fields(
                     neighbour(y)
                 })
             };
-            let g = velocity_gradient(&velocity(p, c, [m[1], m[2], m[3]]), &side(-1), &side(1));
-            let f = cell_fields(&g, m[COMP_M_THETA], par).to_si(dx, dt);
-            out.set(p, c, &f);
+            let (minus, plus) = (side(-1), side(1));
+            let g = velocity_gradient(&velocity(p, c, [m[1], m[2], m[3]]), &minus, &plus);
+            let mut f = cell_fields(&g, m[COMP_M_THETA], par);
+            if wanted.schlieren {
+                f.schlieren = schlieren(m[0], &minus, &plus);
+            }
+            out.set(p, c, &f.to_si(dx, dt));
         }
     }
     out
@@ -268,5 +297,24 @@ mod tests {
             &[fluid([0.0; 3]), fluid([0.2, 0.0, 0.0]), fluid([0.0; 3])],
         );
         assert!(g[1][0] > 0.0);
+    }
+
+    #[test]
+    fn the_schlieren_value_is_the_density_gradient_over_the_density() {
+        let at = |drho: f64| Neighbor::Fluid { drho, u: [0.0; 3] };
+        // rho = 1.2 + 0.03 x - 0.04 y: |grad rho| = 0.05 per cell
+        let (minus, plus) = ([at(0.17), at(0.24), at(0.2)], [at(0.23), at(0.16), at(0.2)]);
+        let s = schlieren(0.2, &minus, &plus);
+        assert!((s - 0.05 / 1.2).abs() < 1e-15, "{s}");
+        // a solid neighbour counts with the cell's own density: half the one-sided difference
+        let wall = [at(0.2), Neighbor::Solid { u_wall: [0.0; 3] }, at(0.2)];
+        let s = schlieren(0.2, &wall, &[at(0.2), at(0.16), at(0.2)]);
+        assert!((s - 0.02 / 1.2).abs() < 1e-15, "{s}");
+        // an axis with a missing neighbour gives nothing
+        let hole = [at(0.2), Neighbor::Missing, at(0.2)];
+        assert_eq!(schlieren(0.2, &hole, &[at(0.2), at(0.16), at(0.2)]), 0.0);
+        // SI: per cell over the cell size
+        let f = CellFields { schlieren: 0.05, ..CellFields::default() };
+        assert!((f.to_si(0.001, 1e-6).schlieren - 50.0).abs() < 1e-12);
     }
 }
