@@ -530,6 +530,12 @@ pub const POOL_BYTES_PER_CELL: u64 = 318;
 /// that are valid but unusual. Nothing here stops a run.
 pub(super) fn lints(config: &Config) -> Vec<String> {
     let mut lints = Vec::new();
+    if !config.devices.cpu_nodes.is_empty() && config.max_level() == 0 {
+        lints.push(
+            "devices.cpu_nodes is used by compressible runs with refinement levels only (the AMR pool); this single-level run ignores it"
+                .to_string(),
+        );
+    }
     let Some(units) = config.compressible_units() else {
         return lints;
     };

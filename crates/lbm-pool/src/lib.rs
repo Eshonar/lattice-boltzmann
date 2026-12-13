@@ -50,6 +50,7 @@ pub mod devices;
 mod gpu;
 pub mod indicator;
 pub mod multi;
+pub mod numa;
 pub mod plan;
 mod split;
 pub mod step;
