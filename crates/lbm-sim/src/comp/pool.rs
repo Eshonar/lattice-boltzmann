@@ -652,6 +652,11 @@ pub struct CompPoolRun {
     kinds: Vec<PoolDevice>,
     /// The pools and speeds the patches are placed by (`amr_pool.md` 14.39).
     rule: Rule,
+    // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+    /// The speeds followed the steps since the cuts were placed: the next regrid places the
+    /// patches again though its marks change nothing (C-D74).
+    speeds_moved: bool,
+    // ==================== speeds from the steps: end
     /// The cuts of the present placement (C-D51).
     cuts: Cuts,
     devs: Vec<Dev>,
@@ -1258,6 +1263,15 @@ struct Rule {
     /// (`devices.fine_levels = "pools"`), not by the speeds.
     fine_by_pools: bool,
     // ==================== fine levels by the pools: end
+    // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+    /// The speeds measured on a box of one level at the start (C-D39, C-D78). `speed` starts
+    /// as these and then follows the steps ([`CompPoolRun::follow_steps`]).
+    box_speed: Vec<f64>,
+    /// `speed` follows the busy time of the devices in the steps when the busiest is busier
+    /// than the least busy by more than this part (`devices.balance.tolerance`, with
+    /// `devices.balance.enabled` and measured speeds); `None`: it stays that of the box.
+    follow: Option<f64>,
+    // ==================== speeds from the steps: end
 }
 
 impl Rule {
@@ -1329,6 +1343,8 @@ impl Rule {
             }
         ));
         Rule {
+            box_speed: speed.clone(),
+            follow: None,
             speed,
             measured: true,
             caps: sizes.slots,
@@ -2807,6 +2823,8 @@ impl CompPoolRun {
                 rule
             }
             Some((_, slots)) => Rule {
+                box_speed: speed.clone(),
+                follow: None,
                 speed,
                 measured: false,
                 caps: slots.map_or_else(|| vec![NO_CAP; nd], <[u64]>::to_vec),
@@ -2821,6 +2839,10 @@ impl CompPoolRun {
         // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
         rule.fine_by_pools = config.devices.fine_levels == lbm_io::config::FineLevels::Pools;
         // ==================== fine levels by the pools: end
+        // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+        let balance = &config.devices.balance;
+        rule.follow = (rule.measured && balance.enabled && nd > 1).then_some(balance.tolerance);
+        // ==================== speeds from the steps: end
         // ==================== load movement: begin (amr_pool.md 14.40)
         // the buffer before the pools are made whole: its device holds both
         let transit = match lane {
@@ -2932,6 +2954,7 @@ impl CompPoolRun {
             commands,
             kinds: devices.to_vec(),
             rule,
+            speeds_moved: false,
             cuts,
             devs,
             links,
@@ -4138,7 +4161,12 @@ impl CompPoolRun {
         // pool would take what its pool holds less the copies of the present cuts, which the
         // new cuts change again: the cuts moved a little at every such regrid (14.44), and
         // with them the walls of every device
-        if unchanged {
+        // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+        // speeds that followed the steps since the cuts were placed are not those the cuts
+        // were placed for: this regrid places again
+        let moved = std::mem::take(&mut self.speeds_moved);
+        // ==================== speeds from the steps: end
+        if unchanged && !moved {
             return Ok(Placed::Fit(self.cuts.clone()));
         }
         // ==================== kept cuts: end
@@ -5366,6 +5394,78 @@ impl CompPoolRun {
         )
     }
 
+    // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+    /// The cell updates of a level-0 step each device owns: 64 cells of every real patch,
+    /// `2^level` times.
+    fn owned_work(&self) -> Vec<f64> {
+        let mut work = vec![0.0f64; self.kinds.len()];
+        for k in self.layout.with_role(REAL) {
+            work[usize::from(self.layout.owner[k])] +=
+                (PATCH_CELLS as u64 * (1u64 << self.layout.level[k])) as f64;
+        }
+        work
+    }
+
+    /// Lets the speeds the patches are placed by follow the steps (C-D87). `busy`: the seconds
+    /// of a level-0 step each device spent in its passes, their waits for its own queued work,
+    /// its hooks and the packing and unpacking of the exchanges: all but the waits for other
+    /// devices. When the busiest device with work is busier than the least busy one by more
+    /// than the tolerance, the speed of a device becomes its work over its busy time, and that
+    /// of a device without work its speed on the box times the mean of that ratio over the
+    /// others. Rule P (C-D51, C-D56) then gives every device the work of the same time at the
+    /// next regrid. Returns the part of the log line.
+    fn follow_steps(&mut self, busy: &[f64]) -> String {
+        let Some(tolerance) = self.rule.follow else {
+            return String::new();
+        };
+        let work = self.owned_work();
+        let active: Vec<usize> = (0..busy.len())
+            .filter(|&d| work[d] > 0.0 && busy[d] > 0.0)
+            .collect();
+        if active.len() < 2 {
+            return String::new();
+        }
+        let most = active.iter().map(|&d| busy[d]).fold(0.0, f64::max);
+        let least = active
+            .iter()
+            .map(|&d| busy[d])
+            .fold(f64::INFINITY, f64::min);
+        if most <= least * (1.0 + tolerance) {
+            return String::new();
+        }
+        let mut ratio = 0.0;
+        for &d in &active {
+            self.rule.speed[d] = work[d] / busy[d];
+            ratio += self.rule.speed[d] / self.rule.box_speed[d];
+        }
+        ratio /= active.len() as f64;
+        self.speeds_moved = true;
+        for d in 0..busy.len() {
+            if !active.contains(&d) {
+                self.rule.speed[d] = self.rule.box_speed[d] * ratio;
+            }
+        }
+        let speeds: Vec<String> = self
+            .kinds
+            .iter()
+            .enumerate()
+            .map(|(d, k)| {
+                format!(
+                    "{} {:.2} M (busy {:.3} s)",
+                    k.name(self.threads),
+                    self.rule.speed[d] * 1e-6,
+                    busy[d]
+                )
+            })
+            .collect();
+        format!(
+            "; speeds from the steps (amr_pool.md 14.55, C-D87: the busiest device {:.0} % above the least busy), cell updates/s for the next placement: {}",
+            100.0 * (most / least - 1.0),
+            speeds.join(", ")
+        )
+    }
+    // ==================== speeds from the steps: end
+
     // ==================== device timers: begin (amr_pool.md 14.33)
     /// One line on the host time of the level-0 steps since the last call, device by device
     /// (`lbm_pool::comp_devices::take_times`): seconds per level-0 step in the passes (a GPU
@@ -5381,6 +5481,18 @@ impl CompPoolRun {
         }
         let n = t.steps as f64;
         let get = |v: &[f64], d: usize| v.get(d).copied().unwrap_or(0.0) / n;
+        // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+        let busy: Vec<f64> = (0..self.kinds.len())
+            .map(|d| {
+                get(&t.run, d)
+                    + get(&t.sync, d)
+                    + get(&t.hooks, d)
+                    + get(&t.gather, d)
+                    + get(&t.scatter, d)
+            })
+            .collect();
+        let followed = self.follow_steps(&busy);
+        // ==================== speeds from the steps: end
         let devices: Vec<String> = self
             .kinds
             .iter()
@@ -5433,7 +5545,7 @@ impl CompPoolRun {
         }
         // ==================== load movement: end
         Some(format!(
-            "step times (s per level-0 step over {} steps, amr_pool.md 14.33): {:.3} in all; {}; {} exchanges ({:.1} MB); by level {}{lane}",
+            "step times (s per level-0 step over {} steps, amr_pool.md 14.33): {:.3} in all; {}; {} exchanges ({:.1} MB); by level {}{lane}{followed}",
             t.steps,
             t.total / n,
             devices.join("; "),

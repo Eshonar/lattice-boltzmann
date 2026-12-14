@@ -22,6 +22,7 @@ use lbm_kernels::pool_ffi as ffi;
 use lbm_kernels::pool_multi_ffi as mffi;
 use lbm_kernels::{KernelError, check};
 
+use crate::Split;
 use crate::devbuf::DeviceBuf;
 use crate::tree::{self, Derived, List, MapArgs, Pool, TreeExec};
 
@@ -472,30 +473,76 @@ fn packed_len(bufs: &[u64], n: usize) -> usize {
     bufs.iter().map(|&b| b as usize * n).sum()
 }
 
-pub(crate) fn host_gather(bufs: &[HostRows], slots: &[u64]) -> Result<Vec<u8>, KernelError> {
+/// Bytes of packed rows one thread of an exchange copies at least: a message of a few
+/// megabytes is copied sooner than threads for it are started.
+const EXCHANGE_GRAIN_BYTES: u64 = 4 << 20;
+
+/// The split of the copy of `n` rows of `row_bytes` between a buffer and packed rows: at most
+/// the threads of `split`, ranges of at least [`EXCHANGE_GRAIN_BYTES`].
+fn rows_split(split: Split, row_bytes: u64) -> Split {
+    Split {
+        threads: split.threads,
+        grain: (EXCHANGE_GRAIN_BYTES / row_bytes.max(1)).max(1),
+    }
+}
+
+/// A pointer the ranges of one copy share: each range reads, or writes, the rows of its own
+/// entries of the list.
+#[derive(Clone, Copy)]
+struct RowsPtr(*mut c_void);
+// SAFETY: see the type; the copy ends before the buffers are used otherwise.
+unsafe impl Send for RowsPtr {}
+unsafe impl Sync for RowsPtr {}
+
+/// The rows of `slots` of every buffer, packed; on the threads of `split`.
+pub(crate) fn host_gather(
+    bufs: &[HostRows],
+    slots: &[u64],
+    split: Split,
+) -> Result<Vec<u8>, KernelError> {
     let n = slots.len();
-    let mut out = vec![0u8; packed_len(&bufs.iter().map(|b| b.row_bytes).collect::<Vec<_>>(), n)];
+    let len = packed_len(&bufs.iter().map(|b| b.row_bytes).collect::<Vec<_>>(), n);
+    // not filled with zeros first: the copies below write every byte (n rows of every buffer)
+    let mut out: Vec<u8> = Vec::with_capacity(len);
     let mut at = 0usize;
     for b in bufs {
-        // SAFETY: the base holds n_rows rows (checked by the element function per slot), the
-        // packed part holds n rows from `at`.
-        check(unsafe {
-            mffi::lbm_pool_cpu_gather_rows(
-                b.base,
-                b.row_bytes,
-                b.n_rows,
-                slots.as_ptr(),
-                0,
-                n as u64,
-                out.as_mut_ptr().add(at) as *mut c_void,
-            )
+        let base = RowsPtr(b.base);
+        // SAFETY: `at` + n rows of this buffer end inside the capacity.
+        let packed = RowsPtr(unsafe { out.as_mut_ptr().add(at) } as *mut c_void);
+        let (row_bytes, n_rows) = (b.row_bytes, b.n_rows);
+        crate::split::run(n as u64, rows_split(split, row_bytes), |_, begin, end| {
+            let (base, packed) = (base, packed);
+            // SAFETY: the base holds n_rows rows (checked by the element function per slot), the
+            // packed part holds n rows from `at`; the ranges write the rows of their own
+            // entries.
+            check(unsafe {
+                mffi::lbm_pool_cpu_gather_rows(
+                    base.0,
+                    row_bytes,
+                    n_rows,
+                    slots.as_ptr(),
+                    begin,
+                    end,
+                    packed.0,
+                )
+            })
         })?;
         at += b.row_bytes as usize * n;
     }
+    // SAFETY: every range of every buffer returned without an error, so all `len` bytes are
+    // written.
+    unsafe { out.set_len(len) };
     Ok(out)
 }
 
-pub(crate) fn host_scatter(bufs: &[HostRows], slots: &[u64], packed: &[u8]) -> Result<(), KernelError> {
+/// Writes rows packed by [`host_gather`] into the slots `slots`, on the threads of `split`.
+/// The slots are distinct, as the GPU's scatter needs them too: every row is written once.
+pub(crate) fn host_scatter(
+    bufs: &[HostRows],
+    slots: &[u64],
+    packed: &[u8],
+    split: Split,
+) -> Result<(), KernelError> {
     let n = slots.len();
     if packed.len() != packed_len(&bufs.iter().map(|b| b.row_bytes).collect::<Vec<_>>(), n) {
         return Err(KernelError::invalid(format!(
@@ -505,17 +552,24 @@ pub(crate) fn host_scatter(bufs: &[HostRows], slots: &[u64], packed: &[u8]) -> R
     }
     let mut at = 0usize;
     for b in bufs {
-        // SAFETY: as in `host_gather`.
-        check(unsafe {
-            mffi::lbm_pool_cpu_scatter_rows(
-                b.base,
-                b.row_bytes,
-                b.n_rows,
-                slots.as_ptr(),
-                0,
-                n as u64,
-                packed.as_ptr().add(at) as *const c_void,
-            )
+        let base = RowsPtr(b.base);
+        // SAFETY: the length was checked above.
+        let rows = RowsPtr(unsafe { packed.as_ptr().add(at) } as *mut c_void);
+        let (row_bytes, n_rows) = (b.row_bytes, b.n_rows);
+        crate::split::run(n as u64, rows_split(split, row_bytes), |_, begin, end| {
+            let (base, rows) = (base, rows);
+            // SAFETY: as in `host_gather`; the packed rows are only read.
+            check(unsafe {
+                mffi::lbm_pool_cpu_scatter_rows(
+                    base.0,
+                    row_bytes,
+                    n_rows,
+                    slots.as_ptr(),
+                    begin,
+                    end,
+                    rows.0 as *const c_void,
+                )
+            })
         })?;
         at += b.row_bytes as usize * n;
     }

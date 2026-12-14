@@ -269,12 +269,12 @@ impl SlotFields {
 impl crate::multi::SlotRows for SlotFields {
     fn gather(&mut self, slots: &[u64]) -> Result<Vec<u8>, KernelError> {
         self.check("SlotFields::gather")?;
-        crate::multi::host_gather(&self.rows(), slots)
+        crate::multi::host_gather(&self.rows(), slots, crate::Split::serial())
     }
 
     fn scatter(&mut self, slots: &[u64], packed: &[u8]) -> Result<(), KernelError> {
         self.check("SlotFields::scatter")?;
-        crate::multi::host_scatter(&self.rows(), slots, packed)
+        crate::multi::host_scatter(&self.rows(), slots, packed, crate::Split::serial())
     }
 }
 

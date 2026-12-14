@@ -1845,6 +1845,11 @@ pub enum FineLevels {
 
 /// `[devices.balance]`: moving patches between the CPU and the GPUs from measured step
 /// times. Every key may change while a run is in progress.
+///
+/// The compressible run on the AMR pool reads the two memory keys, and `enabled` with
+/// `tolerance` at its start: with measured speeds and several devices it places the patches of
+/// the next regrid by the time each device was busy in the steps, when the busiest was busier
+/// than the least busy by more than `tolerance` (`docs/spec/amr_pool.md` 14.55, C-D87).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BalanceConfig {

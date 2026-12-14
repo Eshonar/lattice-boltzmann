@@ -31,6 +31,9 @@ pub struct CpuTree {
     /// The NUMA node of this device (amr_pool.md 14.53): its step fields are asked to live
     /// there and its step thread is bound there.
     numa_node: Option<u32>,
+    /// One zero per cell of the slots of the compressible fields: the flags of the merge of
+    /// pushed rows (`comp_merge`), made at the first merge and never written.
+    all_fluid: Vec<u8>,
 }
 
 /// A node view that the ranges of one pass share; each range writes its own elements.
@@ -104,6 +107,7 @@ impl CpuTree {
             slots_fixed: false,
             groups_fixed: false,
             numa_node: None,
+            all_fluid: Vec::new(),
         })
     }
 
@@ -715,6 +719,18 @@ impl crate::comp_move::CompMoveExec for CpuTree {
 
 // ==================== multi-level step (step.rs)
 
+/// Packed rows as 8-byte words for a merge: the bytes themselves where they lie on a word
+/// boundary (a buffer of the allocator does), else a copy.
+fn packed_words(packed: &[u8]) -> std::borrow::Cow<'_, [u64]> {
+    // SAFETY: every bit pattern is a u64.
+    let (head, words, tail) = unsafe { packed.align_to::<u64>() };
+    if head.is_empty() && tail.is_empty() {
+        std::borrow::Cow::Borrowed(words)
+    } else {
+        packed.as_chunks::<8>().0.iter().map(|w| u64::from_ne_bytes(*w)).collect()
+    }
+}
+
 /// A value that the ranges of one step pass share read-only (raw pointers inside).
 #[derive(Clone, Copy)]
 struct Ptr<T>(T);
@@ -1071,7 +1087,7 @@ impl crate::step::StepExec for CpuTree {
 
     fn step_gather(&mut self, f: &mut Self::StepFields, rows: crate::step::Rows, slots: &[u64]) -> Result<Vec<u8>, KernelError> {
         let b = host_rows(f, rows, "CpuTree::step_gather")?;
-        crate::multi::host_gather(&[b], slots)
+        crate::multi::host_gather(&[b], slots, self.step_split())
     }
 
     fn step_scatter(
@@ -1082,7 +1098,7 @@ impl crate::step::StepExec for CpuTree {
         packed: &[u8],
     ) -> Result<(), KernelError> {
         let b = host_rows(f, rows, "CpuTree::step_scatter")?;
-        crate::multi::host_scatter(&[b], slots, packed)
+        crate::multi::host_scatter(&[b], slots, packed, self.step_split())
     }
 
     fn step_merge(
@@ -1108,8 +1124,7 @@ impl crate::step::StepExec for CpuTree {
         if slots.is_empty() {
             return Ok(());
         }
-        // the rows as 8-byte words, aligned
-        let words: Vec<u64> = packed.chunks_exact(8).map(|w| u64::from_ne_bytes(w.try_into().unwrap())).collect();
+        let words = packed_words(packed);
         let raw = self.step_raw(f, who)?;
         let owner = Ptr(f.owner.as_ptr());
         let list = Ptr(slots.as_ptr());
@@ -1596,7 +1611,7 @@ impl crate::comp_step::CompStepExec for CpuTree {
         slots: &[u64],
     ) -> Result<Vec<u8>, KernelError> {
         let b = f.host_rows(rows, "CpuTree::comp_gather")?;
-        crate::multi::host_gather(&b, slots)
+        crate::multi::host_gather(&b, slots, self.step_split())
     }
 
     fn comp_scatter(
@@ -1607,7 +1622,7 @@ impl crate::comp_step::CompStepExec for CpuTree {
         packed: &[u8],
     ) -> Result<(), KernelError> {
         let b = f.host_rows(rows, "CpuTree::comp_scatter")?;
-        crate::multi::host_scatter(&b, slots, packed)
+        crate::multi::host_scatter(&b, slots, packed, self.step_split())
     }
 
     fn comp_merge(
@@ -1627,20 +1642,24 @@ impl crate::comp_step::CompStepExec for CpuTree {
                 slots.len()
             )));
         }
-        // the merge's flags: every cell fluid (comp_step::merge_view, 14.29)
-        let all_fluid = vec![0u8; f.n_slots() as usize * crate::comp_step::CELLS];
+        // the merge's flags: every cell fluid (comp_step::merge_view, 14.29). One buffer of
+        // zeros for the slots of the fields, kept between the merges: a new one at every
+        // message is a pass over the cells of the whole pool
+        let cells = f.n_slots() as usize * crate::comp_step::CELLS;
+        if self.all_fluid.len() != cells {
+            self.all_fluid = vec![0u8; cells];
+        }
         let view = Ptr(f.merge_view(
             &self.tables[Table::Nbr.id() as usize],
             &self.tables[Table::Origin.id() as usize],
             parity,
-            &all_fluid,
+            &self.all_fluid,
             who,
         )?);
         if slots.is_empty() {
             return Ok(());
         }
-        // the rows as 8-byte words, aligned
-        let words: Vec<u64> = packed.chunks_exact(8).map(|w| u64::from_ne_bytes(w.try_into().unwrap())).collect();
+        let words = packed_words(packed);
         let owner = Ptr(f.owner.as_ptr());
         let list = Ptr(slots.as_ptr());
         let rows = Ptr(words.as_ptr() as *const std::ffi::c_void);
