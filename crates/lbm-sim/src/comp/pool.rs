@@ -56,7 +56,11 @@ use lbm_mesh::PatchKey;
 use lbm_pool::comp_devices::{self, CompDevice, CompLinks, CompStepDevice, Lane};
 use lbm_pool::comp_indicate::CompIndicateExec;
 use lbm_pool::comp_open::{CompOpen as PoolOpen, CompOpenExec, FACES, Face, Layer, join_snapshots};
-use lbm_pool::comp_step::{CompMultiStep, CompRows, CompStepExec, CompStepFields, GpuCompStepFields, M_ROWS, comp_level_params};
+use lbm_pool::comp_step::{
+    CompMultiStep, CompRows, CompStepExec, CompStepFields, GpuCompStepFields, M_ROWS,
+    comp_level_params,
+};
+use lbm_pool::compute::SharedDevice;
 use lbm_pool::data_move::MoveExec;
 use lbm_pool::indicator::{IndicatorParams, PatchIndicator};
 use lbm_pool::multi::{self, Cuts, Placement};
@@ -134,6 +138,9 @@ const MEASURE_LIMIT: Duration = Duration::from_secs(12);
 
 // ------------------------------------------------------------------ devices
 
+mod adapters;
+pub use adapters::{AdapterFactory, register_adapter};
+
 /// A device of the pool (`amr_pool.md` 14.32, C-D37).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolDevice {
@@ -144,6 +151,8 @@ pub enum PoolDevice {
     /// The CPU threads of a NUMA node and the memory of that node (`devices.cpu_nodes`,
     /// `amr_pool.md` 14.53; Linux).
     CpuNode(u32),
+    /// Registered engine and its host-visible memory domain.
+    Adapter(&'static str, u32),
 }
 
 impl PoolDevice {
@@ -152,6 +161,9 @@ impl PoolDevice {
     /// CUDA a run of both devices does not go on with the CPU alone: no CUDA device at all
     /// is an error, and so is a `devices.gpus` none of whose devices exists.
     pub fn of_run(owner: Owner, config: &Config) -> Result<Vec<PoolDevice>, SimError> {
+        if owner == Owner::Both && config.devices.pool.is_some() {
+            return adapters::configured(config);
+        }
         let owner = owner.on_this_machine()?;
         let devices = Self::of(owner, config);
         if owner == Owner::Both && !devices.iter().any(|d| matches!(d, PoolDevice::Gpu(_))) {
@@ -204,6 +216,7 @@ impl PoolDevice {
 
     fn name(self, threads: usize) -> String {
         match self {
+            PoolDevice::Adapter(name, id) => format!("{name}:{id}"),
             PoolDevice::Gpu(i) => format!("GPU {i}"),
             PoolDevice::Cpu => format!("CPU ({threads} threads)"),
             PoolDevice::CpuNode(n) => format!("CPU on NUMA node {n} ({threads} threads)"),
@@ -211,8 +224,15 @@ impl PoolDevice {
     }
 
     /// The CPU tree of a CPU device: bound to its NUMA node for a [`PoolDevice::CpuNode`].
-    fn cpu_tree(self, threads: usize) -> Result<CpuTree, KernelError> {
+    fn cpu_tree(
+        self,
+        threads: usize,
+        shared: &Option<SharedDevice>,
+    ) -> Result<CpuTree, KernelError> {
         let tree = CpuTree::new(1, 1, Split::new(threads))?;
+        if let Some(device) = shared {
+            return Ok(tree.with_device(device.clone()));
+        }
         Ok(match self {
             PoolDevice::CpuNode(n) => tree.on_numa_node(n),
             _ => tree,
@@ -271,9 +291,13 @@ fn numa_notes(devices: &[PoolDevice], threads: usize) -> Result<Vec<String>, Sim
 /// A node pool the run steps on: host fields for the CPU, device fields for a GPU.
 // ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
 trait PoolDev: CompOpenExec + CompIndicateExec + CompWallPartExec + PlanExec + Sized {
-// ==================== compressible pool walls: end
-    /// The step fields of this device from host fields.
-    fn upload(&self, host: &CompStepFields) -> Result<Self::CompStepFields, KernelError>;
+    // ==================== compressible pool walls: end
+    /// Initialize a speed probe directly in mapped memory or upload it to CUDA.
+    fn probe(
+        &self,
+        slots: u64,
+        init: impl FnOnce(&mut CompStepFields),
+    ) -> Result<Self::CompStepFields, KernelError>;
     /// The step fields of this device with `slots` slots, made where they live (C-D53): zeros,
     /// every cell fluid, E none.
     fn fields(&self, slots: u64) -> Result<Self::CompStepFields, KernelError>;
@@ -282,18 +306,20 @@ trait PoolDev: CompOpenExec + CompIndicateExec + CompWallPartExec + PlanExec + S
 }
 
 impl PoolDev for CpuTree {
-    fn upload(&self, host: &CompStepFields) -> Result<CompStepFields, KernelError> {
-        let f = host.clone();
-        if let Some(node) = self.numa_node() {
-            let _ = f.prefer_node(node);
-        }
-        Ok(f)
+    fn probe(
+        &self,
+        slots: u64,
+        init: impl FnOnce(&mut CompStepFields),
+    ) -> Result<CompStepFields, KernelError> {
+        let mut fields = self.fields(slots)?;
+        init(&mut fields);
+        Ok(fields)
     }
 
     fn fields(&self, slots: u64) -> Result<CompStepFields, KernelError> {
-        let f = CompStepFields::new_aa(slots);
+        let f = self.step_fields(slots, true)?;
         if let Some(node) = self.numa_node() {
-            // a refusal of the system was told at the start (14.53)
+            // The metadata follows the fields when the system allows it.
             let _ = f.prefer_node(node);
         }
         Ok(f)
@@ -309,8 +335,14 @@ impl PoolDev for CpuTree {
 }
 
 impl PoolDev for GpuTree {
-    fn upload(&self, host: &CompStepFields) -> Result<GpuCompStepFields, KernelError> {
-        GpuCompStepFields::upload(self.device(), host)
+    fn probe(
+        &self,
+        slots: u64,
+        init: impl FnOnce(&mut CompStepFields),
+    ) -> Result<GpuCompStepFields, KernelError> {
+        let mut host = CompStepFields::new_aa(slots);
+        init(&mut host);
+        GpuCompStepFields::upload(self.device(), &host)
     }
 
     fn fields(&self, slots: u64) -> Result<GpuCompStepFields, KernelError> {
@@ -626,6 +658,7 @@ pub struct CompPoolRun {
     commands: CompCommands,
     /// The devices, device `d` of the cuts at `d` (C-D37).
     kinds: Vec<PoolDevice>,
+    shared: Vec<Option<SharedDevice>>,
     /// The pools and speeds the patches are placed by (`amr_pool.md` 14.39).
     rule: Rule,
     /// The cuts of the present placement (C-D51).
@@ -732,10 +765,27 @@ impl SideRoom {
 
 impl Transit {
     /// A lane from device `home` to a buffer of `slots` slots on device `buffer`.
-    fn new(kinds: &[PoolDevice], threads: usize, home: usize, buffer: usize, slots: u64, fixed: Option<u64>) -> Result<Transit, SimError> {
+    fn new(
+        kinds: &[PoolDevice],
+        threads: usize,
+        home: usize,
+        buffer: usize,
+        slots: u64,
+        fixed: Option<u64>,
+    ) -> Result<Transit, SimError> {
+        if [home, buffer]
+            .iter()
+            .any(|&i| matches!(kinds[i], PoolDevice::Adapter(..)))
+        {
+            return Err(SimError::Invalid(
+                "shared pools do not support asynchronous transit".into(),
+            ));
+        }
         let exec: Box<dyn TransitExec> = match kinds[buffer] {
             PoolDevice::Gpu(index) => Box::new(GpuTransit::new(index, slots)?),
-            PoolDevice::Cpu | PoolDevice::CpuNode(_) => Box::new(CpuTransit::new(slots, Split::new(threads))),
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) | PoolDevice::Adapter(..) => {
+                Box::new(CpuTransit::new(slots, Split::new(threads)))
+            }
         };
         let mut lane = Lane::new(home, exec, threads);
         lane.buffer_threads = buffer_threads(kinds, threads);
@@ -756,15 +806,22 @@ impl Transit {
 /// when no device is the CPU.
 fn buffer_threads(kinds: &[PoolDevice], threads: usize) -> usize {
     let cores = std::thread::available_parallelism().map_or(threads, |n| n.get());
-    let cpus = kinds.iter().filter(|k| k.is_cpu()).count();
-    if cpus > 0 { cores.saturating_sub(threads * cpus).max(1) } else { cores }
+    let cpus = kinds
+        .iter()
+        .filter(|k| !matches!(k, PoolDevice::Gpu(_)))
+        .count();
+    if cpus > 0 {
+        cores.saturating_sub(threads * cpus).max(1)
+    } else {
+        cores
+    }
 }
 
 /// Sets of fields of a transit buffer on a device of kind `kind` (C-D69).
 fn buffer_sets(kind: PoolDevice) -> u64 {
     match kind {
         PoolDevice::Gpu(_) => GpuTransit::SETS as u64,
-        PoolDevice::Cpu | PoolDevice::CpuNode(_) => 1,
+        PoolDevice::Cpu | PoolDevice::CpuNode(_) | PoolDevice::Adapter(..) => 1,
     }
 }
 // ==================== async load movement: end
@@ -805,8 +862,13 @@ impl TransitSize {
     /// Bytes of the buffer on its device and in host memory.
     fn buffer_bytes(&self, kinds: &[PoolDevice]) -> (u64, u64) {
         match kinds[self.buffer] {
-            PoolDevice::Gpu(_) => (self.slots * GpuTransit::DEVICE_BYTES, self.slots * GpuTransit::HOST_BYTES),
-            PoolDevice::Cpu | PoolDevice::CpuNode(_) => (0, self.slots * CpuTransit::HOST_BYTES),
+            PoolDevice::Gpu(_) => (
+                self.slots * GpuTransit::DEVICE_BYTES,
+                self.slots * GpuTransit::HOST_BYTES,
+            ),
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) | PoolDevice::Adapter(..) => {
+                (0, self.slots * CpuTransit::HOST_BYTES)
+            }
         }
     }
 
@@ -1698,19 +1760,18 @@ fn speed_of<E: PoolDev>(mut ex: E, s: &Setup, storage: Storage, df: &[f64; Q], a
     tree::load(&mut ex, &level0_forest(tbox)?)?;
     let d = tree::derive(&mut ex, &tbox)?;
     let cap = ex.capacity(PoolKind::Slots)?;
-    let mut host = CompStepFields::new_aa(cap);
     let mut bits = [0u64; Q];
     cell::encode(storage, df, &mut bits)?;
-    for s in 0..cap as usize {
-        for c in 0..PATCH_CELLS {
-            for (q, &b) in bits.iter().enumerate() {
-                host.f[0][(s * Q + q) * PATCH_CELLS + c] = b;
+    let mut f = ex.probe(cap, |host| {
+        for s in 0..cap as usize {
+            for c in 0..PATCH_CELLS {
+                for (q, &b) in bits.iter().enumerate() {
+                    host.f[0][(s * Q + q) * PATCH_CELLS + c] = b;
+                }
+                host.comp.a[s * PATCH_CELLS + c] = a_inf;
             }
-            host.comp.a[s * PATCH_CELLS + c] = a_inf;
         }
-    }
-    let mut f = ex.upload(&host)?;
-    drop(host);
+    })?;
     let mut ms = CompMultiStep::new(&mut ex, &mut f, &d, &s.params[..1], 0)?;
     ms.step(&mut ex, &mut f)?;
     ms.sync(&mut ex, &mut f)?;
@@ -1776,12 +1837,20 @@ fn raw_of<E: PoolDev>(mut ex: E, threads: usize, forest: &Forest) -> Result<Raw<
 /// The trees of the devices `kinds` loaded with `forest`, each with its trial tree, and the
 /// outline of the tree with the nodes it has once its ghost groups are made. The forest ends
 /// here: the host holds no copy of the tree while the pools are made.
-fn load_devs(setup: &Setup, threads: usize, kinds: &[PoolDevice], forest: Forest) -> Result<(Vec<RawDev>, Outline, u64), SimError> {
+fn load_devs(
+    setup: &Setup,
+    threads: usize,
+    kinds: &[PoolDevice],
+    shared: &[Option<SharedDevice>],
+    forest: Forest,
+) -> Result<(Vec<RawDev>, Outline, u64), SimError> {
     let mut raws = Vec::with_capacity(kinds.len());
-    for &kind in kinds {
+    for (&kind, pair) in kinds.iter().zip(shared) {
         raws.push(match kind {
-            PoolDevice::Gpu(index) => RawDev::Gpu(raw_of(GpuTree::new(index, 1, 1)?, threads, &forest)?),
-            PoolDevice::Cpu | PoolDevice::CpuNode(_) => RawDev::Cpu(raw_of(kind.cpu_tree(threads)?, threads, &forest)?),
+            PoolDevice::Gpu(index) => {
+                RawDev::Gpu(raw_of(GpuTree::new(index, 1, 1)?, threads, &forest)?)
+            }
+            _ => RawDev::Cpu(raw_of(kind.cpu_tree(threads, pair)?, threads, &forest)?),
         });
     }
     drop(forest);
@@ -1798,8 +1867,10 @@ fn gpu_free(kinds: &[PoolDevice]) -> Result<Vec<Option<u64>>, SimError> {
     kinds
         .iter()
         .map(|&k| match k {
-            PoolDevice::Gpu(index) => Ok(Some(lbm_kernels::gpu::gpu_info(index)?.free_bytes as u64)),
-            PoolDevice::Cpu | PoolDevice::CpuNode(_) => Ok(None),
+            PoolDevice::Gpu(index) => {
+                Ok(Some(lbm_kernels::gpu::gpu_info(index)?.free_bytes as u64))
+            }
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) | PoolDevice::Adapter(..) => Ok(None),
         })
         .collect()
 }
@@ -1842,7 +1913,7 @@ fn rooms(
                     None => free,
                 })
             }
-            PoolDevice::Cpu | PoolDevice::CpuNode(_) => None,
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) | PoolDevice::Adapter(..) => None,
         });
     }
     let mut mirrored = own.iter().flatten().fold(0u64, |a, &r| a.saturating_add(r));
@@ -2434,10 +2505,16 @@ impl CompPoolRun {
         if devices.is_empty() {
             return Err(SimError::Invalid("the pool has no devices".into()));
         }
-        // the CPU devices on NUMA nodes share the threads (14.53)
-        let threads = cpu_threads.unwrap_or_else(|| config.devices.resolved_cpu_threads()).max(1);
-        let on_nodes = devices.iter().filter(|d| matches!(d, PoolDevice::CpuNode(_))).count();
-        let threads = threads.checked_div(on_nodes).map_or(threads, |t| t.max(1));
+        // Mapped devices also use host threads for hooks and fallback passes.
+        let threads = cpu_threads
+            .unwrap_or_else(|| config.devices.resolved_cpu_threads())
+            .max(1);
+        let shared = adapters::open(devices)?;
+        let groups = devices
+            .iter()
+            .filter(|d| !matches!(d, PoolDevice::Gpu(_)))
+            .count();
+        let threads = (threads / groups.max(1)).max(1);
         let numa_notes = numa_notes(devices, threads)?;
         let nd = devices.len();
         let given = match placing {
@@ -2575,14 +2652,18 @@ impl CompPoolRun {
             None if nd == 1 => vec![1.0],
             None => {
                 let mut speeds = Vec::with_capacity(nd);
-                for &d in devices {
+                for (&d, pair) in devices.iter().zip(&shared) {
                     let (speed, first, windows) = match d {
-                        PoolDevice::Gpu(index) => speed_of(GpuTree::new(index, 1, 1)?, &setup, storage, &df, a_inf)?,
-                        PoolDevice::Cpu => speed_of(d.cpu_tree(threads)?, &setup, storage, &df, a_inf)?,
+                        PoolDevice::Gpu(index) => {
+                            speed_of(GpuTree::new(index, 1, 1)?, &setup, storage, &df, a_inf)?
+                        }
+                        PoolDevice::Cpu | PoolDevice::Adapter(..) => {
+                            speed_of(d.cpu_tree(threads, pair)?, &setup, storage, &df, a_inf)?
+                        }
                         PoolDevice::CpuNode(node) => {
                             // measured on its node: the threads of the passes inherit the binding
                             let _bound = lbm_pool::numa::bind_thread(node).ok();
-                            speed_of(d.cpu_tree(threads)?, &setup, storage, &df, a_inf)?
+                            speed_of(d.cpu_tree(threads, pair)?, &setup, storage, &df, a_inf)?
                         }
                     };
                     // ==================== settled speeds: begin (amr_pool.md 14.48, C-D78)
@@ -2616,7 +2697,7 @@ impl CompPoolRun {
         // ==================== compressible pool walls: end
         lap("first grid");
         // ==================== placement: begin (amr_pool.md 14.39)
-        let (mut raws, outline, nodes) = load_devs(&setup, threads, devices, forest)?;
+        let (mut raws, outline, nodes) = load_devs(&setup, threads, devices, &shared, forest)?;
         lap("trees");
         let budget = if config.regrid_interval(0) > 0 {
             config.cell_limit(POOL_BYTES_PER_CELL).map(|b| b / PATCH_CELLS as u64)
@@ -2644,14 +2725,36 @@ impl CompPoolRun {
                         wall_bytes as f64 / (1u64 << 30) as f64
                     ));
                 }
-                let (bytes, host_reserve) = rooms(config, devices, threads, &free0, wall_bytes, wall_own, &mut notes)?;
+                let (mut bytes, host_reserve) = rooms(
+                    config, devices, threads, &free0, wall_bytes, wall_own, &mut notes,
+                )?;
                 // ==================== load movement: begin (amr_pool.md 14.40.4)
                 // the pools the memory alone gives say which device waits and how many patches
                 // of the finest level the other may come to hold: the lane is sized for those,
                 // and its memory leaves the pools
+                for (d, pair) in shared.iter().enumerate() {
+                    if let Some(limit) = pair.as_ref().and_then(|p| p.memory().capacity()) {
+                        bytes[d] = bytes[d].min(limit.saturating_sub(place::reserve(limit)));
+                        notes.push(format!(
+                            "{}: at most {} bytes after mapping limit and reserve",
+                            devices[d].name(threads),
+                            bytes[d]
+                        ));
+                    }
+                }
                 if nd > 1 {
-                    let alone = Rule::sized(speed.clone(), bytes.clone(), &outline, nodes, &setup.tbox, budget, target_fraction, &mut Vec::new());
-                    lane = TransitSize::of(&alone, &outline, devices);
+                    let alone = Rule::sized(
+                        speed.clone(),
+                        bytes.clone(),
+                        &outline,
+                        nodes,
+                        &setup.tbox,
+                        budget,
+                        target_fraction,
+                        &mut Vec::new(),
+                    );
+                    lane = TransitSize::of(&alone, &outline, devices)
+                        .filter(|t| shared[t.home].is_none() && shared[t.buffer].is_none());
                 }
                 let bytes = match &lane {
                     Some(t) => {
@@ -2794,6 +2897,7 @@ impl CompPoolRun {
             min: config.domain.min,
             commands,
             kinds: devices.to_vec(),
+            shared,
             rule,
             cuts,
             devs,
@@ -2962,10 +3066,18 @@ impl CompPoolRun {
         Ok(())
     }
 
+    fn check_shared(&self) -> Result<(), SimError> {
+        for device in self.shared.iter().flatten() {
+            device.ready()?;
+        }
+        Ok(())
+    }
+
     /// Puts the commanded values of the present step into effect (spec 19.2): the body force
     /// of the frame on every level, the face values and the layers' targets, on every device.
     /// A second call changes nothing.
     fn apply_commands(&mut self) -> Result<(), SimError> {
+        self.check_shared()?;
         self.commands.advance(self.step)?;
         let accel = self.commands.accel(self.step)?;
         let op = self.commands.open_params(self.step)?;
@@ -4414,6 +4526,7 @@ impl CompPoolRun {
     /// One regrid now (spec 18.4); records a line in `record` (`amr_indicator.csv`) when given.
     /// Returns a line for the log.
     pub fn regrid(&mut self, config: &Config, record: Option<&Path>) -> Result<String, SimError> {
+        self.check_shared()?;
         let ind = self.indicator_params(config);
         let cfg = self.plan_config(config)?;
         let previous = self.previous;
@@ -4629,7 +4742,14 @@ impl CompPoolRun {
         self.write_checkpoint_as(store, config, false, true)
     }
 
-    fn write_checkpoint_as(&mut self, store: &CheckpointStore, config: &Config, diverged: bool, v1: bool) -> Result<CheckpointInfo, SimError> {
+    fn write_checkpoint_as(
+        &mut self,
+        store: &CheckpointStore,
+        config: &Config,
+        diverged: bool,
+        v1: bool,
+    ) -> Result<CheckpointInfo, SimError> {
+        self.check_shared()?;
         self.settle()?;
         let snapshot = self.open_snapshot()?;
         // ==================== compressible pool walls: begin (amr_pool.md 14.26)
@@ -4875,7 +4995,8 @@ impl CompPoolRun {
         }
         // ==================== load movement: end
         self.devs.clear();
-        let (mut raws, outline, _) = load_devs(&self.setup, self.threads, &self.kinds, forest)?;
+        let (mut raws, outline, _) =
+            load_devs(&self.setup, self.threads, &self.kinds, &self.shared, forest)?;
         let mut rule = self.rule.clone();
         size_trees(&mut raws, &rule)?;
         let cuts = first_cuts(&self.setup, &mut raws, &outline, &rule)?;

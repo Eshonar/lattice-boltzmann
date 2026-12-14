@@ -1232,7 +1232,13 @@ impl Config {
 
     fn check_devices(&self, issues: &mut Issues) {
         let d = &self.devices;
-        if d.gpus.is_empty() {
+        if let Err(reason) = d.pool_entries() {
+            issues.add("devices.pool", reason);
+        }
+        if d.pool.is_some() && (self.compressible.is_none() || self.max_level() == 0) {
+            issues.add("devices.pool", "requires a multi-level compressible run");
+        }
+        if d.gpus.is_empty() && d.pool.is_none() {
             issues.add(
                 "devices.gpus",
                 "list at least one GPU: a run always uses the CPU threads and a GPU together",

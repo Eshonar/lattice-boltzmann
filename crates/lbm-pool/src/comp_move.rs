@@ -17,6 +17,7 @@ use lbm_kernels::KernelError;
 
 use crate::data_move::MoveExec;
 use crate::devbuf::DeviceBuf;
+use crate::memory::{Field, Host, Visible};
 use crate::tree::{Derived, List};
 
 const CELLS: usize = 64;
@@ -25,32 +26,54 @@ const NBR: usize = 27;
 /// The finest level a run may have above level 0: `N = 8^10 = 2^30` fits the remainder.
 pub const MAX_LEVELS_BELOW: u8 = 10;
 
+pub(crate) fn cells(slots: u64) -> Result<usize, KernelError> {
+    usize::try_from(slots)
+        .ok()
+        .and_then(|n| n.checked_mul(CELLS))
+        .filter(|&n| n <= usize::MAX / 27)
+        .ok_or_else(|| KernelError::invalid("slot count overflow"))
+}
+
+fn macro_len(n: usize, rows: usize) -> Result<usize, KernelError> {
+    n.checked_mul(rows)
+        .ok_or_else(|| KernelError::invalid("macro size overflow"))
+}
+
 /// Slot-indexed compressible state of the data pool in host memory (`compressible.md` 13.3):
 /// `e` `[slots][64]` (`ENERGY_NONE` = none), `r` `[slots][64]` (the remainder of E in `1/N_l`
 /// of its unit; every slot has one, since a slot may hold any level), `a` `[slots][64]`, `m`
 /// `[slots][n_macro][64]` (drho in entry 0) and `flags` `[slots][64]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompSlotFields {
-    pub e: Vec<i64>,
-    pub r: Vec<u32>,
-    pub a: Vec<f64>,
-    pub m: Vec<f64>,
-    pub flags: Vec<u8>,
+    pub e: Field<i64>,
+    pub r: Field<u32>,
+    pub a: Field<f64>,
+    pub m: Field<f64>,
+    pub flags: Field<u8>,
     pub n_macro: usize,
 }
 
 impl CompSlotFields {
     /// `slots` slots of zeros, all cells fluid; `n_macro` 6 or 7.
     pub fn new(slots: u64, n_macro: usize) -> Self {
-        let s = slots as usize;
-        CompSlotFields {
-            e: vec![0; s * CELLS],
-            r: vec![0; s * CELLS],
-            a: vec![0.0; s * CELLS],
-            m: vec![0.0; s * n_macro * CELLS],
-            flags: vec![0; s * CELLS],
+        let memory: Visible = std::sync::Arc::new(Host::default());
+        Self::in_memory(slots, n_macro, &memory).expect("host slot fields")
+    }
+
+    pub(crate) fn in_memory(
+        slots: u64,
+        n_macro: usize,
+        memory: &Visible,
+    ) -> Result<Self, KernelError> {
+        let n = cells(slots)?;
+        Ok(Self {
+            e: Field::new(memory, n)?,
+            r: Field::new(memory, n)?,
+            a: Field::new(memory, n)?,
+            m: Field::new(memory, macro_len(n, n_macro)?)?,
+            flags: Field::new(memory, n)?,
             n_macro,
-        }
+        })
     }
 
     pub fn slots(&self) -> u64 {
@@ -59,15 +82,21 @@ impl CompSlotFields {
 
     /// Raises the slots to `slots` (never lowers them); new slots hold zeros, fluid.
     pub fn grow(&mut self, slots: u64) {
-        let s = slots as usize;
-        if s * CELLS <= self.flags.len() {
-            return;
+        if slots > self.slots() {
+            *self = self.grown(slots).expect("host slot growth");
         }
-        self.e.resize(s * CELLS, 0);
-        self.r.resize(s * CELLS, 0);
-        self.a.resize(s * CELLS, 0.0);
-        self.m.resize(s * self.n_macro * CELLS, 0.0);
-        self.flags.resize(s * CELLS, 0);
+    }
+
+    pub(crate) fn grown(&self, slots: u64) -> Result<Self, KernelError> {
+        let n = cells(slots)?;
+        Ok(Self {
+            e: self.e.grown(n)?,
+            r: self.r.grown(n)?,
+            a: self.a.grown(n)?,
+            m: self.m.grown(macro_len(n, self.n_macro)?)?,
+            flags: self.flags.grown(n)?,
+            n_macro: self.n_macro,
+        })
     }
 
     pub(crate) fn check(&self, who: &str) -> Result<u64, KernelError> {
@@ -148,7 +177,7 @@ impl GpuCompSlotFields {
     // ==================== fixed pools: begin (amr_pool.md 14.39, C-D49)
     /// `slots` slots of zeros, all cells fluid, E none, made on the device.
     pub fn new(device: i32, slots: u64, n_macro: usize) -> Result<Self, KernelError> {
-        let n = slots as usize * 64;
+        let n = cells(slots)?;
         Ok(GpuCompSlotFields {
             device,
             slots,
@@ -156,11 +185,25 @@ impl GpuCompSlotFields {
             e: DeviceBuf::filled(device, n, lbm_kernels::comp::ENERGY_NONE)?,
             r: DeviceBuf::filled(device, n, 0u32)?,
             a: DeviceBuf::filled(device, n, 0f64)?,
-            m: DeviceBuf::filled(device, n * n_macro, 0f64)?,
+            m: DeviceBuf::filled(device, macro_len(n, n_macro)?, 0f64)?,
             flags: DeviceBuf::filled(device, n, 0u8)?,
         })
     }
     // ==================== fixed pools: end
+
+    pub(crate) fn grown(&self, slots: u64) -> Result<Self, KernelError> {
+        let n = cells(slots)?;
+        Ok(Self {
+            device: self.device,
+            slots,
+            n_macro: self.n_macro,
+            e: self.e.grown(n, lbm_kernels::comp::ENERGY_NONE)?,
+            r: self.r.grown(n, 0u32)?,
+            a: self.a.grown(n, 0f64)?,
+            m: self.m.grown(macro_len(n, self.n_macro)?, 0f64)?,
+            flags: self.flags.grown(n, 0u8)?,
+        })
+    }
 
     pub fn device(&self) -> i32 {
         self.device

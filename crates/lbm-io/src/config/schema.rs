@@ -1740,10 +1740,14 @@ pub struct RunConfig {
 /// is no GPU-only mode. Patches move between the devices while the run is in progress
 /// (`[devices.balance]`). With kernels built without CUDA the CPU threads compute alone,
 /// whatever `gpus` lists. With kernels built with CUDA a run that finds no CUDA device ends
-/// with an error at its start.
+/// with an error at its start. A compressible run with refinement levels may instead name
+/// its devices in `pool` (`docs/spec/amr_pool.md` 14.55); without it this selection applies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceConfig {
+    /// Ordered owners of a compressible AMR pool, e.g. ["gpu:0", "cpu"].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<Vec<String>>,
     /// Threads of the CPU device. 0 uses `RAYON_NUM_THREADS` when it is set (the workspace's
     /// `.cargo/config.toml` sets 48 for the tests), else every logical core. With `cpu_nodes`
     /// the CPU devices share them evenly.
@@ -1766,6 +1770,7 @@ impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
             cpu_threads: 0,
+            pool: None,
             cpu_nodes: Vec::new(),
             gpus: vec![0],
             fine_levels: FineLevels::Speed,
@@ -1775,6 +1780,40 @@ impl Default for DeviceConfig {
 }
 
 impl DeviceConfig {
+    /// Check syntax without probing devices or loading an accelerator runtime.
+    pub fn pool_entries(&self) -> Result<Vec<(&str, Option<u32>)>, String> {
+        let Some(list) = &self.pool else {
+            return Ok(Vec::new());
+        };
+        if !(1..=64).contains(&list.len()) {
+            return Err("expected 1 to 64 pool devices".into());
+        }
+        let mut entries = Vec::new();
+        for item in list {
+            let invalid =
+                || format!("invalid device '{item}', expected cpu, cpu:N, gpu:N or adapter:N");
+            let entry = if item == "cpu" {
+                ("cpu", None)
+            } else {
+                let (name, id) = item.split_once(':').ok_or_else(invalid)?;
+                let index = id.parse::<u32>().map_err(|_| invalid())?;
+                if !name.starts_with(|c: char| c.is_ascii_lowercase())
+                    || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    || (name == "cpu" && index >= 4096)
+                    || (name == "gpu" && index > i32::MAX as u32)
+                {
+                    return Err(invalid());
+                }
+                (name, Some(index))
+            };
+            if entry.0 != "cpu" && entries.contains(&entry) {
+                return Err(format!("duplicate pool device '{item}'"));
+            }
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
     /// Number of CPU threads in effect: `cpu_threads`, or when it is 0 `RAYON_NUM_THREADS`
     /// (a positive number) or the number of logical cores.
     pub fn resolved_cpu_threads(&self) -> usize {

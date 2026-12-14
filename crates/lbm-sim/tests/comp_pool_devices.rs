@@ -7,6 +7,8 @@
 //! bits of one device while the patches fit (P-T6), lower the cell budget or hold the mesh when
 //! they do not (P-T7), and their checkpoints continue on other pools (P-T8).
 
+#[path = "comp_pool_devices/adapters.rs"]
+mod adapters;
 mod common;
 
 use std::path::Path;

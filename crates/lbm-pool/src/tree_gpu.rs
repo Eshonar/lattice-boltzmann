@@ -8,6 +8,7 @@ use lbm_kernels::pool_ffi as ffi;
 use lbm_kernels::{KernelError, check};
 
 use crate::Alloc;
+use crate::compute::{Compute, Cuda, Pass, Target};
 use crate::tree::{List, MapArgs, Nodes, Pool, Table, TreeExec};
 
 /// The node pool of one CUDA device.
@@ -945,8 +946,11 @@ impl crate::comp_step::CompStepExec for GpuTree {
     ) -> Result<(), KernelError> {
         let who = "GpuTree::comp_prepare";
         let cap = self.capacity(Pool::Slots)?;
-        f.fit(cap)?;
         self.comp_fields(f, who)?;
+        if cap > f.n_slots() {
+            self.comp_wait(f)?;
+            f.fit(cap)?;
+        }
         let ranges: Vec<u64> = derived.ranges.iter().flatten().copied().collect();
         // SAFETY: live handle; a device role buffer of n_slots entries; host ranges of
         // 4 n_levels entries.
@@ -1003,19 +1007,19 @@ impl crate::comp_step::CompStepExec for GpuTree {
                 _ => return Err(KernelError::invalid("GpuTree::comp_pass: a window without roles for the fields' slots")),
             }
         }
-        // SAFETY: live handle; device fields of n_slots slots on this device.
-        check(unsafe {
-            lbm_kernels::pool_comp_step_ffi::lbm_pool_tree_gpu_comp_pass(
-                self.raw.as_ptr(),
-                &raw,
-                pass,
-                arg,
-                parity as i32,
+        Cuda(self.device).execute(Pass {
+            target: Target::Cuda {
+                index: self.device,
+                tree: self.raw.as_ptr(),
                 begin,
                 n,
-                prm,
-                f.counter.ptr() as *mut u64,
-            )
+                counter: f.counter.ptr().cast(),
+            },
+            fields: raw,
+            op: pass,
+            arg,
+            parity,
+            params: prm,
         })
     }
 
@@ -1142,7 +1146,12 @@ impl crate::comp_step::CompStepExec for GpuTree {
 
     fn comp_fit(&mut self, f: &mut Self::CompStepFields) -> Result<(), KernelError> {
         let cap = self.capacity(Pool::Slots)?;
-        f.fit(cap)
+        self.comp_fields(f, "GpuTree::comp_fit")?;
+        if cap > f.n_slots() {
+            self.comp_wait(f)?;
+            f.fit(cap)?;
+        }
+        Ok(())
     }
 
     // ==================== load movement: begin (amr_pool.md 14.40)

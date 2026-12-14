@@ -39,6 +39,7 @@ use lbm_kernels::ffi::{LBM_STORAGE_FP64, LBM_STORAGE_FX64, LBM_STORAGE_INT64};
 use crate::comp_move::{CompMoveExec, CompSlotFields, GpuCompSlotFields, MAX_LEVELS_BELOW};
 use crate::data_move::Moved;
 use crate::devbuf::DeviceBuf;
+use crate::memory::{Field, Host, Visible};
 use crate::step::{REFLUX_K, Reflux, StepOp};
 use crate::tree::{Derived, List, Pool, Table, TreeExec};
 
@@ -117,11 +118,11 @@ pub fn comp_level_params(p0: &CompParams, l: usize) -> Result<CompParams, Kernel
 /// parity: natural at parity 0, swapped at parity 1.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompStepFields {
-    pub f: [Vec<u64>; 2],
+    pub f: [Field<u64>; 2],
     /// One F buffer, the AA layout (14.16).
     pub(crate) aa: bool,
     pub comp: CompSlotFields,
-    pub flux: Vec<i64>,
+    pub flux: Field<i64>,
     pub(crate) role: Vec<u8>,
     /// The device that owns each slot's patch (several devices, 14.14).
     pub(crate) owner: Vec<u8>,
@@ -156,14 +157,42 @@ impl CompStepFields {
     /// [`CompStepFields::new`] with two F buffers, or with `aa` one: the second buffer of a
     /// large pool is never allocated (amr_pool.md 14.39, C-D49).
     fn made(slots: u64, aa: bool) -> Self {
+        Self::in_memory(slots, aa, std::sync::Arc::new(Host::default())).expect("host step fields")
+    }
+
+    // Capacity covers live slot arrays, including both generations during growth.
+    // The backend also accounts for its own alignment and registration overhead.
+    fn check_capacity(memory: &Visible, aa: bool, slots: u64, old: u64) -> Result<(), KernelError> {
+        if let Some(limit) = memory.capacity() {
+            let words = Q * if aa { 1 } else { 2 } + M_ROWS + 3 + 2;
+            let bytes = (words * 8 + 4 + 1) * CELLS;
+            if u128::from(slots) + u128::from(old) > u128::from(limit) / bytes as u128 {
+                return Err(KernelError::invalid(format!(
+                    "mapped slot capacity {limit} bytes exceeded by {slots} new and {old} old slots"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocate the slot data once in a host-visible domain. Tree metadata stays on the host.
+    pub fn in_memory(slots: u64, aa: bool, memory: Visible) -> Result<Self, KernelError> {
+        if !memory.access().host_visible() {
+            return Err(KernelError::invalid("step fields require a host mapping"));
+        }
+        Self::check_capacity(&memory, aa, slots, 0)?;
+        let cells = crate::comp_move::cells(slots)?;
         let n = slots as usize;
-        let mut comp = CompSlotFields::new(slots, M_ROWS);
-        comp.e.iter_mut().for_each(|e| *e = ENERGY_NONE);
-        CompStepFields {
-            f: [vec![0; n * Q * CELLS], if aa { Vec::new() } else { vec![0; n * Q * CELLS] }],
+        let mut comp = CompSlotFields::in_memory(slots, M_ROWS, &memory)?;
+        comp.e.fill(ENERGY_NONE);
+        Ok(CompStepFields {
+            f: [
+                Field::new(&memory, cells * Q)?,
+                Field::new(&memory, if aa { 0 } else { cells * Q })?,
+            ],
             aa,
             comp,
-            flux: vec![0; n * 3 * CELLS],
+            flux: Field::new(&memory, cells * 3)?,
             role: vec![0; n],
             owner: vec![0; n],
             acc: Vec::new(),
@@ -174,7 +203,7 @@ impl CompStepFields {
             window: None,
             window_on: false,
             window_lists: Default::default(),
-        }
+        })
     }
 
     /// `slots` slots as [`CompStepFields::new`] makes them, with one F buffer: the AA layout
@@ -251,18 +280,27 @@ impl CompStepFields {
 
     /// Raises every buffer to `slots` slots (new slots hold zeros, fluid, E none).
     pub fn grow(&mut self, slots: u64) {
-        let old = self.n_slots() as usize;
-        if slots as usize <= old {
-            return;
+        self.try_grow(slots).expect("host step field growth");
+    }
+
+    /// Keep all old addresses valid until every replacement has succeeded.
+    pub fn try_grow(&mut self, slots: u64) -> Result<(), KernelError> {
+        if slots <= self.n_slots() {
+            return Ok(());
         }
+        Self::check_capacity(self.f[0].memory(), self.aa, slots, self.n_slots())?;
+        let cells = crate::comp_move::cells(slots)?;
         let n = slots as usize;
-        self.comp.grow(slots);
-        self.comp.e[old * CELLS..].iter_mut().for_each(|e| *e = ENERGY_NONE);
-        let nf = if self.aa { 1 } else { 2 };
-        for f in &mut self.f[..nf] {
-            f.resize(n * Q * CELLS, 0);
+        let mut comp = self.comp.grown(slots)?;
+        comp.e[self.comp.e.len()..].fill(ENERGY_NONE);
+        let flux = self.flux.grown(cells * 3)?;
+        let f0 = self.f[0].grown(cells * Q)?;
+        if !self.aa {
+            self.f[1] = self.f[1].grown(cells * Q)?;
         }
-        self.flux.resize(n * 3 * CELLS, 0);
+        self.f[0] = f0;
+        self.flux = flux;
+        self.comp = comp;
         self.role.resize(n, 0);
         self.owner.resize(n, 0);
         if !self.wall_mask.is_empty() {
@@ -272,6 +310,7 @@ impl CompStepFields {
         self.window = None;
         self.window_on = false;
         self.window_lists.clear();
+        Ok(())
     }
 
     /// The kernels' view of the fields with the tree's kernel rows `nbr` and slot origins
@@ -597,17 +636,28 @@ impl GpuCompStepFields {
         if slots <= self.n_slots() {
             return Ok(());
         }
-        let mut h = self.download()?;
-        h.grow(slots);
-        let dev = self.device();
-        let up = GpuCompStepFields::upload(dev, &h)?;
-        self.comp = up.comp;
-        self.f = up.f;
-        self.flux = up.flux;
-        self.role = DeviceBuf::with(dev, &h.role)?;
-        self.owner = DeviceBuf::with(dev, &h.owner)?;
-        self.range = up.range;
-        self.wall_mask = up.wall_mask;
+        let cells = crate::comp_move::cells(slots)?;
+        let n = slots as usize;
+        let comp = self.comp.grown(slots)?;
+        let f = self
+            .f
+            .iter()
+            .map(|b| b.grown(cells * Q, 0u64))
+            .collect::<Result<_, _>>()?;
+        let flux = self.flux.grown(cells * 3, 0i64)?;
+        let role = self.role.grown(n, 0u8)?;
+        let owner = self.owner.grown(n, 0u8)?;
+        self.wall_mask = self
+            .wall_mask
+            .as_ref()
+            .map(|b| b.grown(n, 0u64))
+            .transpose()?;
+        self.comp = comp;
+        self.f = f;
+        self.flux = flux;
+        self.role = role;
+        self.owner = owner;
+        self.all_fluid = None;
         // the roles of a window were made for the old slots (14.40)
         self.window = None;
         self.window_on = false;

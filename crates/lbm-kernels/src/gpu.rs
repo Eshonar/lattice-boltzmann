@@ -176,7 +176,7 @@ mod private {
 macro_rules! plain {
     ($($t:ty),*) => { $(impl private::Sealed for $t {} impl Plain for $t {})* };
 }
-plain!(u8, i32, u64, i64, f64, f32, [f64; 3]);
+plain!(u8, u32, i32, u64, i64, f64, f32, [f64; 3]);
 
 /// Gives every [`GpuLevel`] a number, so that a list or link handle is accepted only by the
 /// level it was made for.

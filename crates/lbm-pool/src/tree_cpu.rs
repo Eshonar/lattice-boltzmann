@@ -5,6 +5,7 @@
 use lbm_kernels::pool_ffi as ffi;
 use lbm_kernels::{KernelError, check};
 
+use crate::compute::{Compute, Cpu, Pass, SharedDevice, Target};
 use crate::split::{Shared, Split, run};
 use crate::tree::{CHILDREN, List, MapArgs, NBR, Nodes, Pool, Table, TreeExec};
 use crate::{Alloc, CpuSlots, Round, SlotPool};
@@ -31,6 +32,7 @@ pub struct CpuTree {
     /// The NUMA node of this device (amr_pool.md 14.53): its step fields are asked to live
     /// there and its step thread is bound there.
     numa_node: Option<u32>,
+    shared: Option<SharedDevice>,
 }
 
 /// A node view that the ranges of one pass share; each range writes its own elements.
@@ -104,7 +106,28 @@ impl CpuTree {
             slots_fixed: false,
             groups_fixed: false,
             numa_node: None,
+            shared: None,
         })
+    }
+
+    pub fn with_device(mut self, device: SharedDevice) -> Self {
+        self.shared = Some(device);
+        self
+    }
+
+    /// Allocate directly in the domain used by the step passes.
+    pub fn step_fields(
+        &self,
+        slots: u64,
+        aa: bool,
+    ) -> Result<crate::comp_step::CompStepFields, KernelError> {
+        let memory = match &self.shared {
+            Some(d) => d.memory().clone(),
+            None => std::sync::Arc::new(crate::memory::Host {
+                node: self.numa_node,
+            }),
+        };
+        crate::comp_step::CompStepFields::in_memory(slots, aa, memory)
     }
 
     /// This tree as the tree of a device on NUMA node `node` (amr_pool.md 14.53).
@@ -717,7 +740,7 @@ impl crate::comp_move::CompMoveExec for CpuTree {
 
 /// A value that the ranges of one step pass share read-only (raw pointers inside).
 #[derive(Clone, Copy)]
-struct Ptr<T>(T);
+pub(crate) struct Ptr<T>(pub(crate) T);
 // SAFETY: the pointers lead to buffers that the ranges of one pass read, or write at their own
 // elements only (patches of distinct slots, interface entries), and the pass ends before the
 // buffers are used otherwise.
@@ -725,7 +748,7 @@ unsafe impl<T> Send for Ptr<T> {}
 unsafe impl<T> Sync for Ptr<T> {}
 
 impl<T: Copy> Ptr<T> {
-    fn get(&self) -> T {
+    pub(crate) fn get(&self) -> T {
         self.0
     }
 }
@@ -1148,6 +1171,9 @@ impl CpuTree {
         f: &mut crate::comp_step::CompStepFields,
         who: &str,
     ) -> Result<Ptr<lbm_kernels::pool_comp_step_ffi::LbmPoolCompFields>, KernelError> {
+        if let Some(device) = &self.shared {
+            device.ready()?;
+        }
         Ok(Ptr(f.raw(
             &self.tables[Table::Nbr.id() as usize],
             &self.tables[Table::Origin.id() as usize],
@@ -1218,7 +1244,7 @@ impl crate::comp_step::CompStepExec for CpuTree {
     ) -> Result<(), KernelError> {
         use lbm_kernels::pool_step_ffi::{LBM_POOL_SLOT_COVERED, LBM_POOL_SLOT_GHOST, LBM_POOL_SLOT_REAL};
         let cap = self.capacity(Pool::Slots)?;
-        f.grow(cap);
+        f.try_grow(cap)?;
         let n = f.n_slots();
         f.role.iter_mut().for_each(|r| *r = 0);
         let slots = &self.lists[List::PatchSlots.id() as usize];
@@ -1278,8 +1304,10 @@ impl crate::comp_step::CompStepExec for CpuTree {
     ) -> Result<(), KernelError> {
         let who = "CpuTree::comp_pass";
         self.check_span(List::PatchSlots, begin, n, who)?;
+        if let Some(device) = &self.shared {
+            device.check(f)?;
+        }
         let mut raw = self.comp_raw(f, who)?;
-        let p = Ptr(*prm);
         let mut list = self.list_at(List::PatchSlots, begin);
         let mut n = n;
         // inside a window of load movement the passes take its roles (14.40) and a list
@@ -1305,16 +1333,20 @@ impl crate::comp_step::CompStepExec for CpuTree {
             list = Ptr(kept.as_ptr());
             n = kept.len() as u64;
         }
-        run(n, self.step_split(), |_, b, e| {
-            let (r, q) = (raw.get(), p.get());
-            // SAFETY: fields of n_slots slots whose neighbour table the tree wrote; the list
-            // holds distinct slots, each range writes the cells of its own slots (and the
-            // pushed entries only its cells send).
-            check(unsafe {
-                lbm_kernels::pool_comp_step_ffi::lbm_pool_cpu_comp_pass(&r, pass, arg, parity as i32, list.get(), b, e, &q)
-            })
-        })?;
-        Ok(())
+        // SAFETY: either the checked span or the filtered list of n entries.
+        let slots = unsafe { std::slice::from_raw_parts(list.get(), n as usize) };
+        let call = Pass {
+            target: Target::Host(slots, self.step_split()),
+            fields: raw.get(),
+            op: pass,
+            arg,
+            parity,
+            params: prm,
+        };
+        match &self.shared {
+            Some(device) if !f.window_on => device.execute(call),
+            _ => Cpu.execute(call),
+        }
     }
 
     fn comp_prolong(
@@ -1463,7 +1495,7 @@ impl crate::comp_step::CompStepExec for CpuTree {
 
     fn comp_fit(&mut self, f: &mut Self::CompStepFields) -> Result<(), KernelError> {
         let cap = self.capacity(Pool::Slots)?;
-        f.grow(cap);
+        f.try_grow(cap)?;
         if let Some(node) = self.numa_node {
             // the run said at its start whether the system lets the pages be placed (14.53)
             let _ = f.prefer_node(node);
@@ -1595,6 +1627,9 @@ impl crate::comp_step::CompStepExec for CpuTree {
         rows: &[crate::comp_step::CompRows],
         slots: &[u64],
     ) -> Result<Vec<u8>, KernelError> {
+        if let Some(device) = &self.shared {
+            device.ready()?;
+        }
         let b = f.host_rows(rows, "CpuTree::comp_gather")?;
         crate::multi::host_gather(&b, slots)
     }

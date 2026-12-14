@@ -1841,8 +1841,9 @@ pub fn run_pool(
     options: RunOptions,
     log: &mut dyn FnMut(String),
 ) -> Result<CompOutcome<pool::CompPoolRun>, SimError> {
-    // before anything of the run is started: a build with CUDA that finds no CUDA device
-    options.sim.owner.on_this_machine()?;
+    // Validate the effective list before creating output or starting control.
+    let config = Config::load(config_path)?;
+    pool::PoolDevice::of_run(options.sim.owner, &config)?;
     let control = start_control(config_path, &options, log)?;
     // ==================== compressible pool walls: begin (amr_pool.md 14.26)
     let config_dir = config_path.parent().unwrap_or(Path::new("."));
