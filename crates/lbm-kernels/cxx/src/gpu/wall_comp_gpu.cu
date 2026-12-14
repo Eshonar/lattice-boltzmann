@@ -19,11 +19,12 @@ struct lbm_wall_comp_gpu {
     lbm::wall_comp::CTable ctable;   // device pointers
     std::vector<void*> owned;        // every device allocation
     uint64_t bytes = 0;              // and their bytes (amr_pool.md 14.49, C-D79)
-    // secondary nodes: F [S][27] ([cur] is the source), M [S][7], A, E
+    // secondary nodes: F [S][27] ([cur] is the source), M [S][8], A, E, nu~
     double* s[2] = {nullptr, nullptr};
     double* sm = nullptr;
     double* sa = nullptr;
     int64_t* se = nullptr;
+    double* snt = nullptr;
     // AA mode: F of every table node in node order, [n][27] each, [cur] is the source
     double* nf[2] = {nullptr, nullptr};
     double *post = nullptr, *refl = nullptr, *u_tau = nullptr, *t_dir = nullptr, *x = nullptr,
@@ -113,6 +114,7 @@ int create_level(int32_t device, const lbm_wall_table* table, const lbm_wall_com
     for (int k = 0; k < 2 && rc == LBM_OK; ++k) rc = dev_alloc(*w, &w->s[k], sec * lbm::Q);
     if (rc == LBM_OK) rc = dev_alloc(*w, &w->sm, sec * wc::MC);
     if (rc == LBM_OK) rc = dev_alloc(*w, &w->sa, sec);
+    if (rc == LBM_OK) rc = dev_alloc(*w, &w->snt, sec);
     if (rc == LBM_OK) {
         const std::vector<int64_t> none(sec, lbm::comp::ENERGY_NONE);
         rc = dev_upload(*w, &w->se, none.data(), sec);
@@ -191,11 +193,12 @@ wc::CBuffers buffers_view(const lbm_wall_comp_gpu& w, const lbm_comp_view& on) {
     x.carry = w.carry;
     x.sf_refl = w.sf_refl;
     x.sf_phi = w.sf_phi;
-    b.v = lbm::comp::View{on.f_src, on.f_dst,     on.m,     on.a,     on.e,
-                          on.flux,  on.nbr,       on.wall_mask, on.range, on.origin};
+    b.v = lbm::comp::View{on.f_src, on.f_dst,     on.m,     on.a,      on.e,  on.flux,
+                          on.nbr,   on.wall_mask, on.range, on.origin, on.nt, on.dist};
     b.s_m = w.sm;
     b.s_a = w.sa;
     b.s_e = w.se;
+    b.s_nt = w.snt;
     b.tau_w = w.tau_w;
     b.rho_w = w.rho_w;
     b.nu_w = w.nu_w;
@@ -249,9 +252,11 @@ struct DevAccess {
     double* sm;
     double* sa;
     int64_t* se;
+    double* snt;
     double* m;
     double* a;
     int64_t* e;
+    double* nt;
 
     __device__ double* f_node(int dst, int64_t i, int q) const {
         if (aa) return sf[dst] + (size_t)lbm::Q * i + q;
@@ -272,6 +277,10 @@ struct DevAccess {
         const int64_t ref = node_slot[i];
         return ref < 0 ? se + (-1 - ref) : e + ref;
     }
+    __device__ double* nt_node(int64_t i) const {
+        const int64_t ref = node_slot[i];
+        return ref < 0 ? snt + (-1 - ref) : nt + ref;
+    }
 };
 
 // The places of the values of the table nodes of `w` on the level `on`.
@@ -286,9 +295,11 @@ DevAccess access_of(const lbm_wall_comp_gpu& w, const lbm_comp_view& on) {
     acc.sm = w.sm;
     acc.sa = w.sa;
     acc.se = w.se;
+    acc.snt = w.snt;
     acc.m = on.m;
     acc.a = on.a;
     acc.e = on.e;
+    acc.nt = on.nt;
     return acc;
 }
 
@@ -330,6 +341,13 @@ __global__ void transfer_kernel(DevAccess acc, int32_t buf, int64_t n, void* dat
             d[i] = *acc.a_node(i);
         }
         break;
+    case LBM_WALL_COMP_BUF_NT:
+        if (TO_LEVEL) {
+            *acc.nt_node(i) = d[i];
+        } else {
+            d[i] = *acc.nt_node(i);
+        }
+        break;
     default: // E
         if (TO_LEVEL) {
             *acc.e_node(i) = di[i];
@@ -369,6 +387,9 @@ int transfer(lbm_wall_comp_gpu& w, const lbm_comp_view& on, cudaStream_t stream,
              void* data, uint64_t values, bool to_level) {
     const size_t bytes = values * 8;
     if (bytes == 0) return LBM_OK;
+    if (buf == LBM_WALL_COMP_BUF_NT && !on.nt) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "lbm_wall_comp_gpu transfer: the level has no nt");
+    }
     if (!wc::stored_by_slot(buf)) {
         void* p = plain_buffer(w, buf);
         LBM_CUDA_CHECK(cudaMemcpyAsync(to_level ? p : data, to_level ? data : p, bytes,
@@ -418,7 +439,7 @@ __global__ void node_kernel(int32_t stage, lbm::wall::Table t, wc::CTable ct, wc
     if (i >= wc::stage_nodes(stage, ct, t.n)) return;
     switch (stage) {
     case LBM_WALL_COMP_STAGE_MACRO: wc::kc1_macro(t, ct, b, cp.prm, st, i); break;
-    case LBM_WALL_COMP_STAGE_WALL_FUNCTION: wc::kc2_wall_function(t, b, cp, i); break;
+    case LBM_WALL_COMP_STAGE_WALL_FUNCTION: wc::kc2_wall_function(t, ct, b, cp, i); break;
     case LBM_WALL_COMP_STAGE_COLLIDE: wc::kc3_collide(t, ct, b, cp, st, i); break;
     case LBM_WALL_COMP_STAGE_REFLECT: wc::kc4_reflect(t, b, i); break;
     case LBM_WALL_COMP_STAGE_GATHER: wc::kc5_gather(t, b, cp.prm, st, i); break;
@@ -552,6 +573,7 @@ extern "C" int32_t lbm_wall_comp_gpu_stage(lbm_wall_comp_gpu* level, lbm_gpu_com
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: stage %d", who, stage);
     }
     if (int rc = wc::check_comp_params(params, who)) return rc;
+    if (int rc = wc::check_sa(params->comp, level->ccounts, v.nt && v.dist, who)) return rc;
     const wc::CBuffers b = buffers_view(*level, v);
     wc::CParams cp;
     cp.prm = params->comp;
@@ -636,6 +658,7 @@ extern "C" int32_t lbm_wall_comp_gpu_stage_view(lbm_wall_comp_gpu* level,
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: stage %d", who, stage);
     }
     if (int rc = wc::check_comp_params(params, who)) return rc;
+    if (int rc = wc::check_sa(params->comp, level->ccounts, on->nt && on->dist, who)) return rc;
     const lbm_comp_view& v = *on;
     const cudaStream_t s = (cudaStream_t)stream;
     const wc::CBuffers b = buffers_view(*level, v);
@@ -681,12 +704,17 @@ __global__ void rows_kernel(DevAccess acc, const int64_t* ring_slot, int64_t n, 
         }
         return;
     }
+    // A and nu~ move as their bits
     int64_t* s;
     if (i < n) {
-        s = buf == LBM_WALL_COMP_BUF_A ? (int64_t*)acc.a_node(i) : acc.e_node(i);
+        s = buf == LBM_WALL_COMP_BUF_A    ? (int64_t*)acc.a_node(i)
+            : buf == LBM_WALL_COMP_BUF_NT ? (int64_t*)acc.nt_node(i)
+                                          : acc.e_node(i);
     } else {
         const int64_t slot = ring_slot[i - n];
-        s = buf == LBM_WALL_COMP_BUF_A ? (int64_t*)(acc.a + slot) : acc.e + slot;
+        s = buf == LBM_WALL_COMP_BUF_A    ? (int64_t*)(acc.a + slot)
+            : buf == LBM_WALL_COMP_BUF_NT ? (int64_t*)(acc.nt + slot)
+                                          : acc.e + slot;
     }
     if (TO_LEVEL) {
         *s = data[k];
@@ -701,6 +729,9 @@ int transfer_rows(lbm_wall_comp_gpu& w, const lbm_comp_view& on, cudaStream_t st
                   const int64_t* rows, uint64_t n_rows, void* data, uint64_t values,
                   bool to_level) {
     if (n_rows == 0) return LBM_OK;
+    if (buf == LBM_WALL_COMP_BUF_NT && !on.nt) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "lbm_wall_comp_gpu rows: the level has no nt");
+    }
     int64_t* drows = nullptr;
     int64_t* ddata = nullptr;
     LBM_CUDA_CHECK(cudaMalloc((void**)&drows, n_rows * 8));

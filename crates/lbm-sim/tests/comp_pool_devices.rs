@@ -996,7 +996,7 @@ fn p_t16_rows_that_wait_outside_the_pool() {
             let (mut got, mut moved, mut outside, mut most) = (Vec::new(), 0u64, 0u64, 0u64);
             for k in 0..steps {
                 let [kept, held, bytes] = run.transit_side().expect("a lane");
-                assert_eq!(bytes, lbm_pool::transit::SideRows::bytes_of(kept, held), "{name}, step {}: the memory of the side rows", k + 1);
+                assert_eq!(bytes, lbm_pool::transit::SideRows::bytes_of(lbm_pool::transit::TransitRows::default(), kept, held), "{name}, step {}: the memory of the side rows", k + 1);
                 outside += kept + held;
                 most = most.max(bytes);
                 advance_lane(&mut run, &config, 1, &mut got, &mut moved);

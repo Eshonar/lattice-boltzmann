@@ -19,7 +19,7 @@ constexpr int32_t COMP_MAX_LEVELS_BELOW = 10; // N = 8^10 = 2^30 fits a uint32 r
 // reads f.nbr_old.
 inline const char* comp_fields_problem(const lbm_pool_comp_move_fields& f, bool rows) {
     if (!f.e || !f.r || !f.a || !f.m || !f.flags || (rows && !f.nbr_old)) return "a buffer is null";
-    if (f.n_macro != 6 && f.n_macro != 7) return "n_macro must be 6 or 7";
+    if (f.n_macro < 6 || f.n_macro > 8) return "n_macro must be 6, 7 or 8";
     if (f.levels_below < 0 || f.levels_below > COMP_MAX_LEVELS_BELOW) {
         return "levels_below must lie in 0 .. 10";
     }

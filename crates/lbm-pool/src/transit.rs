@@ -23,7 +23,7 @@ use lbm_kernels::pool_comp_step_ffi as cffi;
 use lbm_kernels::pool_step_ffi::{LBM_POOL_SLOT_AWAY, LBM_POOL_SLOT_REAL, LBM_POOL_SLOT_RING};
 use lbm_kernels::{KernelError, check};
 
-use crate::comp_step::{CELLS, CompMultiStep, CompRows, CompStepExec, CompStepFields, GpuCompStepFields};
+use crate::comp_step::{CELLS, CompMultiStep, CompRows, CompStepExec, CompStepFields, GpuCompStepFields, M_ROWS};
 use crate::devbuf::DeviceBuf;
 use crate::multi::{DevRows, HostRows};
 use crate::split::{Shared, Split, run};
@@ -41,15 +41,72 @@ pub const UP_ROWS: [CompRows; 2] = [CompRows::F(0), CompRows::State];
 pub const DOWN_ROWS: [CompRows; 3] = [CompRows::F(0), CompRows::State, CompRows::M];
 /// The bytes of the buffers of [`DOWN_ROWS`] per slot: F, E, A, r, M. The first four are
 /// those of [`UP_ROWS`].
-pub const ROW_BYTES: [usize; 5] = [Q * CELLS * 8, CELLS * 8, CELLS * 8, CELLS * 4, 7 * CELLS * 8];
-/// Buffers of [`UP_ROWS`].
-const UP: usize = 4;
-/// Buffers of [`DOWN_ROWS`].
-const DOWN: usize = 5;
-/// Bytes one slot takes into the buffer.
-pub const UP_BYTES: usize = ROW_BYTES[0] + ROW_BYTES[1] + ROW_BYTES[2] + ROW_BYTES[3];
-/// Bytes one slot brings back.
-pub const DOWN_BYTES: usize = UP_BYTES + ROW_BYTES[4];
+pub const ROW_BYTES: [usize; 5] = [Q * CELLS * 8, CELLS * 8, CELLS * 8, CELLS * 4, M_ROWS * CELLS * 8];
+// ==================== turbulence: begin (docs/spec/turbulence.md 9.6)
+/// [`UP_ROWS`] of a run with the Spalart-Allmaras model: `nu~` and the wall distance go with
+/// the patches.
+pub const UP_ROWS_SA: [CompRows; 4] = [CompRows::F(0), CompRows::State, CompRows::Nt, CompRows::Dist];
+/// [`DOWN_ROWS`] of a run with the model. The wall distance comes back as it went, so that
+/// the rows on the way back are again those on the way in and M.
+pub const DOWN_ROWS_SA: [CompRows; 5] = [CompRows::F(0), CompRows::State, CompRows::Nt, CompRows::Dist, CompRows::M];
+/// The bytes of the buffers of [`DOWN_ROWS_SA`] per slot: F, E, A, r, `nu~`, the wall
+/// distance, M.
+pub const ROW_BYTES_SA: [usize; 7] = [Q * CELLS * 8, CELLS * 8, CELLS * 8, CELLS * 4, CELLS * 8, CELLS * 4, M_ROWS * CELLS * 8];
+/// The most buffers the rows of a window have.
+const MAX_DOWN: usize = 7;
+
+/// Which rows the windows of a run move: with the Spalart-Allmaras model those of the model
+/// too. The buffers of the rows on the way back are those on the way in and, last, M.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransitRows {
+    pub sa: bool,
+}
+
+impl TransitRows {
+    /// The rows a chunk takes into the buffer.
+    pub fn up_rows(self) -> &'static [CompRows] {
+        if self.sa { &UP_ROWS_SA } else { &UP_ROWS }
+    }
+
+    /// The rows a chunk brings back.
+    pub fn down_rows(self) -> &'static [CompRows] {
+        if self.sa { &DOWN_ROWS_SA } else { &DOWN_ROWS }
+    }
+
+    /// The bytes per slot of the buffers of [`TransitRows::down_rows`].
+    pub fn row_bytes(self) -> &'static [usize] {
+        if self.sa { &ROW_BYTES_SA } else { &ROW_BYTES }
+    }
+
+    /// Buffers of the rows on the way in.
+    pub fn up(self) -> usize {
+        self.row_bytes().len() - 1
+    }
+
+    /// Buffers of the rows on the way back.
+    pub fn down(self) -> usize {
+        self.row_bytes().len()
+    }
+
+    /// Bytes one slot takes into the buffer.
+    pub fn up_bytes(self) -> usize {
+        self.row_bytes()[..self.up()].iter().sum()
+    }
+
+    /// Bytes one slot brings back.
+    pub fn down_bytes(self) -> usize {
+        self.row_bytes().iter().sum()
+    }
+}
+
+/// The rows a list of buffers is: those of a run with the model have `nu~` where the others
+/// have M, which their bytes tell apart.
+fn kind_of(bufs: &[Buf]) -> TransitRows {
+    TransitRows {
+        sa: bufs.get(4).is_some_and(|b| b.row_bytes as usize == ROW_BYTES_SA[4]),
+    }
+}
+// ==================== turbulence: end
 
 /// Rows per thread range of the copies of rows.
 const ROW_GRAIN: u64 = 32;
@@ -165,6 +222,8 @@ struct Buf {
 #[derive(Clone)]
 pub struct RowsAccess {
     device: Option<i32>,
+    /// Which rows of a window the buffers are ([`kind_of`]).
+    kind: TransitRows,
     bufs: Vec<Buf>,
     // ==================== side rows (amr_pool.md 14.50, C-D81)
     side: Option<Side>,
@@ -173,7 +232,7 @@ pub struct RowsAccess {
 /// The side rows of an access ([`RowsAccess::with_side`]).
 #[derive(Clone, Copy)]
 struct Side {
-    base: [*mut u8; DOWN],
+    base: [*mut u8; MAX_DOWN],
     /// Side rows `0..kept` are kept rows (no row of M), `kept..rows` held results.
     kept: u64,
     rows: u64,
@@ -186,31 +245,35 @@ unsafe impl Sync for RowsAccess {}
 
 impl RowsAccess {
     pub(crate) fn host(rows: &[HostRows]) -> Self {
+        let bufs: Vec<Buf> = rows
+            .iter()
+            .map(|r| Buf {
+                base: r.base,
+                row_bytes: r.row_bytes,
+                n_rows: r.n_rows,
+            })
+            .collect();
         RowsAccess {
             device: None,
-            bufs: rows
-                .iter()
-                .map(|r| Buf {
-                    base: r.base,
-                    row_bytes: r.row_bytes,
-                    n_rows: r.n_rows,
-                })
-                .collect(),
+            kind: kind_of(&bufs),
+            bufs,
             side: None,
         }
     }
 
     pub(crate) fn dev(device: i32, rows: &[DevRows]) -> Self {
+        let bufs: Vec<Buf> = rows
+            .iter()
+            .map(|r| Buf {
+                base: r.base,
+                row_bytes: r.row_bytes,
+                n_rows: r.n_rows,
+            })
+            .collect();
         RowsAccess {
             device: Some(device),
-            bufs: rows
-                .iter()
-                .map(|r| Buf {
-                    base: r.base,
-                    row_bytes: r.row_bytes,
-                    n_rows: r.n_rows,
-                })
-                .collect(),
+            kind: kind_of(&bufs),
+            bufs,
             side: None,
         }
     }
@@ -219,6 +282,11 @@ impl RowsAccess {
     /// Whether the rows are in host memory.
     pub(crate) fn in_host(&self) -> bool {
         self.device.is_none()
+    }
+
+    /// Which rows of a window the buffers are.
+    pub(crate) fn kind(&self) -> TransitRows {
+        self.kind
     }
 
     /// The access with the side rows of a lane: a place `SIDE | i` in the lists of the calls
@@ -232,11 +300,12 @@ impl RowsAccess {
         if self.device.is_some() {
             return Err(KernelError::invalid(format!("{who}: side rows are host memory, the rows are those of a device")));
         }
-        if self.bufs.len() > DOWN || self.bufs.iter().zip(ROW_BYTES).any(|(b, rb)| b.row_bytes as usize != rb) {
+        let kind = self.kind;
+        if s.kind != kind || self.bufs.len() > kind.down() || self.bufs.iter().zip(kind.row_bytes()).any(|(b, &rb)| b.row_bytes as usize != rb) {
             return Err(KernelError::invalid(format!("{who}: the rows are not those of the transit buffer")));
         }
         self.side = Some(Side {
-            base: std::array::from_fn(|k| s.bufs[k].ptr),
+            base: std::array::from_fn(|k| s.bufs.get(k).map_or(std::ptr::null_mut(), |b| b.ptr)),
             kept: s.kept,
             rows: s.kept + s.held,
         });
@@ -258,12 +327,12 @@ impl RowsAccess {
         let Some(s) = &self.side else {
             return Err(KernelError::invalid(format!("{who}: side row {i} and the access has no side rows")));
         };
-        let first = if k + 1 == DOWN { s.kept } else { 0 };
+        let first = if k + 1 == self.kind.down() { s.kept } else { 0 };
         if i < first || i >= s.rows {
             return Err(KernelError::invalid(format!("{who}: side row {i} of buffer {k}, which holds the rows {first}..{}", s.rows)));
         }
         // SAFETY: a row of the side buffer (`with_side` checked the buffers' rows).
-        Ok(unsafe { s.base[k].add((i - first) as usize * ROW_BYTES[k]) })
+        Ok(unsafe { s.base[k].add((i - first) as usize * self.kind.row_bytes()[k]) })
     }
 
     /// Refuses side rows in a list for the rows of a device.
@@ -358,17 +427,19 @@ impl RowsAccess {
 
     // ==================== async load movement: begin (amr_pool.md 14.42, C-D69)
     /// The offsets of the buffers `0..bufs` packed buffer after buffer for `rows` rows (the
-    /// layout of [`offsets`]): the access's rows must be those of [`ROW_BYTES`].
-    fn packed(&self, bufs: usize, rows: usize, bytes: usize, who: &str) -> Result<[usize; DOWN + 1], KernelError> {
-        if bufs > DOWN || bufs > self.bufs.len() {
+    /// layout of [`offsets`]): the access's rows must be those of a window
+    /// ([`TransitRows::row_bytes`]).
+    fn packed(&self, bufs: usize, rows: usize, bytes: usize, who: &str) -> Result<[usize; MAX_DOWN + 1], KernelError> {
+        let rb = self.kind.row_bytes();
+        if bufs > rb.len() || bufs > self.bufs.len() {
             return Err(KernelError::invalid(format!("{who}: {bufs} row buffers of {}", self.bufs.len())));
         }
         for (k, b) in self.bufs[..bufs].iter().enumerate() {
-            if b.row_bytes as usize != ROW_BYTES[k] {
-                return Err(KernelError::invalid(format!("{who}: row buffer {k} has rows of {} bytes, not {}", b.row_bytes, ROW_BYTES[k])));
+            if b.row_bytes as usize != rb[k] {
+                return Err(KernelError::invalid(format!("{who}: row buffer {k} has rows of {} bytes, not {}", b.row_bytes, rb[k])));
             }
         }
-        let o = offsets(rows);
+        let o = offsets(self.kind, rows);
         if bytes != o[bufs] {
             return Err(KernelError::invalid(format!("{who}: {bytes} bytes for {rows} rows of {bufs} buffers ({})", o[bufs])));
         }
@@ -394,7 +465,7 @@ impl RowsAccess {
         }
         let dst = Shared::new(out.as_mut_ptr());
         run(slots.len() as u64, split, |_, begin, end| {
-            for (k, &rb) in ROW_BYTES.iter().enumerate().take(bufs) {
+            for (k, &rb) in self.kind.row_bytes().iter().enumerate().take(bufs) {
                 for p in begin as usize..end as usize {
                     let src = self.row(k, slots[p], "RowsAccess::gather_packed")?;
                     // SAFETY: as in `gather`, buffer by buffer into its own part of the packed rows.
@@ -426,7 +497,7 @@ impl RowsAccess {
         }
         let from = Shared::new(src.as_ptr() as *mut u8);
         run(slots.len() as u64, split, |_, begin, end| {
-            for (k, &rb) in ROW_BYTES.iter().enumerate().take(bufs) {
+            for (k, &rb) in self.kind.row_bytes().iter().enumerate().take(bufs) {
                 for p in begin as usize..end as usize {
                     let dst = self.row(k, slots[p], "RowsAccess::scatter_packed")?;
                     // SAFETY: as in `scatter`: distinct slots, so ranges write their own rows.
@@ -504,11 +575,12 @@ fn par_copy(dst: &mut [u8], src: &[u8], threads: usize) -> Result<(), KernelErro
     Ok(())
 }
 
-/// The offsets of the buffers' parts in rows packed buffer after buffer, `n` rows each.
-fn offsets(n: usize) -> [usize; DOWN + 1] {
-    let mut o = [0usize; DOWN + 1];
-    for k in 0..DOWN {
-        o[k + 1] = o[k] + n * ROW_BYTES[k];
+/// The offsets of the buffers' parts in rows packed buffer after buffer, `n` rows each (the
+/// entries after the last buffer of `kind` are not set).
+fn offsets(kind: TransitRows, n: usize) -> [usize; MAX_DOWN + 1] {
+    let mut o = [0usize; MAX_DOWN + 1];
+    for (k, &rb) in kind.row_bytes().iter().enumerate() {
+        o[k + 1] = o[k] + n * rb;
     }
     o
 }
@@ -551,10 +623,12 @@ impl Drop for SideBuf {
 
 /// Host memory outside a home's fields for the rows of a plan that wait there during a window
 /// (14.50): `kept` rows of [`UP_ROWS`] (the side rows `0..kept`) and `held` results of
-/// [`DOWN_ROWS`] (the side rows `kept..kept + held`). The buffers are those of [`ROW_BYTES`];
-/// the one of M has rows for the held results only.
+/// [`DOWN_ROWS`] (the side rows `kept..kept + held`). The buffers are those of [`ROW_BYTES`]
+/// (with the Spalart-Allmaras model of [`ROW_BYTES_SA`]); the one of M has rows for the held
+/// results only.
 pub struct SideRows {
-    bufs: [SideBuf; DOWN],
+    kind: TransitRows,
+    bufs: Vec<SideBuf>,
     kept: u64,
     held: u64,
 }
@@ -565,21 +639,20 @@ unsafe impl Send for SideRows {}
 unsafe impl Sync for SideRows {}
 
 impl SideRows {
-    /// Bytes of `kept` kept rows and `held` held results.
-    pub fn bytes_of(kept: u64, held: u64) -> u64 {
-        kept.saturating_mul(UP_BYTES as u64).saturating_add(held.saturating_mul(DOWN_BYTES as u64))
+    /// Bytes of `kept` kept rows and `held` held results of the rows `kind`.
+    pub fn bytes_of(kind: TransitRows, kept: u64, held: u64) -> u64 {
+        kept.saturating_mul(kind.up_bytes() as u64).saturating_add(held.saturating_mul(kind.down_bytes() as u64))
     }
 
-    /// Memory for `kept` kept rows and `held` held results; an error when the host does not
-    /// give it.
-    pub fn new(kept: u64, held: u64) -> Result<SideRows, KernelError> {
+    /// Memory for `kept` kept rows and `held` held results of the rows `kind`; an error when
+    /// the host does not give it.
+    pub fn new(kind: TransitRows, kept: u64, held: u64) -> Result<SideRows, KernelError> {
         let rows = kept.checked_add(held).ok_or_else(|| KernelError::invalid("SideRows::new: too many rows"))?;
-        let mut bufs = Vec::with_capacity(DOWN);
-        for (k, &rb) in ROW_BYTES.iter().enumerate() {
-            bufs.push(SideBuf::new(if k < UP { rows } else { held }, rb)?);
+        let mut bufs = Vec::with_capacity(kind.down());
+        for (k, &rb) in kind.row_bytes().iter().enumerate() {
+            bufs.push(SideBuf::new(if k < kind.up() { rows } else { held }, rb)?);
         }
-        let bufs: [SideBuf; DOWN] = bufs.try_into().map_err(|_| KernelError::invalid("SideRows::new: the buffers"))?;
-        Ok(SideRows { bufs, kept, held })
+        Ok(SideRows { kind, bufs, kept, held })
     }
 
     /// Kept rows and held results the memory is for.
@@ -588,7 +661,7 @@ impl SideRows {
     }
 
     pub fn bytes(&self) -> u64 {
-        Self::bytes_of(self.kept, self.held)
+        Self::bytes_of(self.kind, self.kept, self.held)
     }
 }
 
@@ -618,6 +691,9 @@ pub struct TransitInputs {
     /// The slots of the home's fields that hold no patch, in ascending order: where rows wait
     /// during a window (14.40.7).
     pub free: Vec<u64>,
+    /// The home steps with the Spalart-Allmaras model: its rows move too
+    /// (`docs/spec/turbulence.md` 9.6).
+    pub sa: bool,
 }
 
 /// The inputs of [`plan`] for level `l` of a device, after its queued passes.
@@ -628,7 +704,10 @@ pub fn inputs<E: CompStepExec>(ex: &mut E, f: &mut E::CompStepFields, ms: &CompM
     };
     let [b, e] = own[0];
     if e <= b {
-        return Ok(TransitInputs::default());
+        return Ok(TransitInputs {
+            sa: ms.sa(),
+            ..TransitInputs::default()
+        });
     }
     let slots = ex.get_list(List::PatchSlots, b, e - b)?;
     let (lo, hi) = (*slots.iter().min().unwrap(), *slots.iter().max().unwrap());
@@ -656,7 +735,14 @@ pub fn inputs<E: CompStepExec>(ex: &mut E, f: &mut E::CompStepFields, ms: &CompM
         .map(|(i, &s)| mask.get(s as usize).is_none_or(|&w| w == 0) && flags[i * CELLS..(i + 1) * CELLS].iter().all(|&x| x == 0))
         .collect();
     let free = ex.comp_free_slots(f)?;
-    Ok(TransitInputs { slots, nbr, origin, plain, free })
+    Ok(TransitInputs {
+        slots,
+        nbr,
+        origin,
+        plain,
+        free,
+        sa: ms.sa(),
+    })
 }
 
 /// One load of the transit buffer: patches whose two sub-steps it computes (owned), and the
@@ -694,6 +780,8 @@ impl Chunk {
 pub struct TransitPlan {
     /// The level whose patches move: the finest of the tree.
     pub level: usize,
+    /// The rows that move.
+    pub rows: TransitRows,
     pub chunks: Vec<Chunk>,
     /// The home's slots that are `LBM_POOL_SLOT_RING` in a window: moved patches next to a
     /// patch that stays.
@@ -758,7 +846,7 @@ impl TransitPlan {
 
     /// Bytes of the rows that wait outside the home's fields.
     pub fn side_bytes(&self) -> u64 {
-        SideRows::bytes_of(self.side_kept, self.side_held)
+        SideRows::bytes_of(self.rows, self.side_kept, self.side_held)
     }
     // ==================== side rows: end
 }
@@ -807,10 +895,10 @@ impl Cut {
     }
 
     /// Bytes outside the home's fields when the home has `free` free slots (14.50).
-    fn side_bytes(&self, free: usize) -> u64 {
+    fn side_bytes(&self, kind: TransitRows, free: usize) -> u64 {
         let (kept, held) = self.counts();
         let (kept_out, held_out) = outside(kept, held, free);
-        SideRows::bytes_of(kept_out as u64, held_out as u64)
+        SideRows::bytes_of(kind, kept_out as u64, held_out as u64)
     }
 }
 
@@ -834,8 +922,10 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
     if inp.nbr.len() != n * NBR || inp.origin.len() != n * 3 || inp.plain.len() != n {
         return Err(KernelError::invalid(format!("{who}: the inputs do not match {n} patches")));
     }
+    let kind = TransitRows { sa: inp.sa };
     let mut out = TransitPlan {
         level,
+        rows: kind,
         candidates: n as u64,
         ..TransitPlan::default()
     };
@@ -956,7 +1046,7 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
     let free = inp.free.len();
     let mut cut = make(max_moved);
     out.wanted = cut.waiting() as u64;
-    if cut.side_bytes(free) > side_bytes {
+    if cut.side_bytes(kind, free) > side_bytes {
         // fewer patches until the rows that wait fit the free slots of the home and the side
         // rows: a run of the eligible patches found by halving (a longer run may need fewer
         // rows where it closes a gap, so this is a run that fits and not always the longest
@@ -967,7 +1057,7 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
             let c = make(mid);
-            if c.side_bytes(free) <= side_bytes {
+            if c.side_bytes(kind, free) <= side_bytes {
                 (lo, best) = (mid, Some(c));
             } else {
                 hi = mid;
@@ -1064,6 +1154,8 @@ pub trait TransitExec: Send {
     fn capacity(&self) -> u64;
     /// Sets of fields: chunks in flight at once.
     fn depth(&self) -> usize;
+    /// The rows the buffer carries: those of the home's run.
+    fn rows(&self) -> TransitRows;
     /// Host memory of `bytes` bytes for the rows of the next chunk of set `at`, packed buffer
     /// after buffer ([`UP_ROWS`]), until that chunk's [`TransitExec::launch`]. What
     /// [`TransitExec::finish`] returned for the set is no longer valid.
@@ -1124,20 +1216,48 @@ pub struct CpuTransit {
     split: Split,
     stage: Vec<u8>,
     cap: u64,
+    rows: TransitRows,
     /// The bytes of the rows of the last launch in `stage` and its range record, until
     /// [`TransitExec::finish`].
     done: Option<(usize, u32)>,
 }
 
+/// Buffer `k` of the rows `kind` in the fields of a buffer in host memory.
+fn cpu_field(f: &mut CompStepFields, kind: TransitRows, k: usize) -> &mut [u8] {
+    if k + 1 == kind.down() {
+        return bytes_of_mut(&mut f.comp.m);
+    }
+    match k {
+        0 => bytes_of_mut(&mut f.f[0]),
+        1 => bytes_of_mut(&mut f.comp.e),
+        2 => bytes_of_mut(&mut f.comp.a),
+        3 => bytes_of_mut(&mut f.comp.r),
+        4 => bytes_of_mut(&mut f.comp.nt),
+        _ => bytes_of_mut(&mut f.comp.dist),
+    }
+}
+
 impl CpuTransit {
     /// Host bytes of one slot of the buffer: the fields and tables of a set
-    /// ([`GpuTransit::SET_DEVICE_BYTES`]) and the rows on their way.
-    pub const HOST_BYTES: u64 = GpuTransit::SET_DEVICE_BYTES + DOWN_BYTES as u64;
+    /// ([`GpuTransit::set_device_bytes`]) and the rows on their way.
+    pub fn host_bytes(rows: TransitRows) -> u64 {
+        GpuTransit::set_device_bytes(rows) + rows.down_bytes() as u64
+    }
 
     /// A buffer of `capacity` slots; `split` the threads of its passes.
     pub fn new(capacity: u64, split: Split) -> Self {
+        Self::new_rows(capacity, split, TransitRows::default())
+    }
+
+    /// [`CpuTransit::new`] for the rows `rows`.
+    pub fn new_rows(capacity: u64, split: Split, rows: TransitRows) -> Self {
+        let mut f = CompStepFields::new_aa(capacity);
+        if rows.sa {
+            f.comp.enable_sa();
+        }
         CpuTransit {
-            f: CompStepFields::new_aa(capacity),
+            f,
+            rows,
             nbr: vec![-1; capacity as usize * NBR],
             origin: vec![0; crate::tree::origin_entries(capacity) as usize],
             split,
@@ -1176,6 +1296,10 @@ impl TransitExec for CpuTransit {
         1
     }
 
+    fn rows(&self) -> TransitRows {
+        self.rows
+    }
+
     fn stage(&mut self, at: usize, bytes: usize) -> Result<&mut [u8], KernelError> {
         self.set(at, "CpuTransit::stage")?;
         self.done = None;
@@ -1189,7 +1313,8 @@ impl TransitExec for CpuTransit {
         let who = "CpuTransit::launch";
         self.set(at, who)?;
         let n = check_chunk(chunk, self.cap, who)?;
-        if self.stage.len() < n * UP_BYTES {
+        let kind = self.rows;
+        if self.stage.len() < n * kind.up_bytes() {
             return Err(KernelError::invalid(format!("{who}: no staged rows for {n} patches")));
         }
         // the chunk in
@@ -1197,12 +1322,18 @@ impl TransitExec for CpuTransit {
         bytes_of_mut(&mut self.origin)[..n * 12].copy_from_slice(bytes_of(&chunk.origin));
         self.f.role.fill(0);
         self.f.role[..n].copy_from_slice(&chunk_roles(chunk));
-        let o = offsets(n);
+        let o = offsets(kind, n);
         let threads = self.split.threads;
-        par_copy(&mut bytes_of_mut(&mut self.f.f[0])[..n * ROW_BYTES[0]], &self.stage[o[0]..o[1]], threads)?;
-        bytes_of_mut(&mut self.f.comp.e)[..n * ROW_BYTES[1]].copy_from_slice(&self.stage[o[1]..o[2]]);
-        bytes_of_mut(&mut self.f.comp.a)[..n * ROW_BYTES[2]].copy_from_slice(&self.stage[o[2]..o[3]]);
-        bytes_of_mut(&mut self.f.comp.r)[..n * ROW_BYTES[3]].copy_from_slice(&self.stage[o[3]..o[4]]);
+        // the large buffers (F, M) on the threads
+        let large = CELLS * 8;
+        for (k, &rb) in kind.row_bytes().iter().enumerate().take(kind.up()) {
+            let (dst, src) = (&mut cpu_field(&mut self.f, kind, k)[..n * rb], &self.stage[o[k]..o[k + 1]]);
+            if rb > large {
+                par_copy(dst, src, threads)?;
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
         self.f.range = 0;
         // the two sub-steps
         for (parity, p) in [(0u8, &prm[0]), (1, &prm[1])] {
@@ -1212,16 +1343,20 @@ impl TransitExec for CpuTransit {
         }
         // the owned patches out
         let no = chunk.n_owned;
-        let o = offsets(no);
-        if self.stage.len() < o[DOWN] {
-            self.stage.resize(o[DOWN], 0);
+        let o = offsets(kind, no);
+        let bytes = o[kind.down()];
+        if self.stage.len() < bytes {
+            self.stage.resize(bytes, 0);
         }
-        par_copy(&mut self.stage[o[0]..o[1]], &bytes_of(&self.f.f[0])[..no * ROW_BYTES[0]], threads)?;
-        self.stage[o[1]..o[2]].copy_from_slice(&bytes_of(&self.f.comp.e)[..no * ROW_BYTES[1]]);
-        self.stage[o[2]..o[3]].copy_from_slice(&bytes_of(&self.f.comp.a)[..no * ROW_BYTES[2]]);
-        self.stage[o[3]..o[4]].copy_from_slice(&bytes_of(&self.f.comp.r)[..no * ROW_BYTES[3]]);
-        par_copy(&mut self.stage[o[4]..o[5]], &bytes_of(&self.f.comp.m)[..no * ROW_BYTES[4]], threads)?;
-        self.done = Some((o[DOWN], std::mem::take(&mut self.f.range)));
+        for (k, &rb) in kind.row_bytes().iter().enumerate() {
+            let (dst, src) = (&mut self.stage[o[k]..o[k + 1]], &cpu_field(&mut self.f, kind, k)[..no * rb]);
+            if rb > large {
+                par_copy(dst, src, threads)?;
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+        self.done = Some((bytes, std::mem::take(&mut self.f.range)));
         Ok(())
     }
 
@@ -1250,9 +1385,9 @@ struct HostLayout {
 }
 
 impl HostLayout {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, rows: TransitRows) -> Self {
         let up8 = |x: usize| x.div_ceil(8) * 8;
-        let nbr = cap * DOWN_BYTES;
+        let nbr = cap * rows.down_bytes();
         let origin = nbr + cap * NBR * 8;
         let role = origin + up8(cap * 12);
         let counter = role + up8(cap);
@@ -1284,9 +1419,12 @@ struct GpuSet {
 }
 
 impl GpuSet {
-    fn new(device: i32, capacity: u64, lay: &HostLayout) -> Result<Self, KernelError> {
+    fn new(device: i32, capacity: u64, lay: &HostLayout, rows: TransitRows) -> Result<Self, KernelError> {
         let cap = capacity as usize;
-        let f = GpuCompStepFields::new_aa(device, capacity)?;
+        let mut f = GpuCompStepFields::new_aa(device, capacity)?;
+        if rows.sa {
+            f.enable_sa()?;
+        }
         let nbr = DeviceBuf::filled(device, (cap * NBR).max(1), -1i64)?;
         let origin = DeviceBuf::filled(device, (cap * 3).max(1), 0i32)?;
         let mut stream = std::ptr::null_mut();
@@ -1326,8 +1464,21 @@ impl GpuSet {
         check(unsafe { cffi::lbm_pool_gpu_stream_copy(self.device, self.stream, dst, src, bytes as u64, to_device as i32) })
     }
 
-    fn row_bufs(&self) -> [*mut c_void; DOWN] {
-        [self.f.f[0].ptr(), self.f.comp.e.ptr(), self.f.comp.a.ptr(), self.f.comp.r.ptr(), self.f.comp.m.ptr()]
+    /// The device buffers of the rows `rows`, in their order.
+    fn row_bufs(&self, rows: TransitRows) -> Result<[*mut c_void; MAX_DOWN], KernelError> {
+        let c = &self.f.comp;
+        let mut b = [std::ptr::null_mut(); MAX_DOWN];
+        b[..4].copy_from_slice(&[self.f.f[0].ptr(), c.e.ptr(), c.a.ptr(), c.r.ptr()]);
+        if rows.sa {
+            let (nt, dist) = c
+                .sa
+                .as_ref()
+                .ok_or_else(|| KernelError::invalid("GpuTransit: the fields have no rows of the Spalart-Allmaras model"))?;
+            b[4] = nt.ptr();
+            b[5] = dist.ptr();
+        }
+        b[rows.up()] = c.m.ptr();
+        Ok(b)
     }
 }
 
@@ -1350,6 +1501,7 @@ impl Drop for GpuSet {
 pub struct GpuTransit {
     device: i32,
     cap: u64,
+    rows: TransitRows,
     lay: HostLayout,
     sets: Vec<GpuSet>,
 }
@@ -1361,23 +1513,39 @@ unsafe impl Send for GpuTransit {}
 impl GpuTransit {
     /// Sets of fields: one runs a chunk while the buffer's thread empties and fills the other.
     pub const SETS: usize = 2;
-    /// Device bytes of one slot of one set (fields and tables).
-    pub const SET_DEVICE_BYTES: u64 = (Q * CELLS * 8 + 7 * CELLS * 8 + 3 * CELLS * 8 + CELLS * (8 + 8 + 4 + 1) + 2 + NBR * 8 + 12) as u64;
+    /// Device bytes of one slot of one set (fields and tables); with the Spalart-Allmaras
+    /// model `nu~` and the wall distance too.
+    pub fn set_device_bytes(rows: TransitRows) -> u64 {
+        let sa = if rows.sa { CELLS * (8 + 4) } else { 0 };
+        (Q * CELLS * 8 + M_ROWS * CELLS * 8 + 3 * CELLS * 8 + CELLS * (8 + 8 + 4 + 1) + 2 + NBR * 8 + 12 + sa) as u64
+    }
+
     /// Device bytes of one slot of the buffer: every set.
-    pub const DEVICE_BYTES: u64 = Self::SETS as u64 * Self::SET_DEVICE_BYTES;
+    pub fn device_bytes(rows: TransitRows) -> u64 {
+        Self::SETS as u64 * Self::set_device_bytes(rows)
+    }
+
     /// Page-locked host bytes of one slot of the buffer: the rows and tables of every set.
-    pub const HOST_BYTES: u64 = Self::SETS as u64 * (DOWN_BYTES + NBR * 8 + 12 + 1) as u64;
+    pub fn host_bytes(rows: TransitRows) -> u64 {
+        Self::SETS as u64 * (rows.down_bytes() + NBR * 8 + 12 + 1) as u64
+    }
 
     /// A buffer of [`GpuTransit::SETS`] sets of `capacity` slots on `device`.
     pub fn new(device: i32, capacity: u64) -> Result<Self, KernelError> {
-        let lay = HostLayout::new(capacity as usize);
+        Self::new_rows(device, capacity, TransitRows::default())
+    }
+
+    /// [`GpuTransit::new`] for the rows `rows`.
+    pub fn new_rows(device: i32, capacity: u64, rows: TransitRows) -> Result<Self, KernelError> {
+        let lay = HostLayout::new(capacity as usize, rows);
         let mut sets = Vec::with_capacity(Self::SETS);
         for _ in 0..Self::SETS {
-            sets.push(GpuSet::new(device, capacity, &lay)?);
+            sets.push(GpuSet::new(device, capacity, &lay, rows)?);
         }
         Ok(GpuTransit {
             device,
             cap: capacity,
+            rows,
             lay,
             sets,
         })
@@ -1402,6 +1570,10 @@ impl TransitExec for GpuTransit {
         self.sets.len()
     }
 
+    fn rows(&self) -> TransitRows {
+        self.rows
+    }
+
     fn stage(&mut self, at: usize, bytes: usize) -> Result<&mut [u8], KernelError> {
         let rows = self.lay.nbr;
         let set = self.set(at, true, "GpuTransit::stage")?;
@@ -1415,7 +1587,7 @@ impl TransitExec for GpuTransit {
     fn launch(&mut self, at: usize, chunk: &Chunk, prm: &[CompParams; 2]) -> Result<(), KernelError> {
         let who = "GpuTransit::launch";
         let n = check_chunk(chunk, self.cap, who)?;
-        let (lay, device) = (self.lay, self.device);
+        let (lay, device, kind) = (self.lay, self.device, self.rows);
         let set = self.set(at, true, who)?;
         // the tables into the page-locked memory (no copy of the stream is queued)
         {
@@ -1431,10 +1603,10 @@ impl TransitExec for GpuTransit {
         set.copy(set.f.role.ptr(), lay.role, n, true)?;
         set.copy(set.f.counter.ptr(), lay.zero, 8, true)?;
         set.copy(set.f.range.ptr(), lay.zero, 4, true)?;
-        let bufs = set.row_bufs();
-        let o = offsets(n);
-        for k in 0..UP {
-            set.copy(bufs[k], o[k], n * ROW_BYTES[k], true)?;
+        let bufs = set.row_bufs(kind)?;
+        let o = offsets(kind, n);
+        for (k, &rb) in kind.row_bytes().iter().enumerate().take(kind.up()) {
+            set.copy(bufs[k], o[k], n * rb, true)?;
         }
         // the two sub-steps
         let mut raw = set.f.raw();
@@ -1449,9 +1621,9 @@ impl TransitExec for GpuTransit {
         }
         // out: the owned patches' rows, the counters
         let no = chunk.n_owned;
-        let o = offsets(no);
-        for k in 0..DOWN {
-            set.copy(bufs[k], o[k], no * ROW_BYTES[k], false)?;
+        let o = offsets(kind, no);
+        for (k, &rb) in kind.row_bytes().iter().enumerate() {
+            set.copy(bufs[k], o[k], no * rb, false)?;
         }
         set.copy(set.f.counter.ptr(), lay.counter, 8, false)?;
         set.copy(set.f.range.ptr(), lay.range, 4, false)?;
@@ -1461,7 +1633,7 @@ impl TransitExec for GpuTransit {
 
     fn finish(&mut self, at: usize) -> Result<(&[u8], u32), KernelError> {
         let who = "GpuTransit::finish";
-        let lay = self.lay;
+        let (lay, kind) = (self.lay, self.rows);
         let set = self.set(at, false, who)?;
         let no = set.pending.take().ok_or_else(|| KernelError::invalid(format!("{who}: set {at} runs no chunk")))?;
         // SAFETY: the set's stream.
@@ -1473,7 +1645,7 @@ impl TransitExec for GpuTransit {
             return Err(KernelError::invalid(format!("{who}: {} elements read or wrote outside the fields", count >> 40)));
         }
         let range = u32::from_ne_bytes(host[lay.range..lay.range + 4].try_into().expect("4 bytes"));
-        Ok((&host[..offsets(no)[DOWN]], range))
+        Ok((&host[..offsets(kind, no)[kind.down()]], range))
     }
 }
 // ==================== async load movement: end
@@ -1494,7 +1666,7 @@ pub(crate) struct WindowJob {
 /// # Safety
 /// As [`RowsAccess::copy`]: the fields of the plan, and no thread uses them meanwhile.
 pub(crate) unsafe fn snapshot(access: &RowsAccess, plan: &TransitPlan, threads: usize) -> Result<(), KernelError> {
-    for k in 0..UP {
+    for k in 0..plan.rows.up() {
         // SAFETY: the caller's; free slots are no patch's slots.
         unsafe { access.copy(k, &plan.snapshot, &plan.kept_at, row_split(threads))? };
     }
@@ -1507,7 +1679,7 @@ pub(crate) unsafe fn snapshot(access: &RowsAccess, plan: &TransitPlan, threads: 
 /// # Safety
 /// As [`snapshot`].
 pub(crate) unsafe fn commit(access: &RowsAccess, plan: &TransitPlan, threads: usize) -> Result<(), KernelError> {
-    for k in 0..DOWN {
+    for k in 0..plan.rows.down() {
         // SAFETY: the caller's.
         unsafe { access.copy(k, &plan.held_at, &plan.held, row_split(threads))? };
     }
@@ -1540,6 +1712,14 @@ pub(crate) unsafe fn window_work(
     times: &mut TransitTimes,
 ) -> Result<u32, KernelError> {
     let who = "transit::window_work";
+    let kind = plan.rows;
+    if !plan.chunks.is_empty() && (exec.rows() != kind || job.access.kind() != kind) {
+        return Err(KernelError::invalid(format!(
+            "{who}: a plan of the rows {kind:?}, a buffer of {:?} and rows of {:?}",
+            exec.rows(),
+            job.access.kind()
+        )));
+    }
     for c in &plan.chunks {
         if c.src.len() != c.n() || c.dst.len() != c.n_owned {
             return Err(KernelError::invalid(format!(
@@ -1569,10 +1749,10 @@ pub(crate) unsafe fn window_work(
         let t1 = Instant::now();
         // SAFETY: the caller's: slots that are away and that no later chunk reads, or free
         // slots.
-        unsafe { job.access.scatter_packed(DOWN, &chunk.dst, rows, split)? };
+        unsafe { job.access.scatter_packed(kind.down(), &chunk.dst, rows, split)? };
         let t2 = Instant::now();
         times.moved += no as u64;
-        times.bytes_down += (no * DOWN_BYTES) as u64;
+        times.bytes_down += (no * kind.down_bytes()) as u64;
         times.compute += (t1 - t0).as_secs_f64();
         times.back += (t2 - t1).as_secs_f64();
         if let Some(next) = chunks.get(i + depth) {
@@ -1596,17 +1776,18 @@ unsafe fn start_chunk(
     times: &mut TransitTimes,
 ) -> Result<(), KernelError> {
     let n = chunk.n();
+    let kind = exec.rows();
     let t0 = Instant::now();
     {
-        let stage = exec.stage(at, n * UP_BYTES)?;
+        let stage = exec.stage(at, n * kind.up_bytes())?;
         // SAFETY: the caller's: rows of slots the home's passes skip, or kept rows.
-        unsafe { job.access.gather_packed(UP, &chunk.src, stage, split)? };
+        unsafe { job.access.gather_packed(kind.up(), &chunk.src, stage, split)? };
     }
     let t1 = Instant::now();
     exec.launch(at, chunk, &job.prm)?;
     let t2 = Instant::now();
     times.loaded += n as u64;
-    times.bytes_up += (n * UP_BYTES) as u64;
+    times.bytes_up += (n * kind.up_bytes()) as u64;
     times.fill += (t1 - t0).as_secs_f64();
     times.load += (t2 - t1).as_secs_f64();
     Ok(())

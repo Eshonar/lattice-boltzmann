@@ -93,6 +93,10 @@ fn air(storage: Storage) -> CompParams {
             | HEAT,
         storage: 0,
         frac: 0,
+        sa_scale: 1.0,
+        sa_far: 0.0,
+        sa: 0,
+        reserved: 0,
     }
     .with_storage(storage)
 }
@@ -428,6 +432,9 @@ fn start<E: Dev>(mut ex: E, u: &Setup) -> Run<E> {
     let cap = ex.capacity(Pool::Slots).unwrap();
     let mut host = if u.aa { CompStepFields::new_aa(cap) } else { CompStepFields::new(cap) };
     fill(&s, &params, u.storage, &pulse(u.case.len()), &mut host);
+    if u.p0.sa != comp::SA_OFF {
+        fill_sa(&s, u.p0.nu, u.case.len(), &mut host);
+    }
     let mut f = ex.make(&host);
     let c = u.case;
     let open = CompOpen::new(&mut ex, &mut f, &forest.tbox, &d, &c.faces, &c.absorbing, &c.matched, &c.op()).unwrap();
@@ -511,6 +518,11 @@ fn same_all(a: &CompStepFields, b: &CompStepFields, what: &str) {
     }
     if let Some(i) = first_diff(&a.comp.flags, &b.comp.flags) {
         panic!("{what}: flags entry {i}");
+    }
+    // the fields of the Spalart-Allmaras model (empty without it)
+    same_f64(&a.comp.nt, &b.comp.nt, &format!("{what}: nu~"));
+    if let Some(i) = first_diff(&a.comp.dist, &b.comp.dist) {
+        panic!("{what}: wall distance entry {i}");
     }
     assert_eq!(a.wall_mask(), b.wall_mask(), "{what}: masks");
 }
@@ -1227,4 +1239,176 @@ fn indicator_where_the_fields_live() {
         if gpu_on { " and GPU" } else { "" }
     );
     assert!(flow > 0 && loud > 0, "the indicator saw nothing");
+}
+// ------------------------------------------------------------------ the Spalart-Allmaras model
+
+/// `p` with the Spalart-Allmaras model (turbulence.md 9.2): level 0, free-stream value 3 nu.
+fn with_model(mut p: CompParams) -> CompParams {
+    p.sa = comp::SA_RANS;
+    p.sa_scale = 1.0;
+    p.sa_far = 3.0 * p.nu;
+    p
+}
+
+/// `nu~` (lattice units of level 0) and the wall distance (level-0 cells) the model's runs
+/// start from at `x` of a box of `len` level-0 cells: a bump of up to 6 nu on the free-stream
+/// value, and a made-up distance of 2 to 10 cells, so that every term of the model is at work
+/// (no wall stands there).
+fn sa_start(nu: f64, len: [f64; 3], x: [f64; 3]) -> (f64, f64) {
+    let k: [f64; 3] = std::array::from_fn(|a| 2.0 * std::f64::consts::PI / len[a]);
+    let c = [0.37 * len[0], 0.52 * len[1], 0.45 * len[2]];
+    let g: f64 = (0..3).map(|a| 0.5 + 0.5 * (k[a] * (x[a] - c[a])).cos()).product();
+    (nu * (3.0 + 6.0 * g), 6.0 + 4.0 * (k[1] * x[1]).cos())
+}
+
+/// The model's fields of every patch of `s` from [`sa_start`]; the distance in cells of the
+/// patch's level.
+fn fill_sa(s: &Snapshot, nu: f64, len: [f64; 3], f: &mut CompStepFields) {
+    f.comp.enable_sa();
+    for (l, slot, key) in patches_of(s) {
+        for c in 0..CELLS {
+            let (nt, d) = sa_start(nu, len, centre(key, c));
+            f.comp.nt[slot * CELLS + c] = nt;
+            f.comp.dist[slot * CELLS + c] = (d * (1u64 << l) as f64) as f32;
+        }
+    }
+}
+
+/// The rows of `v` (`[slot][64]`) in the order of the reference's patches.
+fn by_patch<T: Copy>(slot: &[usize], v: &[T]) -> Vec<T> {
+    slot.iter().flat_map(|&s| v[s * CELLS..(s + 1) * CELLS].iter().copied()).collect()
+}
+
+/// O1 with the model: as [`o1_case`], and `nu~` of every patch is the level kernels' after
+/// each step. Returns the number of cells whose `nu~` has changed.
+fn o1_sa_case<E: Dev>(ex: E, case: &Case, p0: &CompParams, storage: Storage, aa: bool, steps: usize, what: &str) -> usize {
+    let u = Setup { case, refine: None, p0: with_model(*p0), storage, finest: 0, aa };
+    let mut run = start(ex, &u);
+    let mut r = reference(&run, case, storage);
+    let first = run.host();
+    let nt0 = by_patch(&r.slot, &first.comp.nt);
+    r.lv.set_sa(Some((nt0.clone(), by_patch(&r.slot, &first.comp.dist)))).unwrap();
+    let op = case.op();
+    let prm = *run.ms.params(0);
+    same_as_reference(&r, &first, 0, &format!("{what}, start"));
+    for k in 0..steps {
+        let at = format!("{what}, step {}", k + 1);
+        r.open.step(&mut r.lv, &prm, &op, 1).unwrap();
+        run.step();
+        let p = run.ms.parity(0);
+        if aa {
+            assert_eq!(r.lv.odd(), p == 1, "{at}: parities");
+        }
+        let host = run.host();
+        same_as_reference(&r, &host, p, &at);
+        same_f64(r.lv.nu_tilde().unwrap(), &by_patch(&r.slot, &host.comp.nt), &format!("{at}: nu~"));
+        same_snapshot(&r.open.snapshot(), &run.snap(), &at);
+        assert_eq!(r.open.counters(), run.counters(), "{at}: counters");
+        assert_eq!(run.range(), r.lv.range_record(), "{at}: range records");
+    }
+    assert_eq!(run.range(), 0, "{what}: range record");
+    let moved = nt0.iter().zip(r.lv.nu_tilde().unwrap()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    println!(
+        "{what}: {} patches, {steps} steps: bits of the level kernels with open stages and the model, nu~ among \
+         them (changed in {moved} cells), integrals and counters, range record 0",
+        r.slot.len()
+    );
+    moved
+}
+
+/// O1 with the Spalart-Allmaras model (turbulence.md 9.6): one level of a `PaddedBox` with the
+/// model is the single-level kernels with their open stages and the model: fp64 and the
+/// integer path, two buffers and AA, CPU 1 and 5 threads and GPU. `nu~` changes in more than
+/// half of the box's cells.
+#[test]
+fn one_level_with_the_model_is_the_level_kernels_with_open_boundaries() {
+    const STEPS: usize = 4;
+    let gpu_on = gpu_ok();
+    for case in [corner([16, 12, 8]), periodic_x()] {
+        let box_cells = case.n[0] * case.n[1] * case.n[2];
+        for (arith, p0, storage) in arithmetics() {
+            for aa in [false, true] {
+                let layout = if aa { "AA" } else { "two buffers" };
+                for threads in [1usize, 5] {
+                    let what = format!("{} with the model, {arith}, {layout}, CPU {threads}", case.name);
+                    let moved = o1_sa_case(cpu(threads), &case, &p0, storage, aa, STEPS, &what);
+                    assert!(2 * moved > box_cells, "{what}: nu~ changed in {moved} of {box_cells} cells");
+                }
+                if gpu_on {
+                    let what = format!("{} with the model, {arith}, {layout}, GPU", case.name);
+                    let moved = o1_sa_case(gpu(), &case, &p0, storage, aa, STEPS, &what);
+                    assert!(2 * moved > box_cells, "{what}: nu~ changed in {moved} of {box_cells} cells");
+                }
+            }
+        }
+    }
+}
+
+fn o2_sa_steps<E: Dev>(ex: E, aa: bool, int: bool, steps: usize) -> (Run<E>, Vec<Record>) {
+    let case = o2_case();
+    let (p0, storage) = if int { (air_int(), FX60) } else { (air(Storage::Fp64), Storage::Fp64) };
+    let u = Setup { case: &case, refine: Some(O2_REFINE), p0: with_model(p0), storage, finest: 1, aa };
+    let mut run = start(ex, &u);
+    let mut out = Vec::new();
+    for _ in 0..steps {
+        run.step();
+        out.push(record(&mut run));
+    }
+    (run, out)
+}
+
+/// O2 with the Spalart-Allmaras model (turbulence.md 9.5 and 9.6): two levels inside open
+/// faces, level 1 in the middle of the box, fp64 and the integer path, two buffers and AA:
+/// CPU 1 and 5 threads and the GPU give the same bits in every slot (`nu~` among them) and the
+/// same open state, the range record stays empty, and `nu~` changes in more than half of the
+/// real cells of each level inside the box.
+#[test]
+fn two_levels_with_the_model_agree() {
+    const STEPS: usize = 4;
+    let gpu_on = gpu_ok();
+    for int in [false, true] {
+        for aa in [false, true] {
+            let name = format!("O2 with the model, {}, {}", if int { "integer path" } else { "fp64" }, if aa { "AA" } else { "two buffers" });
+            let (start, _) = o2_sa_steps(cpu(1), aa, int, 0);
+            let first = start.host();
+            let (mut run, serial) = o2_sa_steps(cpu(1), aa, int, STEPS);
+            let mut others = vec![("CPU 5 threads", o2_sa_steps(cpu(5), aa, int, STEPS).1)];
+            if gpu_on {
+                others.push(("GPU", o2_sa_steps(gpu(), aa, int, STEPS).1));
+            }
+            for (dev, r) in &others {
+                for (k, (x, y)) in serial.iter().zip(r).enumerate() {
+                    let what = format!("{name}: {dev}, step {}", k + 1);
+                    assert_eq!(x.parity, y.parity, "{what}: parities");
+                    same_all(&x.host, &y.host, &what);
+                    same_snapshot(&x.snap, &y.snap, &what);
+                }
+            }
+            assert_eq!(run.range(), 0, "{name}: range record");
+            let last = &serial.last().unwrap().host;
+            let moved: Vec<usize> = (0..2)
+                .map(|l| {
+                    real_slots(&run.s, l)
+                        .into_iter()
+                        .flat_map(|s| s * CELLS..(s + 1) * CELLS)
+                        .filter(|&i| first.comp.nt[i].to_bits() != last.comp.nt[i].to_bits())
+                        .count()
+                })
+                .collect();
+            // 8^3 patches of the box less the 2^3 covered ones; 4^3 patches of level 1
+            let inside = [(512 - 8) * CELLS, 64 * CELLS];
+            println!(
+                "{name}: CPU 1/5{} same bits in every slot and the same open state over {STEPS} steps, range record 0, \
+                 nu~ changed in {} of {} real cells of level 0 inside the box and {} of {} of level 1",
+                if gpu_on { " and GPU" } else { "" },
+                moved[0],
+                inside[0],
+                moved[1],
+                inside[1]
+            );
+            for l in 0..2 {
+                assert!(2 * moved[l] > inside[l], "{name}: nu~ of level {l} changed in {} cells", moved[l]);
+            }
+        }
+    }
 }

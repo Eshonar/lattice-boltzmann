@@ -28,7 +28,9 @@ pub const MAX_LEVELS_BELOW: u8 = 10;
 /// Slot-indexed compressible state of the data pool in host memory (`compressible.md` 13.3):
 /// `e` `[slots][64]` (`ENERGY_NONE` = none), `r` `[slots][64]` (the remainder of E in `1/N_l`
 /// of its unit; every slot has one, since a slot may hold any level), `a` `[slots][64]`, `m`
-/// `[slots][n_macro][64]` (drho in entry 0) and `flags` `[slots][64]`.
+/// `[slots][n_macro][64]` (drho in entry 0) and `flags` `[slots][64]`. With the
+/// Spalart-Allmaras model ([`CompSlotFields::enable_sa`], `docs/spec/turbulence.md` 9.5) also
+/// `nt` and `dist`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompSlotFields {
     pub e: Vec<i64>,
@@ -37,10 +39,23 @@ pub struct CompSlotFields {
     pub m: Vec<f64>,
     pub flags: Vec<u8>,
     pub n_macro: usize,
+    /// The stored `nu~` of the Spalart-Allmaras model, `[slots][64]` in the lattice units of
+    /// level 0 (the same on every level); empty without the model.
+    pub nt: Vec<f64>,
+    /// The wall distance of the model, `[slots][64]` in cells of the slot's level: the
+    /// caller's, also for the slots a regrid fills (as the cell flags); empty without the
+    /// model.
+    pub dist: Vec<f32>,
+    /// The fields hold `nt` and `dist`.
+    pub(crate) sa: bool,
 }
 
+/// The wall distance of a slot the caller gave none (in cells): so far that the wall terms of
+/// the model vanish to rounding, as a slot's cells are fluid until the caller says otherwise.
+pub const SA_DIST_FAR: f32 = 1.0e30;
+
 impl CompSlotFields {
-    /// `slots` slots of zeros, all cells fluid; `n_macro` 6 or 7.
+    /// `slots` slots of zeros, all cells fluid; `n_macro` 6, 7 or 8.
     pub fn new(slots: u64, n_macro: usize) -> Self {
         let s = slots as usize;
         CompSlotFields {
@@ -50,11 +65,29 @@ impl CompSlotFields {
             m: vec![0.0; s * n_macro * CELLS],
             flags: vec![0; s * CELLS],
             n_macro,
+            nt: Vec::new(),
+            dist: Vec::new(),
+            sa: false,
         }
     }
 
     pub fn slots(&self) -> u64 {
         (self.flags.len() / CELLS) as u64
+    }
+
+    /// Adds the fields of the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.5): `nu~`
+    /// zero and the wall distance [`SA_DIST_FAR`] in every slot, and in the slots a later
+    /// [`CompSlotFields::grow`] adds. Fields that have them stay as they are.
+    pub fn enable_sa(&mut self) {
+        let n = self.flags.len();
+        self.sa = true;
+        self.nt.resize(n, 0.0);
+        self.dist.resize(n, SA_DIST_FAR);
+    }
+
+    /// Whether the fields hold `nu~` and the wall distance of the Spalart-Allmaras model.
+    pub fn sa(&self) -> bool {
+        self.sa
     }
 
     /// Raises the slots to `slots` (never lowers them); new slots hold zeros, fluid.
@@ -68,12 +101,16 @@ impl CompSlotFields {
         self.a.resize(s * CELLS, 0.0);
         self.m.resize(s * self.n_macro * CELLS, 0.0);
         self.flags.resize(s * CELLS, 0);
+        if self.sa {
+            self.nt.resize(s * CELLS, 0.0);
+            self.dist.resize(s * CELLS, SA_DIST_FAR);
+        }
     }
 
     pub(crate) fn check(&self, who: &str) -> Result<u64, KernelError> {
         let s = self.slots() as usize;
-        if !matches!(self.n_macro, 6 | 7) {
-            return Err(KernelError::invalid(format!("{who}: n_macro {} (6 or 7)", self.n_macro)));
+        if !matches!(self.n_macro, 6..=8) {
+            return Err(KernelError::invalid(format!("{who}: n_macro {} (6, 7 or 8)", self.n_macro)));
         }
         if [self.e.len(), self.r.len(), self.a.len(), self.flags.len()].iter().any(|&n| n != s * CELLS)
             || self.m.len() != s * self.n_macro * CELLS
@@ -85,6 +122,15 @@ impl CompSlotFields {
                 self.a.len(),
                 self.m.len(),
                 self.flags.len()
+            )));
+        }
+        let want = if self.sa { s * CELLS } else { 0 };
+        if self.nt.len() != want || self.dist.len() != want {
+            return Err(KernelError::invalid(format!(
+                "{who}: {} values of nu~ and {} wall distances for {s} slots {} the Spalart-Allmaras model",
+                self.nt.len(),
+                self.dist.len(),
+                if self.sa { "with" } else { "without" }
             )));
         }
         Ok(s as u64)
@@ -127,6 +173,8 @@ pub struct GpuCompSlotFields {
     pub(crate) a: DeviceBuf,
     pub(crate) m: DeviceBuf,
     pub(crate) flags: DeviceBuf,
+    /// `nt` and `dist` of the Spalart-Allmaras model ([`CompSlotFields::enable_sa`]).
+    pub(crate) sa: Option<(DeviceBuf, DeviceBuf)>,
 }
 
 impl GpuCompSlotFields {
@@ -142,6 +190,11 @@ impl GpuCompSlotFields {
             a: DeviceBuf::with(device, &host.a)?,
             m: DeviceBuf::with(device, &host.m)?,
             flags: DeviceBuf::with(device, &host.flags)?,
+            sa: if host.sa {
+                Some((DeviceBuf::with(device, &host.nt)?, DeviceBuf::with(device, &host.dist)?))
+            } else {
+                None
+            },
         })
     }
 
@@ -158,9 +211,27 @@ impl GpuCompSlotFields {
             a: DeviceBuf::filled(device, n, 0f64)?,
             m: DeviceBuf::filled(device, n * n_macro, 0f64)?,
             flags: DeviceBuf::filled(device, n, 0u8)?,
+            sa: None,
         })
     }
     // ==================== fixed pools: end
+
+    /// [`CompSlotFields::enable_sa`] on the device.
+    pub fn enable_sa(&mut self) -> Result<(), KernelError> {
+        if self.sa.is_none() {
+            let n = self.slots as usize * 64;
+            self.sa = Some((
+                DeviceBuf::filled(self.device, n, 0f64)?,
+                DeviceBuf::filled(self.device, n, SA_DIST_FAR)?,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the fields hold `nu~` and the wall distance of the Spalart-Allmaras model.
+    pub fn sa(&self) -> bool {
+        self.sa.is_some()
+    }
 
     pub fn device(&self) -> i32 {
         self.device
@@ -178,6 +249,11 @@ impl GpuCompSlotFields {
         self.a.read(&mut h.a)?;
         self.m.read(&mut h.m)?;
         self.flags.read(&mut h.flags)?;
+        if let Some((nt, dist)) = &self.sa {
+            h.enable_sa();
+            nt.read(&mut h.nt)?;
+            dist.read(&mut h.dist)?;
+        }
         Ok(h)
     }
 
@@ -252,6 +328,18 @@ pub fn move_comp<E: CompMoveExec>(
 
 // ==================== rows between devices (amr_pool.md 8.4)
 
+/// The slot rows that move between devices are E, r, A, M and the flags: fields with the
+/// Spalart-Allmaras model do not move this way yet (`docs/spec/turbulence.md` 9.9, stage K5).
+fn sa_rows_refused(sa: bool, who: &str) -> Result<(), KernelError> {
+    if sa {
+        return Err(KernelError::invalid(format!(
+            "{who}: slot fields with the Spalart-Allmaras model do not move between devices yet \
+             (turbulence.md 9.9, K5)"
+        )));
+    }
+    Ok(())
+}
+
 impl CompSlotFields {
     fn rows(&mut self) -> [crate::multi::HostRows; 5] {
         use std::ffi::c_void;
@@ -274,11 +362,13 @@ impl CompSlotFields {
 impl crate::multi::SlotRows for CompSlotFields {
     fn gather(&mut self, slots: &[u64]) -> Result<Vec<u8>, KernelError> {
         self.check("CompSlotFields::gather")?;
+        sa_rows_refused(self.sa, "CompSlotFields::gather")?;
         crate::multi::host_gather(&self.rows(), slots)
     }
 
     fn scatter(&mut self, slots: &[u64], packed: &[u8]) -> Result<(), KernelError> {
         self.check("CompSlotFields::scatter")?;
+        sa_rows_refused(self.sa, "CompSlotFields::scatter")?;
         crate::multi::host_scatter(&self.rows(), slots, packed)
     }
 }
@@ -302,10 +392,12 @@ impl GpuCompSlotFields {
 
 impl crate::multi::SlotRows for GpuCompSlotFields {
     fn gather(&mut self, slots: &[u64]) -> Result<Vec<u8>, KernelError> {
+        sa_rows_refused(self.sa.is_some(), "GpuCompSlotFields::gather")?;
         crate::multi::dev_gather(self.device, &self.rows(), slots)
     }
 
     fn scatter(&mut self, slots: &[u64], packed: &[u8]) -> Result<(), KernelError> {
+        sa_rows_refused(self.sa.is_some(), "GpuCompSlotFields::scatter")?;
         crate::multi::dev_scatter(self.device, &self.rows(), slots, packed)
     }
 }

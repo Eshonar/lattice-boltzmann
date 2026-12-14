@@ -16,6 +16,14 @@
 //!
 //! The needed links are those with an end in T0, the needed wall elements those that overlap an
 //! own node, are an own node's own wall or put a mixing slot on an own cell.
+//!
+//! With the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4) the step of `nu~` runs in
+//! C3 of the device's own cells only; the other tiers get `nu~` from their owners with the wall
+//! exchange. The step reads `nu~` in M of its stencil, so those masked cells are in T1: the
+//! 5 x 5 x 5 cells around a cubic ring cell, the full cells of the 3 x 3 x 3 around a node
+//! that sees the wall. An upwind step reads its six gradient neighbours, and one of them that
+//! is a node of the wall function holds the value C2 of this very step gives it: such a
+//! neighbour is in T3 (C2 runs where C3 does).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +32,8 @@ use std::sync::{Mutex, OnceLock};
 use lbm_core::{C, Q};
 use rayon::prelude::*;
 
-use super::{CompKernelTable, CompWallSim, EG_FROM, EG_INTO, EG_MIX_FROM, EG_MIX_INTO, FACE_NONE, FACE_PLAIN};
+use super::{CompKernelTable, CompWallSim, EG_FROM, EG_INTO, EG_MIX_FROM, EG_MIX_INTO, FACE_NONE, FACE_PLAIN, SA_K_CURVE};
+use crate::sim::{SA_CUBIC, SA_NEAR, SA_QUADRATIC, SA_UPWIND};
 use crate::sim::kernel_table::{
     IN_COPY, IN_REGULAR, IN_SUM, KIND_WALL_LAW, KernelTable, NO_SLOT, NO_SURFEL, NO_WALL,
 };
@@ -614,6 +623,52 @@ impl WholeTable {
                 .collect::<Result<_, String>>()?;
             Ok(lists.concat())
         };
+        // the step of nu~ of an own masked cell at `cell` (turbulence.md 9.4): nu~ in M of the
+        // cells of its stencil (C1 of the masked ones), and over the six neighbours of an
+        // upwind step the value a node of the wall function is given in C2 of this step
+        let sa_reads = |cell: [i64; 3], class: u8, full: u32, node: Option<usize>, work: &mut Vec<Entry>| {
+            let neighbour = |target: Target, work: &mut Vec<Entry>| match target {
+                Target::Mask(e @ Entry::Node(j)) if ct.sa_class[j] <= SA_K_CURVE => cl.c3(e, work),
+                other => cl.read(other),
+            };
+            match class {
+                SA_CUBIC => {
+                    for d in 0..125i64 {
+                        let y = canon([cell[0] + d % 5 - 2, cell[1] + (d / 5) % 5 - 2, cell[2] + d / 25 - 2]);
+                        cl.read(at_cell(y));
+                        cl.level.insert(y);
+                    }
+                }
+                SA_QUADRATIC | SA_NEAR => {
+                    for d in 0..27i64 {
+                        if class == SA_NEAR && (full >> d) & 1 == 0 {
+                            continue;
+                        }
+                        let y = canon([cell[0] + d % 3 - 1, cell[1] + (d / 3) % 3 - 1, cell[2] + d / 9 - 1]);
+                        cl.read(at_cell(y));
+                        cl.level.insert(y);
+                    }
+                }
+                SA_UPWIND => match node {
+                    Some(x) => {
+                        for k in 0..6 {
+                            if t.grad_wall[x][k] == NO_WALL {
+                                neighbour(target(t.grad_ref[x][k]), work);
+                            }
+                        }
+                    }
+                    None => {
+                        for k in 0..6 {
+                            let mut y = cell;
+                            y[k / 2] += if k % 2 == 0 { -1 } else { 1 };
+                            neighbour(at_cell(y), work);
+                            cl.level.insert(canon(y));
+                        }
+                    }
+                },
+                _ => {}
+            }
+        };
         lap("maps and owners");
         // T0: the own table nodes (C4 to C7) and ring cells (C6 faces, C7)
         let mut work = on_threads(n, &|x, work| {
@@ -652,6 +707,9 @@ impl WholeTable {
                 cl.surfels.set(t.node_surfel[x] as usize);
             }
             energy_items(x);
+            if ct.sa {
+                sa_reads(node_cell[x], ct.sa_class[x], ct.sa_full[x], Some(x), work);
+            }
             Ok(())
         })?;
         work.extend(on_threads(n_ring, &|r, work| {
@@ -681,6 +739,9 @@ impl WholeTable {
                 cl.level.insert(canon(z));
             }
             energy_items(n + r);
+            if ct.sa {
+                sa_reads(x, ct.sa_ring[r], 0x7FF_FFFF, None, work);
+            }
             Ok(())
         })?);
         lap("own nodes and rings");
@@ -1013,6 +1074,14 @@ impl WholeTable {
             debug_assert!(codes.iter().all(|&c| c >= 0 || c == FACE_NONE || c == FACE_PLAIN));
             pc.ring_face.push(codes);
         }
+        // the model's classes of the part's masked cells, in its order
+        if ct.sa {
+            pc.sa = true;
+            pc.sa_class = nodes.iter().map(|&(_, i)| ct.sa_class[i]).collect();
+            pc.sa_dist = nodes.iter().map(|&(_, i)| ct.sa_dist[i]).collect();
+            pc.sa_full = nodes.iter().map(|&(_, i)| ct.sa_full[i]).collect();
+            pc.sa_ring = rings.iter().map(|&(_, r)| ct.sa_ring[r]).collect();
+        }
         lap("ring rows");
         let loc_mask = |m: i64| -> i64 {
             match mask_entry(m) {
@@ -1161,7 +1230,8 @@ impl WholeTable {
 /// 8.11): the masked cells of `to`'s part that `from` owns, table nodes first, each kind in the
 /// order of the whole table, as masked cells of the sender's part and of the receiver's (table
 /// node `i`, ring cell `n + r` of each part). The first `nodes` of each list are table nodes:
-/// they carry F, A and E, the ring cells A and E (their F is the level's).
+/// they carry F, A and E, the ring cells A and E (their F is the level's); with the
+/// Spalart-Allmaras model both carry `nu~` too.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WallLink {
     pub from: u32,

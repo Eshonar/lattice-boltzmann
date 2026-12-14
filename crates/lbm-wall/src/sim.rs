@@ -90,6 +90,92 @@ pub struct MixingLength {
     pub l_max: Box<dyn Fn([f64; 3]) -> f64 + Send + Sync>,
 }
 
+/// Blend factor of a node from its speed ([`WallSim::set_sigma_by_speed`]).
+pub type SpeedBlend = Box<dyn Fn(f64) -> f64 + Send + Sync>;
+
+/// What gives the eddy viscosity outside the attached layer with [`SpalartAllmaras`]
+/// (`docs/spec/turbulence.md` 3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaOuter {
+    /// The model everywhere with the wall distance: no shielding, no LES.
+    Rans,
+    /// DDES as published: the model's length is `d~ = d - f_d max(0, d - C_DES psi)`, and
+    /// outside the layer the model is its own subgrid model. `c_wale` is not used.
+    Ddes,
+    /// The model with the wall distance everywhere, blended with the subgrid model by the
+    /// shielding function: `nu_t = (1 - f_d) nu~ f_v1 + f_d nu_t(WALE)`.
+    BlendWale,
+    /// DDES with the shielding of Wagner, Anderson, Wang and Vatsa (2026):
+    /// `f_d = 1 - tanh((50 beta r_d)^3)`, `beta` from the angle between the velocity and the
+    /// wall ([`crate::sa::flow_alignment`]; walls at rest).
+    DdesAligned,
+}
+
+/// What the nodes that see the wall through a link (wall area > 0) do with
+/// [`SpalartAllmaras`] (`docs/spec/turbulence.md` 4). On a wall inclined to the lattice they
+/// reach 2 to 2.6 cells from it, and the velocity they hold does not have the slope of the
+/// layer (the wall model takes the wall stress out of all of them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaWallNodes {
+    /// They hold `nu~ = kappa u_tau y`: the value of a layer of constant stress, too large
+    /// where the layer is only a few cells thick.
+    Given,
+    /// The full cells among them carry `nu~` like every other node, with the velocity slope
+    /// of the wall law, `u_tau^2 / (nu + nu_t(y+))`, in place of the vorticity. A point of
+    /// their stencil that is not a full cell has `kappa u_tau y + c y^2`, with `c` such that
+    /// the curve meets the node's own value. Cut cells hold the same curve from the sampling
+    /// node of their wall function. `model_eddy`: the collision of those full cells takes the
+    /// model's eddy viscosity `nu~ f_v1`, not that of the wall law (`docs/spec/wall.md` 5.3);
+    /// cut cells keep the wall law's.
+    Solved { model_eddy: bool },
+}
+
+/// Spalart-Allmaras model of the boundary layer (`docs/spec/turbulence.md`), for walls with
+/// the wall model: the nodes of the wall function hold `nu~ = kappa u_tau y` and keep the
+/// eddy viscosity of the wall law, the others carry `nu~` with [`crate::sa::step`].
+pub struct SpalartAllmaras {
+    /// Wall distance at a position (lattice coordinates), for the nodes without a wall
+    /// function.
+    pub distance: Box<dyn Fn([f64; 3]) -> f64 + Send + Sync>,
+    /// `nu~ / nu` of the start, of far-field faces and of boundary nodes without a rule (3).
+    pub free_stream: f64,
+    /// The eddy viscosity outside the layer.
+    pub outer: SaOuter,
+    /// The nodes of the wall function.
+    pub wall_nodes: SaWallNodes,
+}
+
+/// Classes of the nodes for the step of `nu~` (`docs/spec/turbulence.md` 5.1).
+const SA_GHOST: u8 = 0;
+/// A node of the wall function: `nu~ = kappa u_tau y`.
+const SA_WALL: u8 = 1;
+/// Cubic interpolation at the departure point (the 5 x 5 x 5 cells around are full nodes).
+const SA_CUBIC: u8 = 2;
+/// Quadratic interpolation (the 3 x 3 x 3 cells around are full nodes).
+const SA_QUADRATIC: u8 = 3;
+/// First-order upwind over the six neighbours.
+const SA_UPWIND: u8 = 4;
+/// Quadratic interpolation of a node that sees the wall, where some of the 3 x 3 x 3 cells
+/// are not full: they have the node's curve towards the wall ([`SaWallNodes::Solved`]).
+const SA_NEAR: u8 = 5;
+
+/// The class of a node that carries `nu~` (no boundary node, no node of the wall function
+/// with a given value): by its volume, whether the 5 x 5 x 5 cells (`all`) and the 3 x 3 x 3
+/// cells (`inner`) around it are full nodes, and whether it sees the wall.
+fn sa_rule(volume: f64, all: bool, inner: bool, sees: bool) -> u8 {
+    if volume != 1.0 {
+        SA_UPWIND
+    } else if all {
+        SA_CUBIC
+    } else if inner {
+        SA_QUADRATIC
+    } else if sees {
+        SA_NEAR
+    } else {
+        SA_UPWIND
+    }
+}
+
 /// Eddy viscosity of the nodes of the wall model when the subgrid model (WALE, `c_wale > 0`)
 /// is on and no mixing-length model is set. `y` is the wall distance of the node, `u_tau` the
 /// friction velocity of its wall function. [`WallNodeEddy::WallLaw`] is `docs/spec/wall.md`
@@ -347,7 +433,24 @@ pub struct WallSim {
     faces: [[Face; 2]; 3],
     rule: WallRule,
     blend: Option<WallBlendRule>,
+    /// Experiment: the blend factor of a node from its speed (see
+    /// [`WallSim::set_sigma_by_speed`]).
+    sigma_by_speed: Option<SpeedBlend>,
     eddy: Option<MixingLength>,
+    /// The Spalart-Allmaras model, its variable per node, the wall distance, the class and
+    /// the nodes of the 5 x 5 x 5 cells around each node (`u32::MAX`: not one full node), and
+    /// the shielding function of the last step.
+    sa: Option<SpalartAllmaras>,
+    nu_tilde: Vec<f64>,
+    sa_dist: Vec<f64>,
+    sa_class: Vec<u8>,
+    sa_stencil: Vec<[u32; 125]>,
+    sa_fd: Vec<f64>,
+    /// Direction of the gradient of the wall distance ([`SaOuter::DdesAligned`] only).
+    sa_normal: Vec<[f64; 3]>,
+    sa_scratch: Vec<(f64, f64)>,
+    /// True for the nodes that carry `nu~` with the velocity slope of the wall law.
+    sa_band: Vec<bool>,
     wall_eddy: WallNodeEddy,
     variant: WallModelVariant,
     min_quality: f64,
@@ -461,7 +564,17 @@ impl WallSim {
             faces,
             rule,
             blend: None,
+            sigma_by_speed: None,
             eddy: None,
+            sa: None,
+            nu_tilde: Vec::new(),
+            sa_dist: Vec::new(),
+            sa_class: Vec::new(),
+            sa_stencil: Vec::new(),
+            sa_fd: Vec::new(),
+            sa_normal: Vec::new(),
+            sa_scratch: Vec::new(),
+            sa_band: Vec::new(),
             wall_eddy: WallNodeEddy::Subgrid,
             variant: WallModelVariant::default(),
             min_quality: NO_GROUPS,
@@ -1276,9 +1389,201 @@ impl WallSim {
         self.blend = rule;
     }
 
+    /// Experiment: every node collides with the smaller of the blend factor of the parameters
+    /// and `rule(|u|)`. The compressible collision lowers the blend factor with the Mach
+    /// number (`compressible.md` 5.2); with this the isothermal stepper carries the same
+    /// finite-difference stress through a boundary layer (`docs/spec/turbulence.md` 8.3).
+    pub fn set_sigma_by_speed(&mut self, rule: Option<SpeedBlend>) {
+        self.sigma_by_speed = rule;
+    }
+
     /// Mixing-length eddy viscosity (turbulent plate only).
     pub fn set_mixing_length(&mut self, eddy: Option<MixingLength>) {
         self.eddy = eddy;
+    }
+
+    /// Sets the Spalart-Allmaras model (`docs/spec/turbulence.md`) and starts `nu~` at its
+    /// free-stream value. Needs the wall model and the velocity gradient; it replaces the
+    /// mixing-length model, and the subgrid model except with [`SaOuter::BlendWale`].
+    pub fn set_spalart_allmaras(&mut self, model: Option<SpalartAllmaras>) {
+        let Some(model) = model else {
+            self.sa = None;
+            return;
+        };
+        assert!(
+            matches!(self.rule, WallRule::WallModel { .. }),
+            "the Spalart-Allmaras model needs the wall model"
+        );
+        assert!(self.use_gradient, "the Spalart-Allmaras model needs the gradient");
+        assert!(
+            model.outer != SaOuter::BlendWale || self.params.c_wale != 0.0,
+            "SaOuter::BlendWale needs c_wale"
+        );
+        let geo = &self.geo;
+        let nn = geo.nodes.len();
+        // (on the threads: a band around a body has millions of nodes)
+        let wall = &self.wall;
+        let distance = &model.distance;
+        let solved = matches!(model.wall_nodes, SaWallNodes::Solved { .. });
+        self.sa_dist = (0..nn)
+            .into_par_iter()
+            .map(|b| {
+                // a node of the wall function has the distance of its wall function: its
+                // value is given on that function's curve. A node that carries `nu~` has the
+                // distance to the nearest wall, the length of the model, also when it sees
+                // the wall: the plane of the wall piece beside it lies much nearer than the
+                // wall where the surface bends or ends (`docs/spec/turbulence.md` 4.1)
+                if wall[b].area > 0.0 && !(solved && geo.nodes[b].volume == 1.0) {
+                    wall[b].distance.max(0.0)
+                } else {
+                    // as the kernels store it (f32, spec 9.1)
+                    f64::from(distance(geo.nodes[b].centroid) as f32)
+                }
+            })
+            .collect();
+        self.sa_normal = if model.outer == SaOuter::DdesAligned {
+            (0..nn)
+                .map(|b| {
+                    if self.wall[b].area > 0.0 {
+                        return self.wall[b].normal;
+                    }
+                    let c = geo.nodes[b].centroid;
+                    [0, 1, 2].map(|k| {
+                        let (mut lo, mut hi) = (c, c);
+                        lo[k] -= 0.5;
+                        hi[k] += 0.5;
+                        (model.distance)(hi) - (model.distance)(lo)
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // the one full node of a cell
+        let full = |cell: [i64; 3]| {
+            let r = geo.nodes_of(cell);
+            if r.len() == 1 && geo.nodes[r.start].volume == 1.0 {
+                r.start as u32
+            } else {
+                u32::MAX
+            }
+        };
+        self.sa_stencil = vec![[u32::MAX; 125]; nn];
+        self.sa_class = vec![SA_GHOST; nn];
+        self.sa_band = vec![false; nn];
+        for (b, node) in geo.nodes.iter().enumerate() {
+            if node.ghost {
+                continue;
+            }
+            let sees = self.wall[b].area > 0.0;
+            if sees && !(solved && node.volume == 1.0) {
+                self.sa_class[b] = SA_WALL;
+                continue;
+            }
+            self.sa_band[b] = sees;
+            let (mut all, mut inner) = (true, true);
+            for dz in -2i64..=2 {
+                for dy in -2i64..=2 {
+                    for dx in -2i64..=2 {
+                        let n = full([node.cell[0] + dx, node.cell[1] + dy, node.cell[2] + dz]);
+                        self.sa_stencil[b][((dz + 2) * 25 + (dy + 2) * 5 + (dx + 2)) as usize] = n;
+                        if n == u32::MAX {
+                            all = false;
+                            if dx.abs() <= 1 && dy.abs() <= 1 && dz.abs() <= 1 {
+                                inner = false;
+                            }
+                        }
+                    }
+                }
+            }
+            self.sa_class[b] = sa_rule(node.volume, all, inner, sees);
+        }
+        self.nu_tilde = vec![model.free_stream * self.params.nu; nn];
+        self.sa_fd = vec![0.0; nn];
+        self.sa_scratch = vec![(0.0, 0.0); nn];
+        self.sa = Some(model);
+    }
+
+    /// The class of node `b` for the step of `nu~` ([`WallSim::set_spalart_allmaras`]) and the
+    /// full cells of the 3 x 3 x 3 around it (bit `(dx + 1) + 3 (dy + 1) + 9 (dz + 1)`) when
+    /// `full_cell` tells which cells hold one full node: for a box that is a part of a level,
+    /// whose cells outside the box are full cells the box does not hold
+    /// (`docs/spec/turbulence.md` 9.4). A boundary node and a node of the wall function that
+    /// holds a given value have no bits, as the stepper's own stencil.
+    pub(crate) fn sa_class_with(&self, b: usize, full_cell: impl Fn([i64; 3]) -> bool) -> (u8, u32) {
+        let model = self.sa.as_ref().expect("sa_class_with needs the Spalart-Allmaras model");
+        let node = &self.geo.nodes[b];
+        if node.ghost {
+            return (SA_GHOST, 0);
+        }
+        let solved = matches!(model.wall_nodes, SaWallNodes::Solved { .. });
+        let sees = self.wall[b].area > 0.0;
+        if sees && !(solved && node.volume == 1.0) {
+            return (SA_WALL, 0);
+        }
+        let (mut all, mut inner, mut bits) = (true, true, 0u32);
+        for dz in -2i64..=2 {
+            for dy in -2i64..=2 {
+                for dx in -2i64..=2 {
+                    let near = dx.abs() <= 1 && dy.abs() <= 1 && dz.abs() <= 1;
+                    if full_cell([node.cell[0] + dx, node.cell[1] + dy, node.cell[2] + dz]) {
+                        if near {
+                            bits |= 1 << ((dx + 1) + 3 * (dy + 1) + 9 * (dz + 1));
+                        }
+                    } else {
+                        all = false;
+                        inner &= !near;
+                    }
+                }
+            }
+        }
+        (sa_rule(node.volume, all, inner, sees), bits)
+    }
+
+    /// `nu~` of the Spalart-Allmaras model per node (empty without the model).
+    pub fn nu_tilde(&self) -> &[f64] {
+        &self.nu_tilde
+    }
+
+    /// Sets `nu~` of every node from the position of its centroid (after
+    /// [`WallSim::set_spalart_allmaras`]). The nodes of the wall function and the boundary
+    /// nodes get their own values at the start of the next step.
+    pub fn set_nu_tilde(&mut self, value: impl Fn([f64; 3]) -> f64) {
+        assert!(self.sa.is_some(), "set_nu_tilde needs the Spalart-Allmaras model");
+        for (b, node) in self.geo.nodes.iter().enumerate() {
+            self.nu_tilde[b] = value(node.centroid).max(0.0);
+        }
+    }
+
+    /// Class of every node in the Spalart-Allmaras step: 0 boundary node, 1 node of the wall
+    /// function, 2 cubic, 3 quadratic, 4 upwind, 5 quadratic with the wall law of cut cells
+    /// (`docs/spec/turbulence.md` 5.1). Empty without the model.
+    pub fn sa_node_classes(&self) -> &[u8] {
+        &self.sa_class
+    }
+
+    /// The length of the model per node: the wall distance of the node's wall function, or
+    /// the model's distance at its centroid as the kernels store it (f32). Empty without the
+    /// model.
+    pub fn sa_distances(&self) -> &[f64] {
+        &self.sa_dist
+    }
+
+    /// Shielding function `f_d` of the last step per node (0 in nodes of the wall function).
+    pub fn shielding(&self) -> &[f64] {
+        &self.sa_fd
+    }
+
+    /// Nodes of the Spalart-Allmaras step by class: wall function, cubic, quadratic, upwind,
+    /// quadratic with the wall law of cut cells.
+    pub fn sa_classes(&self) -> [usize; 5] {
+        let mut n = [0; 5];
+        for &c in &self.sa_class {
+            if c != SA_GHOST {
+                n[usize::from(c) - 1] += 1;
+            }
+        }
+        n
     }
 
     /// Switches the finite-difference inputs of the collision.
@@ -1524,7 +1829,11 @@ impl WallSim {
         let grad = self.gradient(b);
         let mut par = self.params;
         let mut nu_t = 0.0;
-        if let Some(e) = &self.eddy {
+        if let Some(sa) = &self.sa {
+            nu_t = self.sa_eddy(b, &grad, sa).0;
+            par.c_wale = 0.0;
+            par.nu += nu_t;
+        } else if let Some(e) = &self.eddy {
             let w = &self.wall[b];
             nu_t = if w.u_tau > 0.0 {
                 e.kappa * w.u_tau * w.distance.max(0.0)
@@ -1582,9 +1891,315 @@ impl WallSim {
                 par.sigma = rule.sigma(par.sigma, dot(&ut, &ut).sqrt());
             }
         }
+        if let Some(rule) = &self.sigma_by_speed {
+            let m = &self.mac[b];
+            let speed = (m[1] * m[1] + m[2] * m[2] + m[3] * m[3]).sqrt();
+            par.sigma = par.sigma.min(rule(speed));
+        }
         let g = self.use_gradient.then_some(&grad);
         let out = collide(&self.lat, &self.f[b], g, &self.cell_force(b, &self.step_force), &par).f;
         (out, nu_t, par.sigma)
+    }
+
+    /// Eddy viscosity of node `b` with the Spalart-Allmaras model, and its shielding function
+    /// (`docs/spec/turbulence.md` 3, 4): the wall law's own eddy viscosity in the nodes of the
+    /// wall function, `nu~ f_v1` in the others, blended with WALE for [`SaOuter::BlendWale`].
+    fn sa_eddy(&self, b: usize, grad: &Gradients<f64>, sa: &SpalartAllmaras) -> (f64, f64) {
+        let nu = self.params.nu;
+        if self.sa_keeps_wall_law(b, sa) {
+            let WallRule::WallModel { law, .. } = self.rule else {
+                return (0.0, 0.0);
+            };
+            let w = &self.wall[b];
+            let yp = w.distance.max(0.0) * w.u_tau / nu;
+            return (nu * law.eddy_ratio(yp), 0.0);
+        }
+        self.sa_model_eddy(b, grad, sa, nu, self.params.c_wale)
+    }
+
+    /// True for the nodes whose collision keeps the eddy viscosity of the wall law with the
+    /// model: the nodes that see the wall (`wall.md` 5.3), but for the full cells with
+    /// `model_eddy`.
+    pub(crate) fn sa_keeps_wall_law(&self, b: usize, sa: &SpalartAllmaras) -> bool {
+        let band_model = sa.wall_nodes == SaWallNodes::Solved { model_eddy: true };
+        self.sa_class[b] == SA_WALL || (self.sa_band[b] && !band_model)
+    }
+
+    /// The model's eddy viscosity `nu~ f_v1` of node `b` (blended with WALE of `c_wale` for
+    /// [`SaOuter::BlendWale`]) and its shielding function, with the molecular viscosity `nu`
+    /// of the node.
+    pub(crate) fn sa_model_eddy(
+        &self,
+        b: usize,
+        grad: &Gradients<f64>,
+        sa: &SpalartAllmaras,
+        nu: f64,
+        c_wale: f64,
+    ) -> (f64, f64) {
+        let nut = crate::sa::eddy_viscosity(self.nu_tilde[b], nu);
+        if self.sa_band[b] {
+            return (nut, 0.0);
+        }
+        let mut gg = 0.0;
+        for a in 0..3 {
+            for k in 0..3 {
+                gg += grad.u[a][k] * grad.u[a][k];
+            }
+        }
+        let fd = if sa.outer == SaOuter::DdesAligned {
+            let m = &self.mac[b];
+            let beta = crate::sa::flow_alignment([m[1], m[2], m[3]], self.sa_normal[b]);
+            let strength = crate::sa::C_SHIELD_ALIGNED * beta;
+            crate::sa::shield(nut, nu, gg.sqrt(), self.sa_dist[b], strength)
+        } else {
+            crate::sa::f_d(nut, nu, gg.sqrt(), self.sa_dist[b])
+        };
+        match sa.outer {
+            SaOuter::Rans | SaOuter::Ddes | SaOuter::DdesAligned => (nut, fd),
+            SaOuter::BlendWale => (
+                (1.0 - fd) * nut + fd * lbm_ref::wale(&grad.u, c_wale),
+                fd,
+            ),
+        }
+    }
+
+    /// `nu~` of node `b` after the step and its shielding function
+    /// (`docs/spec/turbulence.md` 5): the value at the departure point, the model's diffusion
+    /// over the six neighbours, production and destruction. Nodes of the wall function and
+    /// boundary nodes keep their value ([`WallSim::sa_boundary`] sets it).
+    fn sa_node(&self, b: usize) -> (f64, f64) {
+        if self.sa.is_none() {
+            return (0.0, 0.0);
+        }
+        let nu = self.params.nu;
+        let mut local = [nu, 0.0, 0.0];
+        if self.sa_band[b] {
+            // the velocity of a node that sees the wall does not have the slope of the layer:
+            // the slope of the wall law at the node, u_tau^2 / (nu + nu_t(y+))
+            let WallRule::WallModel { law, .. } = self.rule else {
+                unreachable!("the Spalart-Allmaras model needs the wall model")
+            };
+            let (w, d) = (&self.wall[b], self.sa_dist[b]);
+            local[1] = w.u_tau * w.u_tau / (nu * (1.0 + law.eddy_ratio(d * w.u_tau / nu)));
+            local[2] = crate::sa::KAPPA * w.u_tau;
+        }
+        self.sa_node_with(b, local)
+    }
+
+    /// [`WallSim::sa_node`] with `local = [nu, slope, k]` of the node: its molecular
+    /// viscosity and, for a node that sees the wall, the velocity slope of its wall law at
+    /// the node and the slope `k` of `nu~` at the wall (spec 4.1; 8 for the compressible
+    /// wall law).
+    fn sa_node_with(&self, b: usize, local: [f64; 3]) -> (f64, f64) {
+        let Some(sa) = &self.sa else {
+            return (0.0, 0.0);
+        };
+        let x = self.nu_tilde[b];
+        let class = self.sa_class[b];
+        if class == SA_GHOST || class == SA_WALL {
+            return (x, 0.0);
+        }
+        let [nu, slope, k] = local;
+        let grad = self.gradient(b);
+        let g = &grad.u;
+        let fd = if self.sa_keeps_wall_law(b, sa) {
+            0.0
+        } else {
+            self.sa_model_eddy(b, &grad, sa, nu, self.params.c_wale).1
+        };
+        let d = self.sa_dist[b];
+        let length = match sa.outer {
+            SaOuter::Ddes | SaOuter::DdesAligned => crate::sa::ddes_length(d, fd, x / nu, 1.0),
+            SaOuter::Rans | SaOuter::BlendWale => d,
+        };
+        let w = &self.wall[b];
+        let omega = if self.sa_band[b] {
+            slope
+        } else {
+            // vorticity magnitude sqrt(2 W_ij W_ij)
+            let (w01, w02, w12) = (g[0][1] - g[1][0], g[0][2] - g[2][0], g[1][2] - g[2][1]);
+            (w01 * w01 + w02 * w02 + w12 * w12).sqrt()
+        };
+        // departure point (compressible.md 6.2)
+        let m = &self.mac[b];
+        let u = [m[1], m[2], m[3]];
+        let dep = [0, 1, 2].map(|k| -u[k] + 0.5 * (u[0] * g[0][k] + u[1] * g[1][k] + u[2] * g[2][k]));
+        let st = &self.sa_stencil[b];
+        let at = |dx: i32, dy: i32, dz: i32| {
+            let n = st[((dz + 2) * 25 + (dy + 2) * 5 + (dx + 2)) as usize];
+            if n == u32::MAX {
+                // not a full cell (class SA_NEAR only): the node's curve towards its wall,
+                // kappa u_tau y + c y^2 through the node's own value
+                let y = d + w.normal[0] * f64::from(dx)
+                    + w.normal[1] * f64::from(dy)
+                    + w.normal[2] * f64::from(dz);
+                crate::sa::wall_curve(k, y, d, x)
+            } else {
+                self.nu_tilde[n as usize]
+            }
+        };
+        // the 2 x 2 x 2 nodes around the departure point bound the interpolated value
+        let bound = |v: f64, i0: [i32; 3]| {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for kz in 0..2 {
+                for ky in 0..2 {
+                    for kx in 0..2 {
+                        let a = at(i0[0] + kx, i0[1] + ky, i0[2] + kz);
+                        // comparisons, not min and max: the same zero on every machine
+                        if a < lo {
+                            lo = a;
+                        }
+                        if a > hi {
+                            hi = a;
+                        }
+                    }
+                }
+            }
+            let mut v = v;
+            if lo <= hi {
+                if v < lo {
+                    v = lo;
+                }
+                if v > hi {
+                    v = hi;
+                }
+            }
+            v
+        };
+        let (advected, nb) = match class {
+            SA_CUBIC => {
+                let (fx, wx) = crate::sa::cubic_weights(dep[0]);
+                let (fy, wy) = crate::sa::cubic_weights(dep[1]);
+                let (fz, wz) = crate::sa::cubic_weights(dep[2]);
+                let mut acc = 0.0;
+                for kz in 0..4 {
+                    for ky in 0..4 {
+                        let wyz = wy[ky] * wz[kz];
+                        for kx in 0..4 {
+                            let v = at(fx + kx as i32, fy + ky as i32, fz + kz as i32);
+                            acc += wx[kx] * wyz * (v - x);
+                        }
+                    }
+                }
+                (
+                    bound(x + acc, [fx + 1, fy + 1, fz + 1]),
+                    [at(-1, 0, 0), at(1, 0, 0), at(0, -1, 0), at(0, 1, 0), at(0, 0, -1), at(0, 0, 1)],
+                )
+            }
+            SA_QUADRATIC | SA_NEAR => {
+                let w = dep.map(crate::sa::quadratic_weights);
+                let mut acc = 0.0;
+                for kz in 0..3 {
+                    for ky in 0..3 {
+                        let wyz = w[1][ky] * w[2][kz];
+                        for kx in 0..3 {
+                            let v = at(kx as i32 - 1, ky as i32 - 1, kz as i32 - 1);
+                            acc += w[0][kx] * wyz * (v - x);
+                        }
+                    }
+                }
+                let i0 = dep.map(|v| (v.floor() as i32).clamp(-1, 0));
+                (
+                    bound(x + acc, i0),
+                    [at(-1, 0, 0), at(1, 0, 0), at(0, -1, 0), at(0, 1, 0), at(0, 0, -1), at(0, 0, 1)],
+                )
+            }
+            _ => {
+                // six neighbours of the node graph; a wall face passes nothing
+                let val = |a: usize, side: usize| match self.nbr[b][a][side] {
+                    Nbr::Node(n) => self.nu_tilde[n as usize],
+                    Nbr::Wall(_) => x,
+                };
+                let mut v = x;
+                for a in 0..3 {
+                    let up = val(a, if u[a] > 0.0 { 0 } else { 1 });
+                    v -= u[a].abs() * (x - up);
+                }
+                (
+                    v,
+                    [val(0, 0), val(0, 1), val(1, 0), val(1, 1), val(2, 0), val(2, 1)],
+                )
+            }
+        };
+        (crate::sa::step(nu, x, advected, &nb, omega, length), fd)
+    }
+
+    /// Values of `nu~` that are given, before the step: `kappa u_tau y` in the nodes of the
+    /// wall function (`docs/spec/turbulence.md` 4), the free-stream value in the boundary
+    /// nodes of a far-field face, the inner node's value in the other boundary nodes.
+    fn sa_boundary(&mut self) {
+        self.sa_boundary_with(None);
+    }
+
+    /// The step of `nu~` in every node, from the values of the collision of this step.
+    /// `local[b] = [nu, slope, k]` as in [`WallSim::sa_node_with`] (`None`: those of the
+    /// isothermal model).
+    pub(crate) fn sa_step_with(&mut self, local: Option<&[[f64; 3]]>) {
+        if self.sa.is_none() {
+            return;
+        }
+        let mut next = std::mem::take(&mut self.sa_scratch);
+        for_each_node(&mut next, |b, o| {
+            *o = match local {
+                Some(l) => self.sa_node_with(b, l[b]),
+                None => self.sa_node(b),
+            }
+        });
+        for (b, (v, fd)) in next.iter().enumerate() {
+            self.nu_tilde[b] = *v;
+            self.sa_fd[b] = *fd;
+        }
+        self.sa_scratch = next;
+    }
+
+    /// The Spalart-Allmaras model, when it is on.
+    pub fn spalart_allmaras(&self) -> Option<&SpalartAllmaras> {
+        self.sa.as_ref()
+    }
+
+    /// True for the nodes that carry `nu~` with the velocity slope of their wall law
+    /// (`docs/spec/turbulence.md` 4.1 (1)); empty without the model.
+    pub fn sa_band(&self) -> &[bool] {
+        &self.sa_band
+    }
+
+    /// [`WallSim::sa_boundary`]; `local[b] = [nu, slope, k]` as in [`WallSim::sa_node_with`]
+    /// gives the slope `k` of `nu~` at the wall of every node with a wall function (`None`:
+    /// `kappa u_tau`).
+    pub(crate) fn sa_boundary_with(&mut self, local: Option<&[[f64; 3]]>) {
+        let Some(sa) = &self.sa else {
+            return;
+        };
+        let far = sa.free_stream * self.params.nu;
+        let solved = matches!(sa.wall_nodes, SaWallNodes::Solved { .. });
+        for b in 0..self.nu_tilde.len() {
+            if self.sa_class[b] != SA_WALL {
+                continue;
+            }
+            let w = &self.wall[b];
+            let k = match local {
+                Some(l) => l[b][2],
+                None => crate::sa::KAPPA * w.u_tau,
+            };
+            let d = self.sa_dist[b];
+            let (sn, ds) = (w.sample.0 as usize, w.sample.1);
+            self.nu_tilde[b] = if solved && sn != b && self.sa_band[sn] {
+                // a cut cell: the curve of the sampling node of its wall function
+                crate::sa::floor0(crate::sa::wall_curve(k, d, ds, self.nu_tilde[sn]))
+            } else {
+                k * d
+            };
+        }
+        for b in 0..self.nu_tilde.len() {
+            if self.sa_class[b] == SA_GHOST
+                && let Some(g) = self.ghost[b]
+            {
+                self.nu_tilde[b] = match g.face {
+                    Face::FarField { .. } => far,
+                    _ => self.nu_tilde[g.partner as usize],
+                };
+            }
+        }
     }
 
     /// The wall-model equations of node `b` in the tangent basis of its group:
@@ -2274,6 +2889,9 @@ impl WallSim {
                 w.t_dir = d;
             }
         }
+        if self.sa.is_some() {
+            self.sa_boundary();
+        }
         // 3. collision
         let mut out = std::mem::take(&mut self.scratch);
         for_each_node(&mut out, |b, o| {
@@ -2287,6 +2905,8 @@ impl WallSim {
             self.sigma_used[b] = *s;
         }
         self.scratch = out;
+        // 3a. the step of nu~, from the values the collision used
+        self.sa_step_with(None);
         // 4. boundary nodes
         for b in 0..nn {
             if self.geo.nodes[b].ghost {

@@ -39,6 +39,10 @@ pub struct PoolCompView {
     // ==================== body force: begin (docs/spec/force.md 2.4; lbm_comp_view::origin)
     pub origin: *const i32,
     // ==================== body force: end
+    /// `lbm_comp_view::nt` and `dist` (`docs/spec/turbulence.md` 9.1): null, the pool does not
+    /// carry the Spalart-Allmaras model yet.
+    pub nt: *mut f64,
+    pub dist: *const f32,
 }
 
 // the same C struct as crate::comp's view
@@ -61,6 +65,8 @@ impl PoolCompView {
             reserved: 0,
             range: std::ptr::null_mut(),
             origin: std::ptr::null(), // body force (force.md 2.4)
+            nt: std::ptr::null_mut(),
+            dist: std::ptr::null(),
         }
     }
 

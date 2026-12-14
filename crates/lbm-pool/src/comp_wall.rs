@@ -17,14 +17,20 @@
 //! every wall patch and its 26 neighbours are real patches of ℓ_w (C-D24); the stages after
 //! `Macro`, `Collide`, `Flux` and `Flip` of ℓ_w (C-D25); regrids keep the wall patches and
 //! their neighbours ([`CompWalls::lock_band`]) and start at parity 0 (C-D26).
+//!
+//! With the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4) the table carries the model's
+//! classes and the stages step `nu~` of the masked cells: the fields have the model
+//! ([`CompSlotFields::enable_sa`](crate::comp_move::CompSlotFields::enable_sa)), the table nodes
+//! get their `nu~` with [`CompWalls::set`] (`LBM_WALL_COMP_BUF_NT`), and on several devices the
+//! wall exchange carries `nu~` beside A and E.
 
 use std::collections::{BTreeMap, HashSet};
 
 use lbm_kernels::KernelError;
 pub use lbm_kernels::wall_comp::{
     BEFORE_COLLISION, LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_E, LBM_WALL_COMP_BUF_F, LBM_WALL_COMP_BUF_F_DST,
-    LBM_WALL_COMP_BUF_M, LBM_WALL_COMP_STAGE_ENERGY, LBM_WALL_COMP_STAGE_FLUX, LBM_WALL_COMP_STAGE_SWAP,
-    LbmWallCompParams, LbmWallCompTable,
+    LBM_WALL_COMP_BUF_M, LBM_WALL_COMP_BUF_NT, LBM_WALL_COMP_STAGE_ENERGY, LBM_WALL_COMP_STAGE_FLUX,
+    LBM_WALL_COMP_STAGE_SWAP, LbmWallCompParams, LbmWallCompTable,
 };
 pub use lbm_kernels::wall_ffi::LbmWallTable;
 
@@ -462,9 +468,10 @@ use crate::step::Exchange;
 pub trait CompWallPartExec: CompWallExec {
     /// The tiers of the part ([`WallTiers`]).
     fn comp_wall_set_tiers(&mut self, w: &mut Self::CompWall, t: WallTiers) -> Result<(), KernelError>;
-    /// Buffer `buf` (`LBM_WALL_COMP_BUF_F`, `_A` or `_E`) of the masked cells `rows` of the table
-    /// (table node `i`, ring cell `n_nodes + r`; F of table nodes only) at `parity`, as words:
-    /// the 27 raw slots of a row of F, the bits of A and E (after the queued passes).
+    /// Buffer `buf` (`LBM_WALL_COMP_BUF_F`, `_A`, `_E` or `_NT`) of the masked cells `rows` of
+    /// the table (table node `i`, ring cell `n_nodes + r`; F of table nodes only) at `parity`,
+    /// as words: the 27 raw slots of a row of F, the bits of A, E and `nu~` (after the queued
+    /// passes).
     fn comp_wall_get_rows(&mut self, w: &mut Self::CompWall, f: &mut Self::CompStepFields, parity: u8, buf: i32, rows: &[i64]) -> Result<Vec<u64>, KernelError>;
     /// Writes what [`CompWallPartExec::comp_wall_get_rows`] reads.
     fn comp_wall_set_rows(
@@ -505,11 +512,14 @@ pub struct WallPart {
 pub struct CompWallDevice<W> {
     walls: CompWalls<W>,
     part: WallPart,
+    /// The step has the Spalart-Allmaras model: the wall exchange carries `nu~`.
+    sa: bool,
 }
 
-/// Words of a wall exchange of `rows`: F of the table nodes, then A and E of all.
-fn wall_words(r: &WallRows) -> usize {
-    Q * r.nodes + 2 * r.rows.len()
+/// Words of a wall exchange of `rows`: F of the table nodes, then A and E of all, and with the
+/// Spalart-Allmaras model `nu~` of all.
+fn wall_words(r: &WallRows, sa: bool) -> usize {
+    Q * r.nodes + (2 + usize::from(sa)) * r.rows.len()
 }
 
 impl<W> CompWallDevice<W> {
@@ -602,6 +612,7 @@ impl<W> CompWallDevice<W> {
                 in_regrid: false,
             },
             part,
+            sa: ms.sa(),
         })
     }
 
@@ -700,10 +711,14 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for CompWallDevice<E::CompWall> {
         // after SWAP: the F the next step reads (the parity of ℓ_w, C-D25)
         let p = self.walls.cur;
         let w = &mut self.walls.wall;
-        let mut words = Vec::with_capacity(wall_words(r));
+        let mut words = Vec::with_capacity(wall_words(r, self.sa));
         words.extend(ex.comp_wall_get_rows(w, f, p, LBM_WALL_COMP_BUF_F, &r.rows[..r.nodes])?);
         words.extend(ex.comp_wall_get_rows(w, f, p, LBM_WALL_COMP_BUF_A, &r.rows)?);
         words.extend(ex.comp_wall_get_rows(w, f, p, LBM_WALL_COMP_BUF_E, &r.rows)?);
+        if self.sa {
+            // the owner's nu~ after its step (the other devices do not step it, turbulence.md 9.4)
+            words.extend(ex.comp_wall_get_rows(w, f, p, LBM_WALL_COMP_BUF_NT, &r.rows)?);
+        }
         Ok(words.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
 
@@ -714,7 +729,7 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for CompWallDevice<E::CompWall> {
         let Some(r) = self.part.recv.iter().find(|r| r.peer == from) else {
             return Err(KernelError::invalid(format!("CompWallDevice: wall rows from device {from}, which sends none")));
         };
-        let n = wall_words(r);
+        let n = wall_words(r, self.sa);
         if packed.len() != 8 * n {
             return Err(KernelError::invalid(format!(
                 "CompWallDevice: {} bytes from device {from} for {n} words",
@@ -723,12 +738,17 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for CompWallDevice<E::CompWall> {
         }
         let words: Vec<u64> = packed.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes"))).collect();
         let (fw, rest) = words.split_at(Q * r.nodes);
-        let (aw, ew) = rest.split_at(r.rows.len());
+        let (aw, rest) = rest.split_at(r.rows.len());
+        let (ew, nw) = rest.split_at(r.rows.len());
         let p = self.walls.cur;
         let w = &mut self.walls.wall;
         ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_F, &r.rows[..r.nodes], fw)?;
         ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_A, &r.rows, aw)?;
-        ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_E, &r.rows, ew)
+        ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_E, &r.rows, ew)?;
+        if self.sa {
+            ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_NT, &r.rows, nw)?;
+        }
+        Ok(())
     }
 
     // ==================== own exchange peers: begin (amr_pool.md 14.45, C-D75)

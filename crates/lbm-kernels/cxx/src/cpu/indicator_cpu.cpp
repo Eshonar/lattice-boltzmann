@@ -11,8 +11,8 @@ int check_view(const lbm_indicator_view* v, const lbm_indicator_params* a, const
     if (!v || !a || !v->m || !v->flags || !v->nbr || !v->lap || !v->lap_ok) {
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: incomplete view", who);
     }
-    if (v->n_macro != 4 && v->n_macro != 6 && v->n_macro != 7) {
-        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: n_macro %d (4, 6 or 7)", who,
+    if (v->n_macro != 4 && (v->n_macro < 6 || v->n_macro > 8)) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: n_macro %d (4, 6, 7 or 8)", who,
                               (int)v->n_macro);
     }
     return LBM_OK;

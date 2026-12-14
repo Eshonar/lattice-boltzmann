@@ -5,7 +5,9 @@
 //! A and E of those to the devices that hold them again (`CompWallDevice`). One device through
 //! the device driver, two CPUs, a GPU and a CPU, three CPUs with uneven cuts and four CPUs give
 //! the bits of one device stepping with `step_walls` in every cell and table node they own, and
-//! its range record, on the integer path and fp64 (AA).
+//! its range record, on the integer path and fp64 (AA). With the Spalart-Allmaras model
+//! (`docs/spec/turbulence.md` 9.4) each device steps `nu~` of its own cells only and the wall
+//! exchange carries it: the devices still give the bits of one, `nu~` among the values.
 //!
 //! Bodies: a sphere of radius 4.3 with bounce-back (s = 1) and with wall elements and WALE
 //! (s = 2) in a periodic 32^3 box, as in `comp_walls.rs` (16^3 there).
@@ -17,7 +19,8 @@ use lbm_geom::{GridFrame, Surface, SurfaceOptions, TriMesh, shapes, vec3};
 use lbm_kernels::comp::{self, CompParams, flag};
 use lbm_kernels::pool_wall::PoolCpuCompWall;
 use lbm_kernels::wall_comp::{
-    LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_E, LBM_WALL_COMP_BUF_F, LBM_WALL_COMP_BUF_M, LbmWallCompTable,
+    LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_E, LBM_WALL_COMP_BUF_F, LBM_WALL_COMP_BUF_M, LBM_WALL_COMP_BUF_NT,
+    LbmWallCompTable,
 };
 use lbm_kernels::wall_ffi::LbmWallTable;
 use lbm_kernels::{Storage, cell};
@@ -30,7 +33,10 @@ use lbm_pool::step::Reflux;
 use lbm_pool::tree::{Derived, Forest, Pool, Snapshot, TreeBox, TreeExec, derive, load, snapshot};
 use lbm_pool::{CpuTree, GpuTree, Split};
 use lbm_wall::sim::comp::{CompKernelTable, TablePart, wall_exchange};
-use lbm_wall::{AxisKind, CompWallSim, Face, KernelTable, Spalding, WallGeometry, WallModelVariant, WallRule, WallSim};
+use lbm_wall::{
+    AxisKind, CompWallSim, Face, KernelTable, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallGeometry,
+    WallModelVariant, WallRule, WallSim,
+};
 
 const CELLS: usize = 64;
 const Q: usize = 27;
@@ -97,7 +103,48 @@ fn body_sim(b: Body, n: usize, axes: [AxisKind; 3]) -> CompWallSim {
 /// The periodic `n`^3 case with a smooth non-uniform start and four steps behind it (W4a's at
 /// `n` = 16).
 fn started(b: Body, n: usize, accel: [f64; 3]) -> CompWallSim {
-    let mut comp = body_sim(b, n, [AxisKind::Periodic; 3]);
+    warmed(body_sim(b, n, [AxisKind::Periodic; 3]), n, accel)
+}
+
+/// [`started`] for the sphere with wall elements and the Spalart-Allmaras model (no shielding,
+/// the solved wall condition; `docs/spec/turbulence.md` 4.1). The model's distance is that to
+/// the sphere (not to its copies beyond the periodic faces: the bits do not need the true
+/// distance); `nu~` starts away from what the model would settle at.
+fn started_sa(n: usize, accel: [f64; 3]) -> CompWallSim {
+    let c = 0.5 * n as f64 + 0.137;
+    let centre = [c, c - 0.21, c + 0.09];
+    let mesh = shapes::icosphere(vec3(centre[0], centre[1], centre[2]), 4.3, 4);
+    let par = ref_params(0.0);
+    let mut sim = WallSim::new(geometry(&mesh, [n; 3], 2, [AxisKind::Periodic; 3]), par.base, [[Face::Periodic; 2]; 3], wall_model());
+    sim.set_wall_model_variant(WallModelVariant::SURFEL);
+    let dist = move |x: [f64; 3]| {
+        let r = (0..3).map(|a| (x[a] - centre[a]).powi(2)).sum::<f64>().sqrt();
+        (r - 4.3).abs().max(0.25)
+    };
+    sim.set_spalart_allmaras(Some(SpalartAllmaras {
+            distance: Box::new(dist),
+            free_stream: 3.0,
+            outer: SaOuter::Rans,
+            wall_nodes: SaWallNodes::Solved { model_eddy: false },
+        }));
+    let (tau, nf, nu) = (std::f64::consts::TAU, n as f64, par.base.nu);
+    sim.set_nu_tilde(move |x| {
+        let wave = (tau * x[0] / nf).sin() * (tau * x[1] / nf).cos();
+        nu * (0.3 + 0.25 * dist(x).min(6.0)) * (1.0 + 0.3 * wave)
+    });
+    warmed(CompWallSim::new(sim, par), n, accel)
+}
+
+/// `prm` with the Spalart-Allmaras model of a one-level run (`docs/spec/turbulence.md` 9.1).
+fn with_model(mut prm: CompParams) -> CompParams {
+    prm.sa = comp::SA_RANS;
+    prm.sa_scale = 1.0;
+    prm.sa_far = 3.0 * prm.nu;
+    prm
+}
+
+/// `comp` (periodic `n`^3) with a smooth non-uniform start and four steps behind it.
+fn warmed(mut comp: CompWallSim, n: usize, accel: [f64; 3]) -> CompWallSim {
     comp.set_force(lbm_kernels::force::Force::uniform(accel));
     let tau = std::f64::consts::TAU;
     let nf = n as f64;
@@ -198,6 +245,11 @@ fn ffi_comp_table(t: &KernelTable, ct: &CompKernelTable) -> LbmWallCompTable {
         sf_slot: ct.sf_slot.as_ptr(),
         eg_start: ct.eg_start.as_ptr(),
         eg_item: ct.eg_item.as_ptr(),
+        sa: i64::from(ct.sa),
+        sa_class: ct.sa_class.as_ptr(),
+        sa_ring: ct.sa_ring.as_ptr(),
+        sa_dist: ct.sa_dist.as_ptr(),
+        sa_full: ct.sa_full.as_ptr(),
     }
 }
 
@@ -288,6 +340,10 @@ fn kernel_params(par: &RefParams, accel: [f64; 3]) -> CompParams {
         flags,
         storage: 0,
         frac: 0,
+        sa_scale: 1.0,
+        sa_far: 0.0,
+        sa: 0,
+        reserved: 0,
     }
     .with_storage(Storage::Fp64)
 }
@@ -323,6 +379,17 @@ fn fill_from_sim(sim: &CompWallSim, t: &KernelTable, host: &mut CompStepFields, 
             }
             host.comp.e[x as usize] = e[b];
             host.comp.a[x as usize] = a[b];
+        }
+    }
+    // the Spalart-Allmaras model: nu~ and the wall distance of the first node of every cell
+    if sim.wall_sim().spalart_allmaras().is_some() {
+        host.comp.enable_sa();
+        let (nt, d) = (sim.wall_sim().nu_tilde(), sim.wall_sim().sa_distances());
+        for (b, &x) in t.storage.iter().enumerate() {
+            if x >= 0 {
+                host.comp.nt[x as usize] = nt[b];
+                host.comp.dist[x as usize] = d[b] as f32;
+            }
         }
     }
 }
@@ -388,6 +455,8 @@ struct Reference {
     /// The fields before the walls (no mask yet).
     host0: CompStepFields,
     nodes: (Vec<f64>, Vec<i64>, Vec<f64>),
+    /// `nu~` of every table node at the start (empty without the Spalart-Allmaras model).
+    nt: Vec<f64>,
 }
 
 fn reference(forest: &Forest, sim: &CompWallSim, prm: &CompParams) -> Reference {
@@ -417,21 +486,29 @@ fn reference(forest: &Forest, sim: &CompWallSim, prm: &CompParams) -> Reference 
     walls.set(&mut ex, &mut f, &ms, LBM_WALL_COMP_BUF_F, &nodes.0).unwrap();
     walls.set_i64(&mut ex, &mut f, &ms, LBM_WALL_COMP_BUF_E, &nodes.1).unwrap();
     walls.set(&mut ex, &mut f, &ms, LBM_WALL_COMP_BUF_A, &nodes.2).unwrap();
-    Reference { ex, f, ms, walls, s, host0, nodes }
+    let mut nt = Vec::new();
+    if prm.sa != 0 {
+        let v = sim.wall_sim().nu_tilde();
+        nt = table.node.iter().map(|&b| v[b as usize]).collect();
+        walls.set(&mut ex, &mut f, &ms, LBM_WALL_COMP_BUF_NT, &nt).unwrap();
+    }
+    Reference { ex, f, ms, walls, s, host0, nodes, nt }
 }
 
-/// F, M, A and E of every table node of `walls`.
+/// F, M, A, E and `nu~` (empty without the Spalart-Allmaras model) of every table node of
+/// `walls`.
 fn node_values<E: CompWallExec>(
     ex: &mut E,
     f: &mut E::CompStepFields,
     ms: &CompMultiStep,
     walls: &mut CompWalls<E::CompWall>,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<i64>) {
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<i64>, Vec<f64>) {
     (
         walls.get(ex, f, ms, LBM_WALL_COMP_BUF_F).unwrap(),
         walls.get(ex, f, ms, LBM_WALL_COMP_BUF_M).unwrap(),
         walls.get(ex, f, ms, LBM_WALL_COMP_BUF_A).unwrap(),
         walls.get_i64(ex, f, ms, LBM_WALL_COMP_BUF_E).unwrap(),
+        if ms.sa() { walls.get(ex, f, ms, LBM_WALL_COMP_BUF_NT).unwrap() } else { Vec::new() },
     )
 }
 
@@ -493,9 +570,16 @@ fn loaded<E: TreeExec>(mut ex: E, forest: &Forest, place: Placement) -> (E, Deri
 fn device_host(rs: &Snapshot, r: &CompStepFields, s: &Snapshot, cap: usize) -> CompStepFields {
     let rmap = held(rs);
     let mut h = CompStepFields::new_aa(cap as u64);
+    if r.comp.sa() {
+        h.comp.enable_sa();
+    }
     for (key, &(slot, _)) in &held(s) {
         let (sr, _) = rmap[key];
         let rows = |n: usize, s: usize| s * n * CELLS..(s + 1) * n * CELLS;
+        if r.comp.sa() {
+            h.comp.nt[rows(1, slot)].copy_from_slice(&r.comp.nt[rows(1, sr)]);
+            h.comp.dist[rows(1, slot)].copy_from_slice(&r.comp.dist[rows(1, sr)]);
+        }
         h.f[0][rows(Q, slot)].copy_from_slice(&r.f[0][rows(Q, sr)]);
         h.comp.m[rows(M_ROWS, slot)].copy_from_slice(&r.comp.m[rows(M_ROWS, sr)]);
         h.comp.a[rows(1, slot)].copy_from_slice(&r.comp.a[rows(1, sr)]);
@@ -508,7 +592,8 @@ fn device_host(rs: &Snapshot, r: &CompStepFields, s: &Snapshot, cap: usize) -> C
 }
 
 /// The walls of device `d` on its tree: its part of the table, the rows of the wall exchange,
-/// the step, the table nodes at the state of `nodes` (the whole table's, table order).
+/// the step, the table nodes at the state of `nodes` and `nu~` of `nt` (the whole table's,
+/// table order; `nt` empty without the Spalart-Allmaras model).
 #[allow(clippy::too_many_arguments)]
 fn make_dev<E: CompWallPartExec>(
     mut ex: E,
@@ -518,6 +603,7 @@ fn make_dev<E: CompWallPartExec>(
     part: &TablePart,
     wp: WallPart,
     nodes: &(Vec<f64>, Vec<i64>, Vec<f64>),
+    nt: &[f64],
     upload: impl FnOnce(&CompStepFields) -> E::CompStepFields,
 ) -> CompDevice<E, Wd<E>> {
     let mut f = upload(host);
@@ -537,6 +623,10 @@ fn make_dev<E: CompWallPartExec>(
     w.set(&mut ex, &mut f, &ms, LBM_WALL_COMP_BUF_F, &fv).unwrap();
     w.set_i64(&mut ex, &mut f, &ms, LBM_WALL_COMP_BUF_E, &ev).unwrap();
     w.set(&mut ex, &mut f, &ms, LBM_WALL_COMP_BUF_A, &av).unwrap();
+    if !nt.is_empty() {
+        let nv: Vec<f64> = g.iter().map(|&i| nt[i]).collect();
+        w.set(&mut ex, &mut f, &ms, LBM_WALL_COMP_BUF_NT, &nv).unwrap();
+    }
     CompDevice { ex, f, ms, hook }
 }
 
@@ -616,10 +706,10 @@ fn start(sim: &CompWallSim, prm: &CompParams, kinds: &[Kind], cuts: Option<&Cuts
         };
         let cap = p.comp.mask.len();
         let host = device_host(&reference.s, &reference.host0, &snaps[dn], cap);
-        let n = &reference.nodes;
+        let (n, nt) = (&reference.nodes, &reference.nt);
         devs.push(match tree {
-            Tree::Cpu(ex) => Dev::Cpu(make_dev(ex, &derived[dn], &host, prm, p, wp, n, |h| h.clone())),
-            Tree::Gpu(ex) => Dev::Gpu(make_dev(ex, &derived[dn], &host, prm, p, wp, n, |h| GpuCompStepFields::upload(0, h).unwrap())),
+            Tree::Cpu(ex) => Dev::Cpu(make_dev(ex, &derived[dn], &host, prm, p, wp, n, nt, |h| h.clone())),
+            Tree::Gpu(ex) => Dev::Gpu(make_dev(ex, &derived[dn], &host, prm, p, wp, n, nt, |h| GpuCompStepFields::upload(0, h).unwrap())),
         });
     }
     let links_pool = comp_devices::links(&mut dyns(&mut devs)).unwrap();
@@ -669,7 +759,7 @@ fn check(run: &mut Run, what: &str) -> (usize, usize) {
     let p = r.ms.parity(0);
     let swapped = p == 1;
     let rmap = held(&r.s);
-    let (rf, rm, ra, re) = node_values(&mut r.ex, &mut r.f, &r.ms, &mut r.walls);
+    let (rf, rm, ra, re, rn) = node_values(&mut r.ex, &mut r.f, &r.ms, &mut r.walls);
     let n_nodes = ra.len();
     let mw = rm.len() / n_nodes.max(1);
     let mut owned_nodes = vec![0u32; n_nodes];
@@ -721,10 +811,13 @@ fn check(run: &mut Run, what: &str) -> (usize, usize) {
             assert!(h.comp.e[rows(1, sa)] == rh.comp.e[rows(1, sb)], "{tag}: E");
             assert!(h.comp.r[rows(1, sa)] == rh.comp.r[rows(1, sb)], "{tag}: r");
             assert!(h.flux[rows(3, sa)] == rh.flux[rows(3, sb)], "{tag}: face fluxes");
+            if rh.comp.sa() {
+                assert!(same_bits(&h.comp.nt[rows(1, sa)], &rh.comp.nt[rows(1, sb)]), "{tag}: nu~");
+            }
         }
         // the table nodes the device owns
         let part = &run.parts[dn];
-        let (df, dm, da, de) = on!(dev, |x| {
+        let (df, dm, da, de, dnt) = on!(dev, |x| {
             let (ex, f, ms) = (&mut x.ex, &mut x.f, &x.ms);
             node_values(ex, f, ms, x.hook.walls())
         });
@@ -736,6 +829,9 @@ fn check(run: &mut Run, what: &str) -> (usize, usize) {
             assert!(same_bits(&dm[k * mw..(k + 1) * mw], &rm[i * mw..(i + 1) * mw]), "{tag}: M");
             assert!(da[k].to_bits() == ra[i].to_bits(), "{tag}: A {} vs one device {}", da[k], ra[i]);
             assert!(de[k] == re[i], "{tag}: E {} vs one device {}", de[k], re[i]);
+            if !rn.is_empty() {
+                assert!(dnt[k].to_bits() == rn[i].to_bits(), "{tag}: nu~ {} vs one device {}", dnt[k], rn[i]);
+            }
         }
     }
     assert_eq!(owned_patches.len(), rmap.len(), "{what}: owned patches");
@@ -815,4 +911,73 @@ fn several_devices_step_the_walls_like_one() {
         }
     }
     println!("W5d: {runs} runs");
+}
+
+/// W5d with the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4, 9.9 K6): each device
+/// steps `nu~` of its own table nodes and ring cells, has the masked cells their steps read,
+/// collides the nodes of the wall function an own upwind node reads, and gets `nu~` of the
+/// cells it repeats with the wall exchange. One device through the device driver, two CPUs, a
+/// GPU and a CPU, three CPUs with uneven cuts and four CPUs give the bits of one device after
+/// every step, `nu~` of every cell and table node among them, on the integer path and fp64.
+#[test]
+fn several_devices_step_the_walls_with_the_model_like_one() {
+    let gpu = gpu_ok();
+    let accel = [1e-5, 0.0, 0.0];
+    let sim = started_sa(N, accel);
+    let mut runs = 0;
+    for int in [true, false] {
+        let prm = arith(with_model(kernel_params(sim.params(), accel)), int);
+        let mut sets: Vec<(&str, Vec<Kind>, Option<Cuts>)> = vec![
+            ("one device through the driver", vec![Kind::Cpu(Split::serial())], None),
+            ("two CPUs", vec![Kind::Cpu(Split { threads: 5, grain: 1 }), Kind::Cpu(Split::serial())], Some(cuts(&[256]))),
+            (
+                "three CPUs, uneven cuts",
+                vec![Kind::Cpu(Split::serial()), Kind::Cpu(Split { threads: 64, grain: 1 }), Kind::Cpu(Split { threads: 5, grain: 1 })],
+                Some(cuts(&[93, 301])),
+            ),
+            (
+                "four CPUs",
+                vec![
+                    Kind::Cpu(Split::serial()),
+                    Kind::Cpu(Split { threads: 64, grain: 1 }),
+                    Kind::Cpu(Split { threads: 5, grain: 1 }),
+                    Kind::Cpu(Split::serial()),
+                ],
+                Some(cuts(&[128, 256, 384])),
+            ),
+        ];
+        if gpu {
+            sets.insert(2, ("a GPU and a CPU", vec![Kind::Gpu, Kind::Cpu(Split { threads: 5, grain: 1 })], Some(cuts(&[256]))));
+        }
+        for (set, kinds, c) in &sets {
+            let mut run = start(&sim, &prm, kinds, c.as_ref());
+            let what = format!("sphere s = 2, Spalart-Allmaras, {}, {set}", arith_name(int));
+            assert!(run.parts.iter().all(|p| p.comp.sa), "{what}: a part without the model");
+            let before = run.reference.f.comp.nt.clone();
+            let mut seen = (0, 0);
+            for k in 0..STEPS {
+                run.step();
+                seen = check(&mut run, &format!("{what}, step {}", k + 1));
+            }
+            // the comparison is not empty: nu~ is finite and has moved in most cells
+            let after = &run.reference.f.comp.nt;
+            assert!(after.iter().all(|v| v.is_finite() && *v >= 0.0), "{what}: nu~ not finite");
+            let moved = before.iter().zip(after).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert!(2 * moved > N * N * N, "{what}: nu~ moved in {moved} cells");
+            let tiers: Vec<String> = run
+                .parts
+                .iter()
+                .map(|p| format!("{}/{}/{}", p.n_own, p.n_col, p.node_global.len()))
+                .collect();
+            println!(
+                "{what}: {STEPS} steps, {} cells with fluid and {} table nodes like one device, nu~ moved in {moved} cells; table nodes own/col/all per device {}, {} exchange pairs",
+                seen.0,
+                seen.1,
+                tiers.join(" "),
+                run.pairs
+            );
+            runs += 1;
+        }
+    }
+    println!("W5d with the model: {runs} runs");
 }

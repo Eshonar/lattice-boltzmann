@@ -40,8 +40,8 @@ int check_view(const lbm_comp_view* v, uint64_t begin, uint64_t end, const char*
 }
 
 lbm::comp::View view_of(const lbm_comp_view* v) {
-    return lbm::comp::View{v->f_src, v->f_dst,     v->m,     v->a,     v->e,
-                           v->flux,  v->nbr,       v->wall_mask, v->range, v->origin};
+    return lbm::comp::View{v->f_src, v->f_dst,     v->m,     v->a,      v->e,  v->flux,
+                           v->nbr,   v->wall_mask, v->range, v->origin, v->nt, v->dist};
 }
 
 enum class Pass { Macro, MacroSync, Collide, Flux, Energy };
@@ -144,6 +144,12 @@ int pass_entry(const lbm_comp_view* level, const lbm_comp_params* params, uint64
         return lbm::set_error(LBM_ERR_INVALID_ARG,
                               "%s: the body force reads the cell position (LBM_FORCE_FIELD) but "
                               "the level has no patch origins",
+                              who);
+    }
+    if (params->sa != LBM_COMP_SA_OFF && (level->nt == nullptr || level->dist == nullptr)) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG,
+                              "%s: the Spalart-Allmaras model needs nt and dist of the level "
+                              "(docs/spec/turbulence.md 9.1)",
                               who);
     }
     if ((pass == Pass::Flux || pass == Pass::Energy) && !lbm::comp::dual(*params)) return LBM_OK;

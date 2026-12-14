@@ -9,6 +9,9 @@
 //! is refused (W4d).
 //! With the open boundaries of a farfield box around the mesh (14.23, test O4) the CPU, the
 //! GPU and AA still agree and the total energy follows the open boundaries' counters exactly.
+//! With the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4, 9.9 K6) one level is still the
+//! level kernels bit for bit, `nu~` among the values, and on two levels with the body in a box
+//! that is a part of level 1 the CPU, the GPU and AA agree.
 //!
 //! Bodies: a sphere of radius 4.3 with bounce-back (s = 1) and with wall elements and WALE
 //! (s = 2), as in `lbm-kernels`' `tests/wall_comp.rs`.
@@ -20,7 +23,7 @@ use lbm_geom::{GridFrame, Surface, SurfaceOptions, TriMesh, shapes, vec3};
 use lbm_kernels::comp::{self, CompCellState, CompLayout, CompLevel, CompParams, ENERGY_NONE, flag, level};
 use lbm_kernels::wall_comp::{
     CpuCompWall, LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_E, LBM_WALL_COMP_BUF_F, LBM_WALL_COMP_BUF_M,
-    LbmWallCompParams, LbmWallCompTable,
+    LBM_WALL_COMP_BUF_NT, LbmWallCompParams, LbmWallCompTable,
 };
 use lbm_kernels::wall_ffi::LbmWallTable;
 use lbm_kernels::{KernelError, Storage, cell};
@@ -38,7 +41,10 @@ use lbm_pool::tree::{
 };
 use lbm_pool::{CpuTree, GpuTree, Split};
 use lbm_wall::sim::comp::CompKernelTable;
-use lbm_wall::{AxisKind, CompWallSim, Face, KernelTable, Spalding, WallGeometry, WallModelVariant, WallRule, WallSim};
+use lbm_wall::{
+    AxisKind, CompWallSim, Face, KernelTable, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallGeometry,
+    WallModelVariant, WallRule, WallSim,
+};
 
 const CELLS: usize = 64;
 const Q: usize = 27;
@@ -104,7 +110,57 @@ fn body_sim(b: Body, n: usize, axes: [AxisKind; 3]) -> CompWallSim {
 
 /// The periodic 16^3 case of W4a with a smooth non-uniform start and four steps behind it.
 fn started(b: Body, accel: [f64; 3]) -> CompWallSim {
-    let mut comp = body_sim(b, 16, [AxisKind::Periodic; 3]);
+    warmed(body_sim(b, 16, [AxisKind::Periodic; 3]), accel)
+}
+
+/// The distance of `x` to the sphere of radius 4.3 around `centre`, never below a quarter cell.
+fn sphere_distance(x: [f64; 3], centre: [f64; 3]) -> f64 {
+    let r = (0..3).map(|a| (x[a] - centre[a]).powi(2)).sum::<f64>().sqrt();
+    (r - 4.3).abs().max(0.25)
+}
+
+/// The stepper of the sphere of [`body_sim`] with wall elements and the Spalart-Allmaras model
+/// (no shielding, the solved wall condition; `docs/spec/turbulence.md` 4.1) in the box `n`^3.
+/// The model's distance is that to the sphere (not to its copies beyond periodic faces: the
+/// bits do not need the true distance); `nu~` starts away from what the model would settle at.
+fn sa_sim(n: usize, axes: [AxisKind; 3]) -> CompWallSim {
+    let c = 0.5 * n as f64 + 0.137;
+    let centre = [c, c - 0.21, c + 0.09];
+    let mesh = shapes::icosphere(vec3(centre[0], centre[1], centre[2]), 4.3, 4);
+    let par = ref_params(0.0);
+    let faces = axes.map(|k| if k == AxisKind::Periodic { [Face::Periodic; 2] } else { [Face::Outflow; 2] });
+    let mut sim = WallSim::new(geometry(&mesh, [n; 3], 2, axes), par.base, faces, wall_model());
+    sim.set_wall_model_variant(WallModelVariant::SURFEL);
+    let dist = move |x: [f64; 3]| sphere_distance(x, centre);
+    sim.set_spalart_allmaras(Some(SpalartAllmaras {
+            distance: Box::new(dist),
+            free_stream: 3.0,
+            outer: SaOuter::Rans,
+            wall_nodes: SaWallNodes::Solved { model_eddy: false },
+        }));
+    let (tau, nf, nu) = (std::f64::consts::TAU, n as f64, par.base.nu);
+    sim.set_nu_tilde(move |x| {
+        let wave = (tau * x[0] / nf).sin() * (tau * x[1] / nf).cos();
+        nu * (0.3 + 0.25 * dist(x).min(6.0)) * (1.0 + 0.3 * wave)
+    });
+    CompWallSim::new(sim, par)
+}
+
+/// [`started`] for the sphere with the Spalart-Allmaras model ([`sa_sim`]).
+fn started_sa(accel: [f64; 3]) -> CompWallSim {
+    warmed(sa_sim(16, [AxisKind::Periodic; 3]), accel)
+}
+
+/// `prm` with the Spalart-Allmaras model of a one-level run (`docs/spec/turbulence.md` 9.1).
+fn with_model(mut prm: CompParams) -> CompParams {
+    prm.sa = comp::SA_RANS;
+    prm.sa_scale = 1.0;
+    prm.sa_far = 3.0 * prm.nu;
+    prm
+}
+
+/// `comp` (periodic 16^3) with a smooth non-uniform start and four steps behind it.
+fn warmed(mut comp: CompWallSim, accel: [f64; 3]) -> CompWallSim {
     comp.set_force(lbm_kernels::force::Force::uniform(accel));
     let tau = std::f64::consts::TAU;
     let n = 16.0;
@@ -205,6 +261,11 @@ fn ffi_comp_table(t: &KernelTable, ct: &CompKernelTable) -> LbmWallCompTable {
         sf_slot: ct.sf_slot.as_ptr(),
         eg_start: ct.eg_start.as_ptr(),
         eg_item: ct.eg_item.as_ptr(),
+        sa: i64::from(ct.sa),
+        sa_class: ct.sa_class.as_ptr(),
+        sa_ring: ct.sa_ring.as_ptr(),
+        sa_dist: ct.sa_dist.as_ptr(),
+        sa_full: ct.sa_full.as_ptr(),
     }
 }
 
@@ -303,6 +364,10 @@ fn kernel_params(par: &RefParams, accel: [f64; 3]) -> CompParams {
         flags,
         storage: 0,
         frac: 0,
+        sa_scale: 1.0,
+        sa_far: 0.0,
+        sa: 0,
+        reserved: 0,
     }
     .with_storage(Storage::Fp64)
 }
@@ -571,6 +636,8 @@ struct NodeVals {
     m: Vec<f64>,
     a: Vec<f64>,
     e: Vec<i64>,
+    /// `nu~` of the Spalart-Allmaras model (empty without the model).
+    nt: Vec<f64>,
 }
 
 struct Run<E: Dev> {
@@ -613,6 +680,14 @@ impl<E: Dev> Run<E> {
             m: w.get(ex, f, ms, LBM_WALL_COMP_BUF_M).unwrap(),
             a: w.get(ex, f, ms, LBM_WALL_COMP_BUF_A).unwrap(),
             e: w.get_i64(ex, f, ms, LBM_WALL_COMP_BUF_E).unwrap(),
+            nt: if ms.sa() { w.get(ex, f, ms, LBM_WALL_COMP_BUF_NT).unwrap() } else { Vec::new() },
+        }
+    }
+
+    /// `nu~` of the table nodes (table order); nothing without the model.
+    fn set_node_nt(&mut self, nt: &[f64]) {
+        if !nt.is_empty() {
+            self.walls.set(&mut self.ex, &mut self.f, &self.ms, LBM_WALL_COMP_BUF_NT, nt).unwrap();
         }
     }
 }
@@ -635,6 +710,7 @@ fn same_nodes(a: &NodeVals, b: &NodeVals, what: &str) {
     same_f64(&a.f, &b.f, &format!("{what}: table node F"));
     same_f64(&a.m, &b.m, &format!("{what}: table node M"));
     same_f64(&a.a, &b.a, &format!("{what}: table node A"));
+    same_f64(&a.nt, &b.nt, &format!("{what}: table node nu~"));
     if let Some(i) = first_diff(&a.e, &b.e) {
         panic!("{what}: table node {i} E: {} vs {}", a.e[i], b.e[i]);
     }
@@ -649,6 +725,7 @@ fn same_all(a: &CompStepFields, b: &CompStepFields, what: &str) {
     }
     same_f64(&a.comp.m, &b.comp.m, &format!("{what}: M"));
     same_f64(&a.comp.a, &b.comp.a, &format!("{what}: A"));
+    same_f64(&a.comp.nt, &b.comp.nt, &format!("{what}: nu~"));
     for (name, x, y) in [("E", &a.comp.e, &b.comp.e), ("flux", &a.flux, &b.flux)] {
         if let Some(i) = first_diff(x, y) {
             panic!("{what}: {name} entry {i}: {} vs {}", x[i], y[i]);
@@ -702,6 +779,9 @@ fn same_real_aa(s: &Snapshot, a: &CompStepFields, pa: &[u8], b: &CompStepFields,
                 assert!(a.comp.a[i].to_bits() == b.comp.a[i].to_bits(), "{what}: level {l} slot {slot} cell {c} A");
                 assert!(a.comp.e[i] == b.comp.e[i], "{what}: level {l} slot {slot} cell {c} E");
                 assert!(a.comp.r[i] == b.comp.r[i], "{what}: level {l} slot {slot} cell {c} r");
+                if !a.comp.nt.is_empty() {
+                    assert!(a.comp.nt[i].to_bits() == b.comp.nt[i].to_bits(), "{what}: level {l} slot {slot} cell {c} nu~");
+                }
                 for k in 0..3 {
                     let j = (slot * 3 + k) * CELLS + c;
                     assert!(a.flux[j] == b.flux[j], "{what}: level {l} slot {slot} cell {c} flux {k}");
@@ -808,6 +888,15 @@ fn reference(s: &Snapshot, host: &CompStepFields, sim: &CompWallSim, prm: &CompP
         lv.a_mut()[p * CELLS..(p + 1) * CELLS].copy_from_slice(&host.comp.a[slot * CELLS..(slot + 1) * CELLS]);
         lv.e_mut()[p * CELLS..(p + 1) * CELLS].copy_from_slice(&host.comp.e[slot * CELLS..(slot + 1) * CELLS]);
     }
+    if prm.sa != 0 {
+        // the Spalart-Allmaras model: nu~ and the wall distance of the pool's rows
+        let (mut nt, mut dist) = (vec![0.0f64; np * CELLS], vec![0.0f32; np * CELLS]);
+        for (p, &slot) in slots.iter().enumerate() {
+            nt[p * CELLS..(p + 1) * CELLS].copy_from_slice(&host.comp.nt[slot * CELLS..(slot + 1) * CELLS]);
+            dist[p * CELLS..(p + 1) * CELLS].copy_from_slice(&host.comp.dist[slot * CELLS..(slot + 1) * CELLS]);
+        }
+        lv.set_sa(Some((nt, dist))).unwrap();
+    }
     let map = real_slot_map(s);
     let at = |c: [i64; 3]| pool_cell(&map, 0, c).map(|x| of_slot[&(x / CELLS)] * CELLS + x % CELLS);
     let (mut t, mut ct) = sim.kernel_table(|c| at(c).map_or(-1, |x| x as i64)).expect("kernel table");
@@ -821,6 +910,9 @@ fn reference(s: &Snapshot, host: &CompStepFields, sim: &CompWallSim, prm: &CompP
     wall.set(&mut lv, &wp, LBM_WALL_COMP_BUF_F, &nodes.0).unwrap();
     wall.set_i64(&mut lv, &wp, LBM_WALL_COMP_BUF_E, &nodes.1).unwrap();
     wall.set(&mut lv, &wp, LBM_WALL_COMP_BUF_A, &nodes.2).unwrap();
+    if prm.sa != 0 {
+        wall.set(&mut lv, &wp, LBM_WALL_COMP_BUF_NT, &node_nt_of_sim(&t, sim)).unwrap();
+    }
     Reference { lv, wall, prm: wp, slots }
 }
 
@@ -836,12 +928,16 @@ fn same_as_reference(r: &mut Reference, host: &CompStepFields, parity: u8, nodes
         same_f64(&r.lv.a()[p * CELLS..(p + 1) * CELLS], &host.comp.a[slot * CELLS..(slot + 1) * CELLS], &format!("{what}: patch {p} A"));
         assert!(r.lv.e()[p * CELLS..(p + 1) * CELLS] == host.comp.e[slot * CELLS..(slot + 1) * CELLS], "{what}: patch {p} E");
         assert!(r.lv.flux()[p * 3 * CELLS..(p + 1) * 3 * CELLS] == host.flux[slot * 3 * CELLS..(slot + 1) * 3 * CELLS], "{what}: patch {p} fluxes");
+        if let Some(nt) = r.lv.nu_tilde() {
+            same_f64(&nt[p * CELLS..(p + 1) * CELLS], &host.comp.nt[slot * CELLS..(slot + 1) * CELLS], &format!("{what}: patch {p} nu~"));
+        }
     }
     let wl = NodeVals {
         f: r.wall.get(&mut r.lv, &r.prm, LBM_WALL_COMP_BUF_F).unwrap(),
         m: r.wall.get(&mut r.lv, &r.prm, LBM_WALL_COMP_BUF_M).unwrap(),
         a: r.wall.get(&mut r.lv, &r.prm, LBM_WALL_COMP_BUF_A).unwrap(),
         e: r.wall.get_i64(&mut r.lv, &r.prm, LBM_WALL_COMP_BUF_E).unwrap(),
+        nt: if r.prm.comp.sa != 0 { r.wall.get(&mut r.lv, &r.prm, LBM_WALL_COMP_BUF_NT).unwrap() } else { Vec::new() },
     };
     same_nodes(&wl, nodes, what);
 }
@@ -853,7 +949,10 @@ fn w4a_run<E: Dev>(ex: E, sim: &CompWallSim, prm: &CompParams, aa: bool) -> Run<
     let st = storage_of(prm);
     let pre = prepare(ex, &topo, &[*prm], 0, aa, sim, 0, [0; 3], |_, t, host| fill_from_sim(sim, t, host, st));
     let nodes = node_state_of_sim(&pre.table, sim, st);
-    attach(pre, nodes)
+    let nt = node_nt_of_sim(&pre.table, sim);
+    let mut run = attach(pre, nodes);
+    run.set_node_nt(&nt);
+    run
 }
 
 /// The first node of every cell at the state of `sim` (F in slots of format `st`, E, A; the
@@ -872,6 +971,26 @@ fn fill_from_sim(sim: &CompWallSim, t: &KernelTable, host: &mut CompStepFields, 
             host.comp.a[x as usize] = a[b];
         }
     }
+    // the Spalart-Allmaras model: nu~ and the wall distance of the first node of every cell
+    if sim.wall_sim().spalart_allmaras().is_some() {
+        host.comp.enable_sa();
+        let (nt, d) = (sim.wall_sim().nu_tilde(), sim.wall_sim().sa_distances());
+        for (b, &x) in t.storage.iter().enumerate() {
+            if x >= 0 {
+                host.comp.nt[x as usize] = nt[b];
+                host.comp.dist[x as usize] = d[b] as f32;
+            }
+        }
+    }
+}
+
+/// `nu~` of every table node at the state of `sim` (table order); empty without the model.
+fn node_nt_of_sim(t: &KernelTable, sim: &CompWallSim) -> Vec<f64> {
+    if sim.wall_sim().spalart_allmaras().is_none() {
+        return Vec::new();
+    }
+    let nt = sim.wall_sim().nu_tilde();
+    t.node.iter().map(|&b| nt[b as usize]).collect()
 }
 
 /// Every table node at the state of `sim`: F (raw slots of format `st` in f64 containers, as
@@ -893,6 +1012,7 @@ fn node_state_of_sim(t: &KernelTable, sim: &CompWallSim, st: Storage) -> (Vec<f6
 fn w4a_case<E: Dev>(ex: E, sim: &CompWallSim, prm: &CompParams, aa: bool, steps: usize, what: &str) {
     let mut run = w4a_run(ex, sim, prm, aa);
     let host = run.host();
+    let start_nt = host.comp.nt.clone();
     let mut r = reference(&run.s, &host, sim, prm, aa, &node_state_of_sim(&run.table, sim, storage_of(prm)));
     let nodes = run.nodes();
     same_as_reference(&mut r, &host, 0, &nodes, &format!("{what}, start"));
@@ -908,6 +1028,13 @@ fn w4a_case<E: Dev>(ex: E, sim: &CompWallSim, prm: &CompParams, aa: bool, steps:
         same_as_reference(&mut r, &host, p, &nodes, &format!("{what}, step {}", k + 1));
         assert_eq!(r.lv.range_record(), 0, "{what}, step {}: range record of the level", k + 1);
         assert_eq!(run.ms.range_record(&mut run.ex, &mut run.f).unwrap(), 0, "{what}, step {}: range record of the pool", k + 1);
+    }
+    if prm.sa != 0 {
+        // the comparison is not empty: nu~ is finite and has moved in most cells
+        let end = run.host().comp.nt;
+        assert!(end.iter().all(|v| v.is_finite() && *v >= 0.0), "{what}: nu~ not finite");
+        let moved = start_nt.iter().zip(&end).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert!(2 * moved > r.slots.len() * CELLS, "{what}: nu~ moved in {moved} cells");
     }
     println!(
         "{what}: {} patches, {} table nodes, {steps} steps: bits of the level kernels with walls",
@@ -944,6 +1071,33 @@ fn one_level_is_the_level_kernels_with_walls() {
     }
 }
 
+/// W4a with the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.9, K6): one level with the
+/// sphere of [`sa_sim`] is the single-level kernels and their wall stages, `nu~` of every cell
+/// and table node among the values, on the integer path and in fp64, two buffers and AA, CPU
+/// with 1 and 5 threads and GPU.
+#[test]
+fn one_level_with_the_model_is_the_level_kernels_with_walls() {
+    const STEPS: usize = 4;
+    let accel = [1e-5, 0.0, 0.0];
+    let gpu = gpu_ok();
+    let sim = started_sa(accel);
+    for int in [true, false] {
+        let prm = arith(with_model(kernel_params(sim.params(), accel)), int);
+        for aa in [false, true] {
+            let layout = if aa { "AA" } else { "two buffers" };
+            let name = format!("sphere s = 2, Spalart-Allmaras, {}, {layout}", arith_name(int));
+            for threads in [1usize, 5] {
+                let split = if threads == 1 { Split::serial() } else { Split { threads, grain: 1 } };
+                let what = format!("{name}, CPU {threads} threads");
+                w4a_case(CpuTree::new(1, 1, split).unwrap(), &sim, &prm, aa, STEPS, &what);
+            }
+            if gpu {
+                w4a_case(GpuTree::new(0, 1, 1).unwrap(), &sim, &prm, aa, STEPS, &format!("{name}, GPU"));
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ W4b
 
 /// Level-0 patches 6^3, level 1 in level-0 patches [1, 5)^3: level-1 cells [8, 40)^3.
@@ -961,6 +1115,8 @@ fn w4b_params(sim: &CompWallSim, finest: usize, int: bool) -> Vec<CompParams> {
     let p1 = arith(kernel_params(sim.params(), [0.0; 3]), int);
     let mut p0 = p1;
     p0.nu = 0.5 * p1.nu;
+    // (and the factor of the Spalart-Allmaras model's nu~, which doubles with the viscosity)
+    p0.sa_scale = 0.5 * p1.sa_scale;
     let ps: Vec<CompParams> = (0..=finest).map(|l| comp_level_params(&p0, l).unwrap()).collect();
     // but the body force: level 1 has its own step of the force (cell 2^-1, force.md 5.2), the
     // stepper's reference none; without a force the two make the same bits (kind 0, a0 = 0)
@@ -1076,6 +1232,126 @@ fn two_levels_agree_and_conserve() {
             );
             assert!(drift < 1e-10, "{name}: mass drift {drift:e}");
         }
+    }
+}
+
+/// The two-level pool of W4b with the sphere of [`sa_sim`] on level 1 and the Spalart-Allmaras
+/// model on both levels (`sa_scale` 1 and 2): every cell from the pulse, `nu~` a smooth field
+/// in the stored units, the wall distance that to the sphere in cells of the level (the table's
+/// in the cells of the box), every table node at its cell's values.
+fn w4b_run_sa<E: Dev>(ex: E, aa: bool, int: bool) -> Run<E> {
+    let sim = sa_sim(W4B_BOX, [AxisKind::Open; 3]);
+    let mut params = w4b_params(&sim, 1, int);
+    let far = 3.0 * params[0].nu;
+    for (l, p) in params.iter_mut().enumerate() {
+        p.sa = comp::SA_RANS;
+        p.sa_scale = (1u64 << l) as f64;
+        p.sa_far = far;
+    }
+    let init = pulse([24.0; 3]);
+    // the sphere in level-1 cells of the mesh
+    let c = 0.5 * W4B_BOX as f64 + 0.137;
+    let ball: [f64; 3] = std::array::from_fn(|a| W4B_LO[a] as f64 + [c, c - 0.21, c + 0.09][a]);
+    let tau = std::f64::consts::TAU;
+    let pre = prepare(ex, &w4b_topo(), &params, 1, aa, &sim, 1, W4B_LO, |s, t, host| {
+        fill(s, &params, &init, host);
+        host.comp.enable_sa();
+        for (l, slot, key) in patches_of(s) {
+            let h = (1u64 << l) as f64;
+            for c in 0..CELLS {
+                let x = centre(key, c);
+                let d1 = sphere_distance(x.map(|v| 2.0 * v), ball);
+                let wave = (tau * x[0] / 24.0).sin() * (tau * x[1] / 24.0).cos();
+                let i = slot * CELLS + c;
+                host.comp.dist[i] = (0.5 * h * d1) as f32;
+                host.comp.nt[i] = far * (0.2 + 0.15 * d1.min(8.0)) * (1.0 + 0.3 * wave);
+            }
+        }
+        let d = sim.wall_sim().sa_distances();
+        for (b, &x) in t.storage.iter().enumerate() {
+            if x >= 0 {
+                host.comp.dist[x as usize] = d[b] as f32;
+            }
+        }
+    });
+    let host = E::host(&pre.f);
+    let (mut nf, mut na, mut nn) = (Vec::new(), Vec::new(), Vec::new());
+    for &x in &pre.node_cell {
+        let (slot, c) = (x / CELLS, x % CELLS);
+        nf.extend((0..Q).map(|q| f64::from_bits(host.f[0][(slot * Q + q) * CELLS + c])));
+        na.push(host.comp.a[x]);
+        nn.push(host.comp.nt[x]);
+    }
+    let ne = vec![ENERGY_NONE; pre.node_cell.len()];
+    let mut run = attach(pre, (nf, ne, na));
+    run.set_node_nt(&nn);
+    run
+}
+
+fn w4b_steps_sa<E: Dev>(ex: E, aa: bool, int: bool, steps: usize) -> (Run<E>, Vec<Record>) {
+    let mut run = w4b_run_sa(ex, aa, int);
+    let mut out = Vec::new();
+    for _ in 0..steps {
+        run.step();
+        out.push(record(&mut run));
+    }
+    assert_eq!(run.ms.range_record(&mut run.ex, &mut run.f).unwrap(), 0, "Spalart-Allmaras: range record");
+    (run, out)
+}
+
+/// W4b with the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4, 9.9 K6): two levels, the
+/// walls on level 1 (`sa_scale` 2) in a box that is a part of the level, whose table counts the
+/// level's cells outside the box as full cells: CPU with 1 and 5 threads and the GPU give the
+/// same bits in every slot and table node, `nu~` among them, and AA those of two buffers in
+/// the real cells and table nodes.
+#[test]
+fn two_levels_with_the_model_agree() {
+    const STEPS: usize = 4;
+    let gpu = gpu_ok();
+    for int in [true, false] {
+        let name = format!("sphere s = 2, Spalart-Allmaras, {}", arith_name(int));
+        let (run, serial) = w4b_steps_sa(CpuTree::new(1, 1, Split::serial()).unwrap(), false, int, STEPS);
+        let (_, r) = w4b_steps_sa(CpuTree::new(1, 1, Split { threads: 5, grain: 1 }).unwrap(), false, int, STEPS);
+        for (k, (x, y)) in serial.iter().zip(&r).enumerate() {
+            let what = format!("{name}: CPU 5 threads, step {}", k + 1);
+            assert_eq!(x.parity, y.parity);
+            same_all(&x.host, &y.host, &what);
+            same_nodes(&x.nodes, &y.nodes, &what);
+        }
+        if gpu {
+            let (_, r) = w4b_steps_sa(GpuTree::new(0, 1, 1).unwrap(), false, int, STEPS);
+            for (k, (x, y)) in serial.iter().zip(&r).enumerate() {
+                let what = format!("{name}: GPU, step {}", k + 1);
+                same_all(&x.host, &y.host, &what);
+                same_nodes(&x.nodes, &y.nodes, &what);
+            }
+        }
+        let mut aa_runs = vec![("CPU", w4b_steps_sa(CpuTree::new(1, 1, Split::serial()).unwrap(), true, int, STEPS).1)];
+        if gpu {
+            aa_runs.push(("GPU", w4b_steps_sa(GpuTree::new(0, 1, 1).unwrap(), true, int, STEPS).1));
+        }
+        for (dev, r) in &aa_runs {
+            for (k, (x, y)) in serial.iter().zip(r).enumerate() {
+                let what = format!("{name}: AA {dev}, step {}", k + 1);
+                same_real_aa(&run.s, &x.host, &x.parity, &y.host, &y.parity, &what);
+                same_nodes(&x.nodes, &y.nodes, &what);
+            }
+        }
+        // the comparison is not empty: nu~ is finite and moves in most cells of the wall level
+        let (first, last) = (&serial[0].host.comp.nt, &serial[STEPS - 1].host.comp.nt);
+        assert!(last.iter().all(|v| v.is_finite() && *v >= 0.0), "{name}: nu~ not finite");
+        let wall_slots = real_slots(&run.s, 1);
+        let moved: usize = wall_slots
+            .iter()
+            .map(|&slot| (slot * CELLS..(slot + 1) * CELLS).filter(|&i| first[i].to_bits() != last[i].to_bits()).count())
+            .sum();
+        assert!(2 * moved > wall_slots.len() * CELLS, "{name}: nu~ moved in {moved} cells of level 1");
+        println!(
+            "{name}: {} table nodes, {STEPS} steps: CPU 1/5{} same bits, AA = two buffers; nu~ moved in {moved} of {} cells of level 1",
+            run.table.node.len(),
+            if gpu { " and GPU" } else { "" },
+            wall_slots.len() * CELLS
+        );
     }
 }
 

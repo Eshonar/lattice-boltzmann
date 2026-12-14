@@ -44,8 +44,9 @@ use crate::tree::{Derived, List, Pool, Table, TreeExec};
 
 pub(crate) const CELLS: usize = 64;
 const Q: usize = 27;
-/// Rows of M of the compressible model (`lbm_comp.h`).
-pub const M_ROWS: usize = 7;
+/// Rows of M of the compressible model (`lbm_comp.h`): drho, u, theta, A, rho^(gamma-1) and
+/// the working variable of the turbulence model (`docs/spec/turbulence.md` 9.1).
+pub const M_ROWS: usize = lbm_kernels::comp::COMP_M;
 /// Energy accumulators per interface cell (A_c, A_f).
 pub const EACC: usize = ffi::LBM_POOL_COMP_EACC;
 pub use lbm_kernels::comp::{ENERGY_NONE, FLUX_NONE};
@@ -56,7 +57,7 @@ pub use ffi::{LBM_POOL_COMP_COLLIDE, LBM_POOL_COMP_COPY, LBM_POOL_COMP_ENERGY, L
 /// buffer after buffer ([`crate::multi::SlotRows`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompRows {
-    /// M, `[7][64]` values.
+    /// M, `[M_ROWS][64]` values.
     M,
     /// `F[parity]`, `[27][64]` values.
     F(u8),
@@ -74,6 +75,12 @@ pub enum CompRows {
     /// The cell flags, `[64]` bytes: a patch that changes its owner takes them along (8.7).
     Flags,
     // ==================== single state rows: end
+    /// The stored `nu~` of the Spalart-Allmaras model, `[64]` f64 (`docs/spec/turbulence.md`
+    /// 9.5); refused by fields without the model ([`CompSlotFields::enable_sa`]).
+    Nt,
+    /// The wall distance of the model, `[64]` f32 in cells of the slot's level: the caller
+    /// writes it for the slots a regrid fills. Refused as `Nt`.
+    Dist,
 }
 
 impl CompRows {
@@ -84,8 +91,8 @@ impl CompRows {
             CompRows::F(_) => Q * CELLS * 8,
             CompRows::Flux => 3 * CELLS * 8,
             CompRows::State => CELLS * (8 + 8 + 4),
-            CompRows::E | CompRows::A => CELLS * 8,
-            CompRows::R => CELLS * 4,
+            CompRows::E | CompRows::A | CompRows::Nt => CELLS * 8,
+            CompRows::R | CompRows::Dist => CELLS * 4,
             CompRows::Flags => CELLS,
         }
     }
@@ -95,7 +102,9 @@ impl CompRows {
 /// viscosity doubles and the body force halves with each level, everything else is the same
 /// (the temperature ratio, Mach numbers and the other constants are dimensionless); the force
 /// descriptor is made anew at the level (`force.md` 5.2). A bulk rate
-/// given directly (`omega2 > 0`) does not carry over and is refused.
+/// given directly (`omega2 > 0`) does not carry over and is refused. The factor of the
+/// Spalart-Allmaras model from the stored `nu~` to that of the level's lattice units doubles
+/// as the viscosity does (`docs/spec/turbulence.md` 9.5).
 pub fn comp_level_params(p0: &CompParams, l: usize) -> Result<CompParams, KernelError> {
     if p0.omega2 > 0.0 {
         return Err(KernelError::invalid(
@@ -105,6 +114,7 @@ pub fn comp_level_params(p0: &CompParams, l: usize) -> Result<CompParams, Kernel
     let s = (1u64 << l) as f64;
     let mut p = *p0;
     p.nu = p0.nu * s;
+    p.sa_scale = p0.sa_scale * s;
     p.force = p0.force.at_level(l)?;
     Ok(p)
 }
@@ -246,6 +256,9 @@ impl CompStepFields {
         prefer_node(&c.r, node)?;
         prefer_node(&c.a, node)?;
         prefer_node(&c.m, node)?;
+        // the fields of the Spalart-Allmaras model (empty without it, turbulence.md 9.1)
+        prefer_node(&c.nt, node)?;
+        prefer_node(&c.dist, node)?;
         prefer_node(&c.flags, node)
     }
 
@@ -316,6 +329,9 @@ impl CompStepFields {
             wall_mask: if self.wall_mask.is_empty() { std::ptr::null() } else { self.wall_mask.as_ptr() },
             // the slot origins of a force with a position part (force.md 2.4)
             origin: origin.as_ptr() as *const i32,
+            // the Spalart-Allmaras model (turbulence.md 9.5)
+            nt: if self.comp.sa { self.comp.nt.as_mut_ptr() } else { std::ptr::null_mut() },
+            dist: if self.comp.sa { self.comp.dist.as_ptr() } else { std::ptr::null() },
         })
     }
 
@@ -349,6 +365,9 @@ impl CompStepFields {
                 CompRows::A => out.push(row(self.comp.a.as_mut_ptr() as *mut c_void, CELLS * 8)),
                 CompRows::R => out.push(row(self.comp.r.as_mut_ptr() as *mut c_void, CELLS * 4)),
                 CompRows::Flags => out.push(row(self.comp.flags.as_mut_ptr() as *mut c_void, CELLS)),
+                CompRows::Nt | CompRows::Dist if !self.comp.sa => return Err(no_sa_rows(who)),
+                CompRows::Nt => out.push(row(self.comp.nt.as_mut_ptr() as *mut c_void, CELLS * 8)),
+                CompRows::Dist => out.push(row(self.comp.dist.as_mut_ptr() as *mut c_void, CELLS * 4)),
             }
         }
         Ok(out)
@@ -381,6 +400,13 @@ impl CompStepFields {
         }
         merge_view(&r, parity, all_fluid.as_ptr(), who)
     }
+}
+
+/// The error of rows of the Spalart-Allmaras model asked of fields without it.
+fn no_sa_rows(who: &str) -> KernelError {
+    KernelError::invalid(format!(
+        "{who}: rows of nu~ or the wall distance of fields without the Spalart-Allmaras model"
+    ))
 }
 
 /// A non-null address that is not an F buffer: the `F1` of the merge's view with the AA
@@ -519,6 +545,11 @@ impl GpuCompStepFields {
         self.comp.slots()
     }
 
+    /// Adds the fields of the Spalart-Allmaras model ([`CompSlotFields::enable_sa`]).
+    pub fn enable_sa(&mut self) -> Result<(), KernelError> {
+        self.comp.enable_sa()
+    }
+
     /// Whether the fields have one F buffer (the AA layout).
     pub fn aa(&self) -> bool {
         self.f.len() == 1
@@ -562,7 +593,7 @@ impl GpuCompStepFields {
     }
 
     /// The device buffers of `rows`, in order.
-    pub(crate) fn dev_rows(&self, rows: &[CompRows]) -> Vec<crate::multi::DevRows> {
+    pub(crate) fn dev_rows(&self, rows: &[CompRows]) -> Result<Vec<crate::multi::DevRows>, KernelError> {
         let n = self.n_slots();
         let row = |b: &DeviceBuf, bytes: usize| crate::multi::DevRows {
             base: b.ptr(),
@@ -584,9 +615,14 @@ impl GpuCompStepFields {
                 CompRows::A => out.push(row(&self.comp.a, CELLS * 8)),
                 CompRows::R => out.push(row(&self.comp.r, CELLS * 4)),
                 CompRows::Flags => out.push(row(&self.comp.flags, CELLS)),
+                CompRows::Nt | CompRows::Dist => match &self.comp.sa {
+                    Some((nt, _)) if r == CompRows::Nt => out.push(row(nt, CELLS * 8)),
+                    Some((_, dist)) => out.push(row(dist, CELLS * 4)),
+                    None => return Err(no_sa_rows("GpuCompStepFields")),
+                },
             }
         }
-        out
+        Ok(out)
     }
 
     /// Raises the fields to `slots` slots (a copy through the host; new slots as
@@ -631,6 +667,9 @@ impl GpuCompStepFields {
             wall_mask: self.wall_mask.as_ref().map_or(std::ptr::null(), |w| w.ptr() as *const u64),
             // the GPU entries take the tree's slot origins
             origin: std::ptr::null(),
+            // the Spalart-Allmaras model (turbulence.md 9.5)
+            nt: c.sa.as_ref().map_or(std::ptr::null_mut(), |(nt, _)| nt.ptr() as *mut f64),
+            dist: c.sa.as_ref().map_or(std::ptr::null(), |(_, d)| d.ptr() as *const f32),
         }
     }
 }
@@ -854,6 +893,22 @@ impl CompMultiStep {
                 "CompMultiStep::new: finest level {finest} (at most {MAX_LEVELS_BELOW})"
             )));
         }
+        // the Spalart-Allmaras model (turbulence.md 9.5): every level or none, and the stored
+        // nu~ is in the lattice units of level 0 on every level
+        for (l, p) in params.iter().enumerate() {
+            if p.sa != p0.sa || p.sa_far != p0.sa_far {
+                return Err(KernelError::invalid(format!(
+                    "CompMultiStep::new: level {l} differs from level 0 in the Spalart-Allmaras model"
+                )));
+            }
+            if p.sa != lbm_kernels::comp::SA_OFF && p.sa_scale != p0.sa_scale * (1u64 << l) as f64 {
+                return Err(KernelError::invalid(format!(
+                    "CompMultiStep::new: sa_scale {} of level {l} is not 2^{l} times that of level 0, {} \
+                     (comp_level_params)",
+                    p.sa_scale, p0.sa_scale
+                )));
+            }
+        }
         // one entry per level (force.md 4): each level keeps the force its stored
         // distributions carry
         let mut params = params.to_vec();
@@ -1047,6 +1102,11 @@ impl CompMultiStep {
     /// `N_l = 8^(L - l)`, the sub-units of the remainders of level `l`.
     pub fn subunits(&self, l: usize) -> u32 {
         8u32.pow((self.finest as usize - l) as u32)
+    }
+
+    /// Whether the levels step the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.5).
+    pub fn sa(&self) -> bool {
+        self.params[0].sa != lbm_kernels::comp::SA_OFF
     }
 
     /// Interface patches of every level pair.

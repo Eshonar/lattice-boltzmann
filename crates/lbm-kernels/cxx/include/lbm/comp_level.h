@@ -14,6 +14,7 @@
 
 #include "comp.h"
 #include "coupling.h"
+#include "sa.h"
 
 namespace lbm {
 namespace comp {
@@ -198,11 +199,14 @@ LBM_HD LBM_INLINE void comp_rebuild_about(const lbm_comp_params& prm,
     const double* G = s.grad;
     const bool use_grad = has(prm, LBM_COMP_USE_GRAD);
 
-    // rates of the first collision
-    const double nu_t = (use_grad && prm.c_wale != 0.0) ? wale_ref(G, prm.c_wale) : 0.0;
+    // rates of the first collision; with the Spalart-Allmaras model the eddy viscosity of the
+    // cell's nu~ in place of WALE, as the collision of the cell takes it (turbulence.md 9.5)
+    const double nu_mol = kinematic_viscosity(prm, rho, theta);
+    const double nu_t = sa_on(prm) ? sa::eddy_viscosity(s.nt, nu_mol)
+                                   : (use_grad && prm.c_wale != 0.0) ? wale_ref(G, prm.c_wale) : 0.0;
     double psi = 0.0, zeta_a = 0.0;
     if (use_grad) sensor_of(G, theta, prm, psi, zeta_a);
-    const double nu_eff = kinematic_viscosity(prm, rho, theta) + nu_t;
+    const double nu_eff = nu_mol + nu_t;
     double omega1, omega2, zeta;
     rates(prm, theta, nu_eff, zeta_a, omega1, omega2, zeta);
     const double rt = rho * theta;
@@ -367,14 +371,16 @@ LBM_HD LBM_INLINE bool comp_prolong_state(const lbm_comp_params& fine,
                                           double& a_out, double* w_out) {
     ProlongWeights w[3];
     for (int a = 0; a < 3; ++a) w[a] = prolong_weights(in.high[a] != 0);
-    double q[5], d[5][3];
+    // the sixth quantity, the stored nu~, only with the Spalart-Allmaras model
+    const int nq = sa_on(fine) ? 6 : 5;
+    double q[6], d[6][3];
     bool from_stencil = false;
     if (in.full) {
-        for (int k = 0; k < 5; ++k) comp_interpolate(in.stencil[k], w, q[k], d[k]);
+        for (int k = 0; k < nq; ++k) comp_interpolate(in.stencil[k], w, q[k], d[k]);
         from_stencil = q[4] > 0.0 && 1.0 + q[0] > 0.0;
     }
     if (!from_stencil) {
-        for (int k = 0; k < 5; ++k) {
+        for (int k = 0; k < nq; ++k) {
             q[k] = in.holder[k];
             d[k][0] = 0.0;
             d[k][1] = 0.0;
@@ -386,6 +392,9 @@ LBM_HD LBM_INLINE bool comp_prolong_state(const lbm_comp_params& fine,
     s.u[0] = q[1];
     s.u[1] = q[2];
     s.u[2] = q[3];
+    // nu~ (turbulence.md 9.5): the interpolant, or the holder's value, not below zero, in the
+    // lattice units of the fine level
+    s.nt = sa_on(fine) ? fine.sa_scale * sa::floor0(q[5]) : 0.0;
     // in.x is read only with LBM_FORCE_FIELD (callers without a field leave it unset)
     const bool field = ((fine.force.kind | coarse.force.kind) & LBM_FORCE_FIELD) != 0;
     for (int a = 0; a < 3; ++a) s.x[a] = field ? in.x[a] : 0.0;
@@ -452,6 +461,7 @@ LBM_HD LBM_INLINE void comp_prolong_cell(const lbm_comp_params& fine,
     out.a = a;
     out.from_stencil = used ? 1 : 0;
     out.reserved = 0;
+    out.nt = sa_on(fine) ? s.nt / fine.sa_scale : 0.0;
 }
 
 // Fine to coarse (spec 15.4): density averaged, velocity mass-weighted, E and r summed
@@ -561,6 +571,9 @@ LBM_HD LBM_INLINE bool comp_restrict_cell(const lbm_comp_params& fine,
         }
     }
     const double a = restrict_entropy(drho_f, in.a, fluid);
+    // nu~ (turbulence.md 9.5): the mass-weighted mean of the fluid children, as A
+    const double nt = sa_on(coarse) ? restrict_entropy(drho_f, in.nt, fluid) : 0.0;
+    s.nt = sa_on(coarse) ? coarse.sa_scale * nt : 0.0;
     s.theta = comp_theta_of(coarse, 1.0 + s.drho, w_c, e, a);
     // gradients in coarse cell units: (sum over the upper four - sum over the lower four) / 2
     if (n_fluid == 8u) {
@@ -592,6 +605,7 @@ LBM_HD LBM_INLINE bool comp_restrict_cell(const lbm_comp_params& fine,
     out.a = a;
     out.theta = s.theta;
     out.ok = 1;
+    out.nt = nt;
     return true;
 }
 

@@ -13,7 +13,8 @@ mod validate;
 // ==================== compressible: begin (docs/spec/compressible.md 16)
 mod compressible;
 pub use compressible::{
-    CompAmrConfig, CompArithmetic, CompUnits, CompressibleConfig, EnergyVariable, POOL_BYTES_PER_CELL, ViscosityLaw,
+    CompAmrConfig, CompArithmetic, CompUnits, CompressibleConfig, EnergyVariable, POOL_BYTES_PER_CELL, POOL_SA_BYTES_PER_CELL,
+    ViscosityLaw,
 };
 // ==================== compressible: end
 

@@ -1968,8 +1968,9 @@ E − ρ|u|²/2 > 0인 셀마다 E에서 다시 쓰인다. 쓰이는 곳은 E가
   `refine_floor` = √3 f |U∞| (격자 단위)이고, 셀 한 칸 사이 속도 변화가 자유류의 f를 넘는 곳만 세분화한다. 한도는
   상한으로 남는다 (`amr_pool.md` 14.41, C-D67, 사용자 2026-12-09: case 10은 2 %).
 - 계획 (`plan`): max_level = `config.max_level()`, min_level 1, buffer = `amr.buffer_width`, locked. 셀 수 한도는
-  `config.cell_limit(셀당 바이트)`이고 셀당 바이트는 풀 슬롯의 버퍼 합이다 (AA 8바이트 슬롯: F 216, M 56, A 8,
-  E 8, r 4, 플럭스 24, flags 1, 마스크 1, 계 318). **결정 P-D5**: 압축성 다단 실행은 `amr.max_cells`나
+  `config.cell_limit(셀당 바이트)`이고 셀당 바이트는 풀 슬롯의 버퍼 합이다 (AA 8바이트 슬롯: F 216, M 64, A 8,
+  E 8, r 4, 플럭스 24, flags 1, 마스크 1, 계 326. SA 모델이 켜지면 `nt` 8과 `dist` 4가 더해져 338이다,
+  `turbulence.md` 9.8. M이 일곱 값이던 2026-12-14 전에는 M 56, 계 318이었다). **결정 P-D5**: 압축성 다단 실행은 `amr.max_cells`나
   `amr.memory_gb`가 있어야 한다 (없으면 설정 오류). 이유: 흐름 지표의 문턱은 한도를 채우는 값으로 정하므로(12.1)
   한도가 없으면 모든 곳이 최대 레벨까지 간다. 장치 메모리에서 짐작하지 않는다.
 - 목표 비율과 병합 비는 `amr.quality`의 `Tuning::from_quality` (등온 `lbm-mesh`와 같다). 앞 재격자화의 문턱을

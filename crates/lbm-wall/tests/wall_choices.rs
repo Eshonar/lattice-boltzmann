@@ -386,9 +386,18 @@ fn rans_geoms(h: f64) -> Vec<ChanGeom> {
 #[test]
 #[ignore = "about ten minutes on 16 threads; writes runs/wall_choices/rans_channel.txt"]
 fn rans_channel_sweep() {
-    let mut f = out("rans_channel.txt");
+    // LBM_RANS_H: the control of tests/sa_channel.rs, in a file of its own
+    let mut f = out(if std::env::var("LBM_RANS_H").is_ok() {
+        "rans_channel_control.txt"
+    } else {
+        "rans_channel.txt"
+    });
     let a_plus = a_plus_for_intercept(5.2);
-    let h = 24.0;
+    // channel height in cells (LBM_RANS_H: a thinner layer, as tests/sa_channel.rs runs)
+    let h: f64 = std::env::var("LBM_RANS_H")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24.0);
     let (u_tau, nu) = (0.004, 2.0e-5);
     let steps: usize = std::env::var("LBM_RANS_STEPS")
         .ok()
@@ -428,6 +437,12 @@ fn rans_channel_sweep() {
             runs.push((*g, 0.75, q));
         }
     }
+    let control = std::env::var("LBM_RANS_H").is_ok();
+    if control {
+        // the control of tests/sa_channel.rs: the wall treatment as it is now (wall
+        // elements, no groups)
+        runs = geoms.iter().map(|g| (*g, 0.75, lbm_wall::NO_GROUPS)).collect();
+    }
     let refs: Vec<RansRef> = geoms
         .par_iter()
         .map(|g| RansRef::new(0.5 * g.h, u_tau, nu, a_plus))
@@ -440,7 +455,11 @@ fn rans_channel_sweep() {
                 .iter()
                 .position(|x| x.label() == g.label())
                 .expect("geometry");
-            rans_channel(*g, set, *y_min, *q, &refs[i])
+            if control {
+                rans_channel_var(*g, set, *y_min, *q, &refs[i], WallModelVariant::SURFEL)
+            } else {
+                rans_channel(*g, set, *y_min, *q, &refs[i])
+            }
         })
         .collect();
     tee(

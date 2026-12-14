@@ -43,7 +43,9 @@ use std::time::{Duration, Instant};
 use lbm_comp::CompParams as RefParams;
 use lbm_core::{FLAG_FLUID, FLAG_INACTIVE, PATCH_CELLS, Q};
 use lbm_ctl::due;
-use lbm_io::config::{CompArithmetic, CompUnits, Field, POOL_BYTES_PER_CELL, SliceConfig, SliceDataConfig, SurfaceField};
+use lbm_io::config::{
+    CompArithmetic, CompUnits, Field, POOL_BYTES_PER_CELL, POOL_SA_BYTES_PER_CELL, SliceConfig, SliceDataConfig, SurfaceField, TurbulenceModel,
+};
 use lbm_io::vtp::{SurfaceArray, SurfaceMesh, VtpOptions, write_vtp};
 use lbm_io::{
     CheckpointInfo, CheckpointReader, CheckpointStore, Config, Dtype, OutputLayout, PatchGeom, PatchSet, Plane, SliceDataSummary, SliceImage,
@@ -62,13 +64,13 @@ use lbm_pool::indicator::{IndicatorParams, PatchIndicator};
 use lbm_pool::multi::{self, Cuts, Placement};
 use lbm_pool::plan::{self, IndicatorRecord, PlanConfig, PlanExec, PlanThresholds};
 use lbm_pool::step::{Exchange, Reflux};
-use lbm_pool::transit::{CpuTransit, GpuTransit, TransitExec};
+use lbm_pool::transit::{CpuTransit, GpuTransit, TransitExec, TransitRows};
 use lbm_pool::tree::{self, DecideOptions, Derived, Forest, List, Pool as PoolKind, Table, TreeBox, TreeExec};
 use lbm_pool::{CpuTree, GpuTree, Split};
 use lbm_ref::Neighbor;
 use serde_json::json;
 
-use super::fields::{LevelFields, cell_fields, schlieren, velocity_gradient};
+use super::fields::{LevelFields, Wanted, cell_fields, schlieren, velocity_gradient};
 use super::command::CompCommands;
 use super::pool_pack::{self, FSink, FSource, WordSink, WordSource};
 use super::pool_place::{self as place, LevelLoad, Room};
@@ -82,7 +84,7 @@ use crate::error::SimError;
 use crate::monitor::CompensatedSum;
 use crate::time_velocity::TimeVelocity;
 // ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
-use super::pool_wall::{DeviceWalls, WallCell, WallMarks, WallPlan, WallRegion, join_fresh, join_state, node_sums, wall_parts};
+use super::pool_wall::{DeviceWalls, SA_FREE_STREAM, WallCell, WallMarks, WallPlan, WallRegion, join_fresh, join_state, node_sums, wall_parts};
 pub use super::pool_wall::{NodeWall, NodeWallValues};
 use crate::comp_wall::{NodeValues, WallState};
 use lbm_pool::comp_wall::{CompWallExec, CompWallPartExec};
@@ -275,8 +277,9 @@ trait PoolDev: CompOpenExec + CompIndicateExec + CompWallPartExec + PlanExec + S
     /// The step fields of this device from host fields.
     fn upload(&self, host: &CompStepFields) -> Result<Self::CompStepFields, KernelError>;
     /// The step fields of this device with `slots` slots, made where they live (C-D53): zeros,
-    /// every cell fluid, E none.
-    fn fields(&self, slots: u64) -> Result<Self::CompStepFields, KernelError>;
+    /// every cell fluid, E none; with `sa` also the fields of the Spalart-Allmaras model
+    /// (`nu~` zero and the wall distance far, turbulence.md 9.5).
+    fn fields(&self, slots: u64, sa: bool) -> Result<Self::CompStepFields, KernelError>;
     /// A second, empty tree on the same device.
     fn trial(&self, threads: usize) -> Result<Self, KernelError>;
 }
@@ -290,8 +293,11 @@ impl PoolDev for CpuTree {
         Ok(f)
     }
 
-    fn fields(&self, slots: u64) -> Result<CompStepFields, KernelError> {
-        let f = CompStepFields::new_aa(slots);
+    fn fields(&self, slots: u64, sa: bool) -> Result<CompStepFields, KernelError> {
+        let mut f = CompStepFields::new_aa(slots);
+        if sa {
+            f.comp.enable_sa();
+        }
         if let Some(node) = self.numa_node() {
             // a refusal of the system was told at the start (14.53)
             let _ = f.prefer_node(node);
@@ -313,8 +319,12 @@ impl PoolDev for GpuTree {
         GpuCompStepFields::upload(self.device(), host)
     }
 
-    fn fields(&self, slots: u64) -> Result<GpuCompStepFields, KernelError> {
-        GpuCompStepFields::new_aa(self.device(), slots)
+    fn fields(&self, slots: u64, sa: bool) -> Result<GpuCompStepFields, KernelError> {
+        let mut f = GpuCompStepFields::new_aa(self.device(), slots)?;
+        if sa {
+            f.enable_sa()?;
+        }
+        Ok(f)
     }
 
     fn trial(&self, _threads: usize) -> Result<Self, KernelError> {
@@ -572,6 +582,18 @@ impl Setup {
     fn has_open(&self) -> bool {
         self.tbox.periodic.iter().any(|&p| !p)
     }
+
+    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+    /// Whether the levels step the Spalart-Allmaras model.
+    fn sa(&self) -> bool {
+        self.params[0].sa != comp::SA_OFF
+    }
+
+    /// Field bytes of a cell (`Config::pool_bytes_per_cell`).
+    fn cell_bytes(&self) -> u64 {
+        POOL_BYTES_PER_CELL + if self.sa() { POOL_SA_BYTES_PER_CELL } else { 0 }
+    }
+    // ==================== turbulence: end
 }
 
 /// Where the patches lie: the box and its boundary layer.
@@ -611,6 +633,8 @@ pub struct PatchState {
     pub a: Vec<u64>,
     pub e: Vec<i64>,
     pub r: Vec<u32>,
+    /// Bits of the stored `nu~` of the Spalart-Allmaras model; empty without the model.
+    pub nt: Vec<u64>,
 }
 
 /// A compressible case on several levels on one device or several (spec 18, `amr_pool.md`
@@ -731,11 +755,13 @@ impl SideRoom {
 // ==================== side rows: end
 
 impl Transit {
-    /// A lane from device `home` to a buffer of `slots` slots on device `buffer`.
-    fn new(kinds: &[PoolDevice], threads: usize, home: usize, buffer: usize, slots: u64, fixed: Option<u64>) -> Result<Transit, SimError> {
+    /// A lane from device `home` to a buffer of `slots` slots on device `buffer`; `sa`: the
+    /// run steps with the Spalart-Allmaras model, whose rows move too (turbulence.md 9.6).
+    fn new(kinds: &[PoolDevice], threads: usize, home: usize, buffer: usize, slots: u64, fixed: Option<u64>, sa: bool) -> Result<Transit, SimError> {
+        let rows = TransitRows { sa };
         let exec: Box<dyn TransitExec> = match kinds[buffer] {
-            PoolDevice::Gpu(index) => Box::new(GpuTransit::new(index, slots)?),
-            PoolDevice::Cpu | PoolDevice::CpuNode(_) => Box::new(CpuTransit::new(slots, Split::new(threads))),
+            PoolDevice::Gpu(index) => Box::new(GpuTransit::new_rows(index, slots, rows)?),
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) => Box::new(CpuTransit::new_rows(slots, Split::new(threads), rows)),
         };
         let mut lane = Lane::new(home, exec, threads);
         lane.buffer_threads = buffer_threads(kinds, threads);
@@ -776,13 +802,15 @@ struct TransitSize {
     slots: u64,
     /// The patches of the finest level the home may come to hold.
     n_home: u64,
+    /// The run steps with the Spalart-Allmaras model: the buffer has its rows.
+    sa: bool,
 }
 
 impl TransitSize {
     /// The lane of the pools `rule` (those the memory gives without a lane) on the first grid
     /// `o` of devices `kinds`; `None` when no device waits ([`place::transit_ends`]) or the
     /// buffer would not hold a patch with the 26 around it.
-    fn of(rule: &Rule, o: &Outline, kinds: &[PoolDevice]) -> Option<TransitSize> {
+    fn of(rule: &Rule, o: &Outline, kinds: &[PoolDevice], sa: bool) -> Option<TransitSize> {
         let (home, buffer) = place::transit_ends(&rule.caps, &rule.speed, &rule.fixed)?;
         let total = rule.total()?;
         // the patches above level 0 the run may come to hold, as `level0_split` counts them;
@@ -799,14 +827,21 @@ impl TransitSize {
         if slots < 27 {
             return None;
         }
-        Some(TransitSize { home, buffer, slots, n_home })
+        Some(TransitSize {
+            home,
+            buffer,
+            slots,
+            n_home,
+            sa,
+        })
     }
 
     /// Bytes of the buffer on its device and in host memory.
     fn buffer_bytes(&self, kinds: &[PoolDevice]) -> (u64, u64) {
+        let rows = TransitRows { sa: self.sa };
         match kinds[self.buffer] {
-            PoolDevice::Gpu(_) => (self.slots * GpuTransit::DEVICE_BYTES, self.slots * GpuTransit::HOST_BYTES),
-            PoolDevice::Cpu | PoolDevice::CpuNode(_) => (0, self.slots * CpuTransit::HOST_BYTES),
+            PoolDevice::Gpu(_) => (self.slots * GpuTransit::device_bytes(rows), self.slots * GpuTransit::host_bytes(rows)),
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) => (0, self.slots * CpuTransit::host_bytes(rows)),
         }
     }
 
@@ -1255,6 +1290,8 @@ impl Rule {
         tbox: &TreeBox,
         budget: Option<u64>,
         target_fraction: f64,
+        // the bytes of a data slot (`place::slot_bytes`)
+        slot: u64,
         notes: &mut Vec<String>,
     ) -> Rule {
         let n = bytes.len();
@@ -1268,6 +1305,7 @@ impl Rule {
             nodes0: (tbox.groups() * tree::CHILDREN).min(nodes),
             patches0: o.levels[0].listed,
             most: Some(most),
+            slot,
         };
         let sizes = room.sizes();
         let fixed: Vec<bool> = sizes.slots.iter().map(|&s| s <= most).collect();
@@ -1276,8 +1314,8 @@ impl Rule {
         notes.push(format!(
             "pools (amr_pool.md 14.39, C-D49): {} data slots of {} B ({:.2} GiB) in the memory left; the run can fill {} at most{}",
             sizes.slots.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" + "),
-            place::SLOT_BYTES,
-            gib(sizes.slots.iter().sum::<u64>() * place::SLOT_BYTES),
+            slot,
+            gib(sizes.slots.iter().sum::<u64>() * slot),
             most,
             if bound {
                 format!(
@@ -1709,6 +1747,13 @@ fn speed_of<E: PoolDev>(mut ex: E, s: &Setup, storage: Storage, df: &[f64; Q], a
             host.comp.a[s * PATCH_CELLS + c] = a_inf;
         }
     }
+    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+    // the model at its free stream far from every wall: its step is part of the speed
+    if s.sa() {
+        host.comp.enable_sa();
+        host.comp.nt.fill(s.params[0].sa_far);
+    }
+    // ==================== turbulence: end
     let mut f = ex.upload(&host)?;
     drop(host);
     let mut ms = CompMultiStep::new(&mut ex, &mut f, &d, &s.params[..1], 0)?;
@@ -2017,7 +2062,7 @@ fn derive_devs(setup: &Setup, raws: &mut [RawDev], cuts: &Cuts, o: Outline) -> R
                 None => e.into(),
             })?;
             let cap = r.ex.capacity(PoolKind::Slots)?;
-            r.f = Some(r.ex.fields(cap)?);
+            r.f = Some(r.ex.fields(cap, setup.sa())?);
             slot.push(r.ex.get_list(List::PatchSlots, 0, der.n_patches())?);
             der
         });
@@ -2037,6 +2082,76 @@ fn derive_devs(setup: &Setup, raws: &mut [RawDev], cuts: &Cuts, o: Outline) -> R
     Ok((der, layout))
 }
 
+// ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+/// Whether `rows` name a field of the Spalart-Allmaras model.
+fn sa_rows(rows: &[CompRows]) -> bool {
+    rows.iter().any(|r| matches!(r, CompRows::Nt | CompRows::Dist))
+}
+
+/// The wall distance of the Spalart-Allmaras model in every patch every device holds
+/// ([`WallPlan::cell_distances`]), a piece of [`PIECE_PATCHES`] at a time: `put(d, slots,
+/// packed)` writes the packed rows `[CompRows::Dist]` of the slots `slots` on device `d`. The
+/// data move of a regrid does not carry the distance (it is the caller's, as the cell flags),
+/// and a slot may have held another patch before: every patch gets it at the start, after a
+/// restore and after every regrid. Without bodies nothing is written: the fields keep the far
+/// distance they were made with.
+fn wall_distances(
+    walls: Option<&WallPlan>,
+    layout: &Layout,
+    put: &mut dyn FnMut(usize, &[u64], &[u8]) -> Result<(), SimError>,
+) -> Result<(), SimError> {
+    let Some(w) = walls else {
+        return Ok(());
+    };
+    let at: Vec<usize> = (0..layout.len()).collect();
+    let mut dist = vec![0f32; at.len().min(PIECE_PATCHES) * PATCH_CELLS];
+    for piece in at.chunks(PIECE_PATCHES) {
+        let patches: Vec<(u8, [u32; 3])> = piece.iter().map(|&k| (layout.level[k], Geo::coords(layout.level[k], layout.key[k]))).collect();
+        let dist = &mut dist[..piece.len() * PATCH_CELLS];
+        w.cell_distances(&patches, dist);
+        for d in 0..layout.slot.len() {
+            let mut slots = Vec::new();
+            let mut packed: Vec<f32> = Vec::new();
+            for (j, &k) in piece.iter().enumerate() {
+                let s = layout.slot[d][k];
+                if s != u64::MAX {
+                    slots.push(s);
+                    packed.extend_from_slice(&dist[j * PATCH_CELLS..(j + 1) * PATCH_CELLS]);
+                }
+            }
+            if !slots.is_empty() {
+                put(d, &slots, bytemuck::cast_slice(&packed))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`wall_distances`] on devices that have their fields and no step yet.
+fn raw_distances(setup: &Setup, raws: &mut [RawDev], layout: &Layout) -> Result<(), SimError> {
+    wall_distances(setup.walls.as_ref(), layout, &mut |d, slots, packed| {
+        on_raw!(&mut raws[d], r => {
+            let Raw { ex, f, .. } = r;
+            let Some(f) = f.as_mut() else {
+                return Err(SimError::Invalid(format!("device {d} has no fields yet")));
+            };
+            ex.comp_scatter(f, &[CompRows::Dist], slots, packed)?;
+        });
+        Ok(())
+    })
+}
+
+/// `nu~` of the model at its free stream `far` (stored units) in every patch of the list on
+/// every device that holds it.
+fn fill_far(raws: &mut [RawDev], layout: &Layout, far: f64) -> Result<(), SimError> {
+    let all: Vec<usize> = (0..layout.len()).collect();
+    fill_pieces(raws, layout, &all, &[CompRows::Nt], &mut |piece, host| {
+        host.comp.nt[..piece.len() * PATCH_CELLS].fill(far);
+        Ok(())
+    })
+}
+// ==================== turbulence: end
+
 /// Writes the rows `rows` of the patches `at` (list positions) on every device that holds
 /// them, a piece of [`PIECE_PATCHES`] at a time (C-D53: no host copy of the fields):
 /// `make(piece, host)` puts the rows of patch `piece[j]` into slot `j` of `host`.
@@ -2048,6 +2163,9 @@ fn fill_pieces(
     make: &mut dyn FnMut(&[usize], &mut CompStepFields) -> Result<(), SimError>,
 ) -> Result<(), SimError> {
     let mut host = CompStepFields::new_aa(at.len().min(PIECE_PATCHES) as u64);
+    if sa_rows(rows) {
+        host.comp.enable_sa();
+    }
     for piece in at.chunks(PIECE_PATCHES) {
         make(piece, &mut host)?;
         for (d, raw) in raws.iter_mut().enumerate() {
@@ -2458,10 +2576,20 @@ impl CompPoolRun {
         let storage = crate::sim::storage_of(config)?;
         let reference = reference_params(config, comp_config, &units);
         let p0 = kernel_params(&reference, storage)?;
-        let p0 = match comp_config.arithmetic {
+        let mut p0 = match comp_config.arithmetic {
             CompArithmetic::Fp64 => p0,
             CompArithmetic::Int64 => p0.with_int_arithmetic(),
         };
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // the Spalart-Allmaras model without shielding (T-D2): nu~ is stored in the lattice
+        // units of level 0 on every level, and the start and the far field of open faces hold
+        // SA_FREE_STREAM times the viscosity of the reference state
+        if config.turbulence.model == TurbulenceModel::Sa {
+            p0.sa = comp::SA_RANS;
+            p0.sa_scale = 1.0;
+            p0.sa_far = SA_FREE_STREAM * p0.nu;
+        }
+        // ==================== turbulence: end
         let finest = config.max_level();
         let params = (0..=usize::from(finest))
             .map(|l| comp_level_params(&p0, l))
@@ -2619,10 +2747,11 @@ impl CompPoolRun {
         let (mut raws, outline, nodes) = load_devs(&setup, threads, devices, forest)?;
         lap("trees");
         let budget = if config.regrid_interval(0) > 0 {
-            config.cell_limit(POOL_BYTES_PER_CELL).map(|b| b / PATCH_CELLS as u64)
+            config.cell_limit(setup.cell_bytes()).map(|b| b / PATCH_CELLS as u64)
         } else {
             None
         };
+        let slot_bytes = place::slot_bytes(setup.cell_bytes());
         let target_fraction = lbm_mesh::regrid::Tuning::from_quality(config.amr.quality).target_fraction;
         let mut notes = numa_notes;
         // ==================== settled speeds: begin (amr_pool.md 14.48, C-D78)
@@ -2650,8 +2779,8 @@ impl CompPoolRun {
                 // of the finest level the other may come to hold: the lane is sized for those,
                 // and its memory leaves the pools
                 if nd > 1 {
-                    let alone = Rule::sized(speed.clone(), bytes.clone(), &outline, nodes, &setup.tbox, budget, target_fraction, &mut Vec::new());
-                    lane = TransitSize::of(&alone, &outline, devices);
+                    let alone = Rule::sized(speed.clone(), bytes.clone(), &outline, nodes, &setup.tbox, budget, target_fraction, slot_bytes, &mut Vec::new());
+                    lane = TransitSize::of(&alone, &outline, devices, setup.sa());
                 }
                 let bytes = match &lane {
                     Some(t) => {
@@ -2665,7 +2794,7 @@ impl CompPoolRun {
                     None => bytes,
                 };
                 // ==================== load movement: end
-                let rule = Rule::sized(speed, bytes, &outline, nodes, &setup.tbox, budget, target_fraction, &mut notes);
+                let rule = Rule::sized(speed, bytes, &outline, nodes, &setup.tbox, budget, target_fraction, slot_bytes, &mut notes);
                 // every device holds the whole tree twice; one whose memory ends there cannot
                 // take part
                 if let Some(d) = rule.caps.iter().position(|&c| c == 0) {
@@ -2696,7 +2825,7 @@ impl CompPoolRun {
         // the buffer before the pools are made whole: its device holds both
         let transit = match lane {
             Some(t) => {
-                let mut transit = Transit::new(devices, threads, t.home, t.buffer, t.slots, None)?;
+                let mut transit = Transit::new(devices, threads, t.home, t.buffer, t.slots, None, t.sa)?;
                 transit.side = side;
                 Some(transit)
             }
@@ -2736,6 +2865,14 @@ impl CompPoolRun {
             initial_summary = vec![src.source_line(), src.cells_line(&totals)];
         }
         // ==================== compressible initial: end
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // nu~ at its free stream in every patch of the list (the cells of [initial] too: its
+        // file holds no nu~), and the wall distance of every patch
+        if setup.sa() {
+            fill_far(&mut raws, &layout, setup.params[0].sa_far)?;
+            raw_distances(&setup, &mut raws, &layout)?;
+        }
+        // ==================== turbulence: end
         lap("first state");
         let (mut devs, links) = start_devs(&setup, raws, &derived, None)?;
         lap("devices (fields, links, walls)");
@@ -2765,7 +2902,7 @@ impl CompPoolRun {
                     // a device without room for one more data slot is full: the driver puts
                     // what did not fit in host memory and every pass crawls (measured: no
                     // step in 23 minutes). The count of bytes missed more than the reserve.
-                    if now < place::SLOT_BYTES {
+                    if now < slot_bytes {
                         return Err(SimError::Invalid(format!(
                             "{} is out of its own memory after the start: the run holds {:.2} GiB of it and {:.2} GiB is free. The driver puts what does not fit in host memory, which is many times slower, so the run stops here. Give the run less of the device with devices.balance.gpu_memory_gb, or free its memory from other programs (amr_pool.md 14.49, C-D80)",
                             devices[d].name(threads),
@@ -2830,6 +2967,19 @@ impl CompPoolRun {
             run.notes.push(line);
         }
         // ==================== load movement: end
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        if run.setup.sa() {
+            run.notes.push(format!(
+                "turbulence: Spalart-Allmaras model without shielding (docs/spec/turbulence.md), nu~ of the free stream {SA_FREE_STREAM} nu, {} B per cell{}",
+                run.setup.cell_bytes(),
+                if run.kinds.len() > 1 {
+                    "; no load movement between the devices with the model yet"
+                } else {
+                    ""
+                }
+            ));
+        }
+        // ==================== turbulence: end
         Ok(run)
     }
 
@@ -2912,7 +3062,7 @@ impl CompPoolRun {
             // the roles of the old plan leave its home
             comp_devices::plan_lane(&mut dyns(&mut self.devs), &self.links, &mut old.lanes[0], 0, 0)?;
         }
-        self.transit = Some(Transit::new(&self.kinds, self.threads, home, buffer, slots, moved)?);
+        self.transit = Some(Transit::new(&self.kinds, self.threads, home, buffer, slots, moved, self.setup.sa())?);
         self.plan_transit()
     }
 
@@ -3227,6 +3377,9 @@ impl CompPoolRun {
             }
         }
         let mut host = CompStepFields::new_aa(at.len().min(PIECE_PATCHES) as u64);
+        if sa_rows(what.rows) {
+            host.comp.enable_sa();
+        }
         for chunk in at.chunks(PIECE_PATCHES) {
             let n = chunk.len();
             let mut pos: Vec<usize> = chunk.to_vec();
@@ -3361,7 +3514,13 @@ impl CompPoolRun {
         self.apply_commands()?;
         let at = self.real_positions(true);
         let mut out = Vec::with_capacity(at.len());
-        self.pieces(Read::current(&[CompRows::F(0), CompRows::State]), &at, &mut |p| {
+        let sa = self.setup.sa();
+        let rows: &[CompRows] = if sa {
+            &[CompRows::F(0), CompRows::State, CompRows::Nt]
+        } else {
+            &[CompRows::F(0), CompRows::State]
+        };
+        self.pieces(Read::current(rows), &at, &mut |p| {
             let host = p.host;
             for s in 0..p.n {
                 let k = p.at[s];
@@ -3372,7 +3531,8 @@ impl CompPoolRun {
                     f: host.f[0][s * Q * PATCH_CELLS..(s + 1) * Q * PATCH_CELLS].to_vec(),
                     a: host.comp.a[cells.clone()].iter().map(|v| v.to_bits()).collect(),
                     e: host.comp.e[cells.clone()].to_vec(),
-                    r: host.comp.r[cells].to_vec(),
+                    r: host.comp.r[cells.clone()].to_vec(),
+                    nt: if sa { host.comp.nt[cells].iter().map(|v| v.to_bits()).collect() } else { Vec::new() },
                 });
             }
             Ok(())
@@ -3380,6 +3540,30 @@ impl CompPoolRun {
         out.sort_by_key(|p| (p.level, p.key));
         Ok(out)
     }
+
+    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+    /// The wall distance of the Spalart-Allmaras model in every real patch as the devices hold
+    /// it: level, Morton key and `[64]` distances in cells of the level, sorted by level and
+    /// key; empty without the model (the tests compare it with the bodies' own distance and
+    /// between devices).
+    pub fn wall_distance_states(&mut self) -> Result<Vec<(u8, u64, Vec<f32>)>, SimError> {
+        if !self.setup.sa() {
+            return Ok(Vec::new());
+        }
+        self.apply_commands()?;
+        let at = self.real_positions(true);
+        let mut out = Vec::with_capacity(at.len());
+        self.pieces(Read::rows(&[CompRows::Dist]), &at, &mut |p| {
+            for s in 0..p.n {
+                let k = p.at[s];
+                out.push((p.layout.level[k], p.layout.key[k], p.host.comp.dist[s * PATCH_CELLS..(s + 1) * PATCH_CELLS].to_vec()));
+            }
+            Ok(())
+        })?;
+        out.sort_by_key(|p| (p.0, p.1));
+        Ok(out)
+    }
+    // ==================== turbulence: end
 
     /// Mass, momentum and total energy of the real fluid cells of every level in level-0 cell
     /// volumes (spec 18.6), with the temperature range and the largest Mach number.
@@ -3624,14 +3808,35 @@ impl CompPoolRun {
         let mut velocity = sized(asked(&[Field::Velocity, Field::VelocityX, Field::VelocityY, Field::VelocityZ]), 3);
         let mut speed = sized(asked(&[Field::VelocityMagnitude]), 1);
         let vs = u.velocity_scale();
-        let wanted = wanted_of(fields);
+        let mut wanted = wanted_of(fields);
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // with the Spalart-Allmaras model nu~ comes from its field and the eddy viscosity is
+        // the model's, `nu~ f_v1`: neither reads the neighbours. A run without the model has
+        // no nu~.
+        let sa = self.setup.sa();
+        wanted.nu_tilde &= sa;
+        let model_eddy = sa && wanted.eddy_viscosity;
+        let model = wanted.nu_tilde || model_eddy;
+        let nu0 = self.setup.params[0].nu;
+        // what the neighbours of the cells are read for
+        let from_gradient = Wanted {
+            eddy_viscosity: wanted.eddy_viscosity && !sa,
+            ..wanted
+        };
+        // ==================== turbulence: end
         let mut derived = LevelFields::new(np, wanted);
-        let reference: Option<RefParams> = match &config.compressible {
-            Some(cc) if wanted.any() => Some(reference_params(config, cc, &u)),
+        let params: Option<RefParams> = match &config.compressible {
+            Some(cc) if from_gradient.any() || model_eddy => Some(reference_params(config, cc, &u)),
             _ => None,
         };
+        let reference: Option<&RefParams> = if from_gradient.any() { params.as_ref() } else { None };
+        let rows: &[CompRows] = if model {
+            &[CompRows::M, CompRows::Flags, CompRows::Nt]
+        } else {
+            &[CompRows::M, CompRows::Flags]
+        };
         let what = Read {
-            rows: &[CompRows::M, CompRows::Flags],
+            rows,
             current: true,
             walls: true,
             neighbours: reference.is_some(),
@@ -3726,7 +3931,7 @@ impl CompPoolRun {
                     if !mach.is_empty() {
                         mach[i] = s2.sqrt() / (u.gamma * theta / 3.0).sqrt();
                     }
-                    if let Some(par) = &reference {
+                    if let Some(par) = reference {
                         let minus: [Neighbor<f64>; 3] = std::array::from_fn(|a| neighbour(l as usize, slot, c, a, -1));
                         let plus: [Neighbor<f64>; 3] = std::array::from_fn(|a| neighbour(l as usize, slot, c, a, 1));
                         let g = velocity_gradient(&uu, &minus, &plus);
@@ -3736,6 +3941,19 @@ impl CompPoolRun {
                         }
                         derived.set(j, c, &f.to_si(dx, dt));
                     }
+                    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+                    if model {
+                        // the stored nu~, in the lattice units of level 0 on every level
+                        let nt = host.comp.nt[slot * PATCH_CELLS + c];
+                        if wanted.nu_tilde {
+                            derived.nu_tilde[i] = nt / nu0;
+                        }
+                        if let (true, Some(par)) = (model_eddy, &params) {
+                            let nu = lbm_comp::thermo::kinematic_viscosity(par, rho, theta);
+                            derived.eddy_viscosity[i] = lbm_comp::sa::eddy_viscosity(lbm_comp::sa::floor0(nt), nu) * dx0 * dx0 / u.dt0;
+                        }
+                    }
+                    // ==================== turbulence: end
                 }
             }
             done += p.n;
@@ -3813,7 +4031,7 @@ impl CompPoolRun {
 
     /// The search settings of `config` (spec 18.5).
     fn plan_config(&self, config: &Config) -> Result<PlanConfig, SimError> {
-        let budget = config.cell_limit(POOL_BYTES_PER_CELL).ok_or_else(|| {
+        let budget = config.cell_limit(self.setup.cell_bytes()).ok_or_else(|| {
             SimError::Invalid("the compressible run with refinement needs amr.max_cells or amr.memory_gb (spec 18.5)".into())
         })?;
         // ==================== placement: begin (amr_pool.md 14.39, C-D50)
@@ -4389,7 +4607,14 @@ impl CompPoolRun {
             // A and E of the ring cells in copies, which their own exchange brings after a
             // step): every copy takes F, E, A and r from its owner, as after a restore
             // (14.39, C-D51)
-            copy_rows(&mut self.devs, after.n_patches(), &[CompRows::F(0), CompRows::State])?;
+            // (and nu~ of the Spalart-Allmaras model, turbulence.md 9.8; the wall distance of
+            // every held patch follows in `regrid`)
+            let rows: &[CompRows] = if self.setup.sa() {
+                &[CompRows::F(0), CompRows::State, CompRows::Nt]
+            } else {
+                &[CompRows::F(0), CompRows::State]
+            };
+            copy_rows(&mut self.devs, after.n_patches(), rows)?;
         }
         stage!("copies");
         // ==================== regrid times: begin (amr_pool.md 14.44)
@@ -4440,6 +4665,20 @@ impl CompPoolRun {
         self.regrid_stages.push(("layout", (now - clock).as_secs_f64()));
         clock = now;
         // ==================== regrid times: end
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // the wall distance of the model in the slots of the new list
+        if self.setup.sa() {
+            {
+                let mut dy = dyns(&mut self.devs);
+                wall_distances(self.setup.walls.as_ref(), &self.layout, &mut |d, slots, packed| {
+                    Ok(dy[d].scatter(&[CompRows::Dist], slots, packed)?)
+                })?;
+            }
+            let now = Instant::now();
+            self.regrid_stages.push(("wall distance", (now - clock).as_secs_f64()));
+            clock = now;
+        }
+        // ==================== turbulence: end
         self.real_patches = self.layout.real_patches(&self.geo);
         self.rule.overhead = self.layout.copies();
         self.slots = self
@@ -4568,6 +4807,9 @@ impl CompPoolRun {
             "periodic": self.setup.tbox.periodic,
             "tree_box": self.setup.tbox.n0,
             "max_level": self.setup.finest,
+            // (for the reader of the header: a file of either model continues with either,
+            // turbulence.md 9.8)
+            "turbulence": if self.setup.sa() { "sa" } else { "subgrid" },
             "regrids": self.regrids,
             "device": self.device_name(),
             // ==================== compressible pool walls: begin (amr_pool.md 14.26)
@@ -4681,6 +4923,15 @@ impl CompPoolRun {
             self.pieces(Read::rows(&[CompRows::R]), &stored, &mut |p| s.write(bytemuck::cast_slice(&p.host.comp.r[..p.n * PATCH_CELLS])))?;
             s.finish()?;
         }
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // nu~ of the Spalart-Allmaras model, of the same patches; the wall distance is made
+        // anew from the bodies
+        if self.setup.sa() {
+            let mut s = WordSink::open(&mut writer, "pool/nt", Dtype::F64, cells, packed)?;
+            self.pieces(Read::rows(&[CompRows::Nt]), &stored, &mut |p| s.write(bytemuck::cast_slice(&p.host.comp.nt[..p.n * PATCH_CELLS])))?;
+            s.finish()?;
+        }
+        // ==================== turbulence: end
         drop(stored);
         // ==================== checkpoint rows: end
         let t: Vec<f64> = self.previous.map(|t| vec![t.refine, t.coarsen, t.acoustic]).unwrap_or_default();
@@ -4690,6 +4941,9 @@ impl CompPoolRun {
             writer.write("pool/wall/f", &w.f)?;
             writer.write("pool/wall/a", &w.a)?;
             writer.write("pool/wall/e", &w.e)?;
+            if !w.nt.is_empty() {
+                writer.write("pool/wall/nt", &w.nt)?;
+            }
         }
         // ==================== compressible pool walls: end
         if let Some(s) = &snapshot {
@@ -4772,8 +5026,12 @@ impl CompPoolRun {
         // raw or compressed
         let kept = |level: u8, role: u8| version == 1 || stores_row(role, parities.get(usize::from(level)).copied().unwrap_or(0));
         let stored_count = (0..n).filter(|&k| kept(patches[3 * k] as u8, patches[3 * k + 2] as u8)).count();
-        for (name, per) in [("pool/f", Q * PATCH_CELLS), ("pool/a", PATCH_CELLS), ("pool/e", PATCH_CELLS), ("pool/r", PATCH_CELLS)] {
-            if reader.has_section(&pool_pack::packed_name(name)) {
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // nu~ of the Spalart-Allmaras model: in the files of runs with the model
+        let has_nt = reader.has_section("pool/nt") || reader.has_section(&pool_pack::packed_name("pool/nt"));
+        // ==================== turbulence: end
+        for (name, per) in [("pool/f", Q * PATCH_CELLS), ("pool/a", PATCH_CELLS), ("pool/e", PATCH_CELLS), ("pool/r", PATCH_CELLS), ("pool/nt", PATCH_CELLS)] {
+            if reader.has_section(&pool_pack::packed_name(name)) || (name == "pool/nt" && !has_nt) {
                 continue;
             }
             let count = reader.section(name)?.count;
@@ -4789,11 +5047,25 @@ impl CompPoolRun {
                 f: reader.read_vec("pool/wall/f")?,
                 a: reader.read_vec("pool/wall/a")?,
                 e: reader.read_vec("pool/wall/e")?,
+                // nu~ of the table nodes, of a file written with the model for a run with it
+                nt: if self.setup.sa() && has_nt && reader.has_section("pool/wall/nt") {
+                    reader.read_vec("pool/wall/nt")?
+                } else {
+                    Vec::new()
+                },
             }),
             None => None,
         };
         if let Some(ws) = &wall_state {
             let nodes = self.wall_nodes().unwrap_or(0);
+            // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+            if self.setup.sa() && ws.nt.len() != if has_nt { nodes } else { 0 } {
+                return Err(mismatch(format!(
+                    "its table nodes hold {} values of nu~, the bodies of the configuration have {nodes} table nodes",
+                    ws.nt.len()
+                )));
+            }
+            // ==================== turbulence: end
             let want = [nodes * Q, nodes, nodes];
             let have = [ws.f.len(), ws.a.len(), ws.e.len()];
             if have != want {
@@ -4957,6 +5229,27 @@ impl CompPoolRun {
             })?;
             s.finish()?;
         }
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        if self.setup.sa() {
+            // the free stream in every patch first: the slots the file does not store (the
+            // step writes them before it reads them) and all of them for a file written
+            // without the model, where the model starts anew
+            fill_far(&mut raws, &layout, self.setup.params[0].sa_far)?;
+            if has_nt {
+                let mut s = WordSource::open(&mut reader, "pool/nt", Dtype::F64, cells).map_err(|e| mismatch(e.to_string()))?;
+                fill_pieces(&mut raws, &layout, &order, &[CompRows::Nt], &mut |piece, host| {
+                    s.fill(bytemuck::cast_slice_mut(&mut host.comp.nt[..piece.len() * PATCH_CELLS]))
+                })?;
+                s.finish()?;
+            } else {
+                notes.push(
+                    "the checkpoint holds no nu~ (it was written without turbulence.model = \"sa\"): the model starts at its free stream in every cell (turbulence.md 9.8)"
+                        .to_string(),
+                );
+            }
+            raw_distances(&self.setup, &mut raws, &layout)?;
+        }
+        // ==================== turbulence: end
         drop(order);
         let (mut devs, links) = start_devs(&self.setup, raws, &derived, Some(&parities))?;
         // ==================== placement: end
@@ -5023,7 +5316,7 @@ impl CompPoolRun {
             .iter()
             .zip(&self.slots)
             .filter(|(k, _)| matches!(k, PoolDevice::Gpu(_)) == gpu)
-            .map(|(_, &s)| s * PATCH_CELLS as u64 * POOL_BYTES_PER_CELL)
+            .map(|(_, &s)| s * PATCH_CELLS as u64 * self.setup.cell_bytes())
             .sum()
     }
 
@@ -5549,7 +5842,7 @@ impl CompCase for CompPoolRun {
         let interval = Self::regrid_interval(config);
         let ind = self.indicator_params(config);
         // ==================== placement: begin (amr_pool.md 14.39, C-D50)
-        let budget = config.cell_limit(POOL_BYTES_PER_CELL);
+        let budget = config.cell_limit(self.setup.cell_bytes());
         let pools = self.rule.total().map(|s| s.saturating_mul(PATCH_CELLS as u64));
         let bound = match (budget, pools) {
             (Some(b), Some(p)) if p < b => format!(" (the pools of the devices hold {p} cells: every regrid plans for what they hold, amr_pool.md 14.39)"),

@@ -87,6 +87,10 @@ fn air(storage: Storage) -> CompParams {
             | HEAT,
         storage: 0,
         frac: 0,
+        sa_scale: 1.0,
+        sa_far: 0.0,
+        sa: 0,
+        reserved: 0,
     }
     .with_storage(storage)
 }

@@ -57,8 +57,9 @@ impl IndicatorParams {
 }
 
 /// The buffers of one level on the host, `layout.md` 3: `m` is `[P][n_macro][64]` with
-/// `n_macro` 4 (drho, u; theta = 1), 6 (drho, u, theta, A) or 7 (drho, u, theta, A,
-/// rho^(gamma-1), `compressible.md` 13.3), `flags` `[P][64]`, `nbr` `[P][27]`.
+/// `n_macro` 4 (drho, u; theta = 1), 6 (drho, u, theta, A), 7 (drho, u, theta, A,
+/// rho^(gamma-1), `compressible.md` 13.3) or 8 (with the turbulence model's variable,
+/// `turbulence.md` 9.1; not read here), `flags` `[P][64]`, `nbr` `[P][27]`.
 #[derive(Clone, Copy, Debug)]
 pub struct LevelFields<'a> {
     pub m: &'a [f64],
@@ -70,7 +71,7 @@ pub struct LevelFields<'a> {
 impl LevelFields<'_> {
     fn patches(&self, who: &str) -> Result<u64, KernelError> {
         let p = self.flags.len() / CELLS;
-        if !matches!(self.n_macro, 4 | 6 | 7)
+        if !matches!(self.n_macro, 4 | 6 | 7 | 8)
             || self.flags.len() != p * CELLS
             || self.m.len() != p * self.n_macro * CELLS
             || self.nbr.len() != p * 27

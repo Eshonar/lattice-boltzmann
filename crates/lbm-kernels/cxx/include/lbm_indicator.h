@@ -25,8 +25,8 @@ typedef struct lbm_indicator_view {
     double* lap;          // [P][64] scratch: the Laplacian of p (pass 1)
     uint8_t* lap_ok;      // [P][64] scratch: 1 where the Laplacian's 7 cells are fluid
     uint64_t n_patches;
-    int32_t n_macro;      // 4 (isothermal, theta = 1), 6 or 7 (compressible, theta in entry 4;
-                          // 7: compressible.md 13.3)
+    int32_t n_macro;      // 4 (isothermal, theta = 1), 6, 7 or 8 (compressible, theta in entry
+                          // 4; 7: compressible.md 13.3; 8: turbulence.md 9.1, entry 7 not read)
     int32_t reserved;     // 0
 } lbm_indicator_view;
 

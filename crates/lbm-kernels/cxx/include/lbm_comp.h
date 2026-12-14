@@ -14,10 +14,14 @@
  * Buffers of a level with P patches:
  *   F      [P][27][64] 8-byte slots: two buffers (time t and time t+1), or one in the AA
  *          pattern of docs/spec/layout.md section 8 (see lbm_comp_layout)
- *   M      [P][7][64] fp64: drho, ux, uy, uz, theta, A, rho^(gamma - 1) of the cells at
- *          time t
+ *   M      [P][8][64] fp64: drho, ux, uy, uz, theta, A, rho^(gamma - 1) and nu~ of the cells
+ *          at time t
  *   A      [P][64] fp64: the entropy variable theta / rho^(gamma - 1), the state between steps
  *   E      [P][64] int64: total energy in units of 2^-60 (LBM_COMP_ENERGY_NONE = none)
+ *   nt     [P][64] fp64, with the Spalart-Allmaras model (docs/spec/turbulence.md 9): nu~ in
+ *          the lattice units of level 0, the state between steps
+ *   dist   [P][64] fp32, with the model: wall distance of the cell centre in cells of the
+ *          level, set by the host
  *   flux   [P][3][64] int64: total-energy flux through the +x, +y, +z faces of each cell in
  *          this step, units of 2^-60 (LBM_COMP_FLUX_NONE = not representable)
  *   nbr    [P][27] lbm_nbr_t: entry 13 of patch p is p itself. In this step every entry must
@@ -108,6 +112,14 @@ enum lbm_comp_range_flag {
     LBM_COMP_RANGE_THERMAL = 32
 };
 
+/* Turbulence model of the boundary layer (docs/spec/turbulence.md 9.2). */
+enum lbm_comp_sa {
+    LBM_COMP_SA_OFF = 0,
+    LBM_COMP_SA_RANS = 1 /* Spalart-Allmaras without shielding: the eddy viscosity of every cell
+                            is nu~ f_v1 (the wall law's in the cells of a wall function), WALE
+                            is not used */
+};
+
 /* Parameters of the compressible operator and stepper (lbm_comp::CompParams), lattice
  * units. */
 typedef struct lbm_comp_params {
@@ -139,6 +151,9 @@ typedef struct lbm_comp_params {
     double sched_s1;
     double sched_m2;
     double sched_m3;
+    /* Spalart-Allmaras model, read only with sa != 0 */
+    double sa_scale; /* 2^l on level l: nu~ of the level is sa_scale times the stored value */
+    double sa_far;   /* nu~ of the free stream, lattice units of level 0 */
     int32_t visc;    /* lbm_comp_visc */
     int32_t defect;  /* lbm_comp_defect */
     int32_t energy;  /* lbm_comp_energy */
@@ -151,6 +166,9 @@ typedef struct lbm_comp_params {
                         energy) */
     int32_t frac;    /* fractional bits of the slots: 1..63 with LBM_STORAGE_FX64, 60 with
                         LBM_STORAGE_INT64 */
+    int32_t sa;      /* lbm_comp_sa */
+    int32_t reserved; /* 0. (The pool's passes set 1 in their own copy for the cells that leave
+                         nu~ as it is, docs/spec/turbulence.md 9.5; a caller's 1 is refused.) */
 } lbm_comp_params;
 
 /* Caller-owned buffers of one level, for the CPU entry points. */
@@ -172,6 +190,10 @@ typedef struct lbm_comp_view {
     const int32_t* origin; /* [P][3]: patch coordinates at the level in the frame of the body
                               force (docs/spec/force.md 2.4, F-D2); read only when
                               params->force.kind has LBM_FORCE_FIELD, may be null otherwise */
+    double* nt;           /* [P][64]: nu~, copied into M by the macroscopic pass and advanced by
+                             the collision pass; read only with params->sa != 0, may be null
+                             otherwise */
+    const float* dist;    /* [P][64]: wall distance; as nt */
 } lbm_comp_view;
 
 /* What the collision of one cell takes besides its populations (lbm_comp::CellExtras). */
@@ -322,12 +344,17 @@ typedef struct lbm_comp_cell_state {
     double grho[3];
     double gtheta[3];
     double x[3];
+    double nt; /* nu~ of the Spalart-Allmaras model in the lattice units of the level, read
+                  only with params->sa != 0: its eddy viscosity joins the rates of the cell's
+                  first collision in place of WALE (docs/spec/turbulence.md 9.5) */
 } lbm_comp_cell_state;
 
 /* What the coarse level gives one ghost cell (spec 15.3). */
 typedef struct lbm_comp_prolong_in {
-    double stencil[5][64]; /* coarse drho, ux, uy, uz, A at time t, index x + 4 y + 16 z */
-    double holder[5];      /* the same of the coarse cell that holds the fine cell */
+    double stencil[6][64]; /* coarse drho, ux, uy, uz, A at time t, index x + 4 y + 16 z; the
+                              sixth, read only with the Spalart-Allmaras model of the fine
+                              level, the stored nu~ (lattice units of level 0) */
+    double holder[6];      /* the same of the coarse cell that holds the fine cell */
     int32_t high[3];       /* != 0: the fine centre lies above the nearest coarse centre */
     int32_t full;          /* != 0: every stencil cell exists and is fluid */
     double x[3];           /* centre of the fine cell in level-0 cells (force.md 2.4), read
@@ -339,6 +366,8 @@ typedef struct lbm_comp_prolong_out {
     double a;           /* entropy variable; the ghost's total energy is LBM_COMP_ENERGY_NONE */
     int32_t from_stencil; /* 0: the holder cell was used */
     int32_t reserved;
+    double nt;          /* stored nu~ of the ghost (lattice units of level 0); 0 without the
+                           model */
 } lbm_comp_prolong_out;
 
 /* The eight children of a covered cell (spec 15.4), octant order x + 2 y + 4 z. */
@@ -352,6 +381,8 @@ typedef struct lbm_comp_restrict_in {
     uint32_t reserved;
     double x[3];      /* centre of the coarse cell in level-0 cells (force.md 2.4), read only
                          with LBM_FORCE_FIELD */
+    double nt[8];     /* stored nu~ of the children, read only with the Spalart-Allmaras model
+                         of the coarse level */
 } lbm_comp_restrict_in;
 
 typedef struct lbm_comp_restrict_out {
@@ -361,6 +392,8 @@ typedef struct lbm_comp_restrict_out {
     double theta;   /* the temperature ratio the distribution was built with */
     uint32_t r;
     int32_t ok;     /* 0: no child is fluid, nothing written */
+    double nt;      /* stored nu~: the mass-weighted mean of the fluid children; 0 without the
+                       model */
 } lbm_comp_restrict_out;
 
 /* The flux correction of one coarse cell (spec 15.5). */
@@ -396,11 +429,13 @@ typedef struct lbm_gpu_comp lbm_gpu_comp;
 
 enum lbm_comp_buffer {
     LBM_COMP_BUF_F = 0,  /* F_src (the one buffer in AA), 8-byte slots [P][27][64] */
-    LBM_COMP_BUF_M = 1,  /* fp64 [P][6][64] */
+    LBM_COMP_BUF_M = 1,  /* fp64 [P][8][64] */
     LBM_COMP_BUF_A = 2,  /* fp64 [P][64] */
     LBM_COMP_BUF_E = 3,  /* int64 [P][64] */
     LBM_COMP_BUF_NBR = 4, /* lbm_nbr_t [P][27] */
-    LBM_COMP_BUF_FLUX = 5 /* int64 [P][3][64] */
+    LBM_COMP_BUF_FLUX = 5, /* int64 [P][3][64] */
+    LBM_COMP_BUF_NT = 6,  /* fp64 [P][64] */
+    LBM_COMP_BUF_DIST = 7 /* fp32 [P][64] */
 };
 
 /* Allocates the buffers of a level with n_patches patches on `device`: two F buffers, or

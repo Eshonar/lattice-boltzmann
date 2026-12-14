@@ -8,8 +8,9 @@
 // conventions as lbm_capi.h: int32_t status, lbm_last_error().
 //
 // Fields are slot-indexed: F twice ([n_slots][27][64] 8-byte values, LBM_STORAGE_FP64 or
-// LBM_STORAGE_FX64), M [n_slots][7][64] (lbm_comp.h), A, E, r [n_slots][64], the face fluxes
-// [n_slots][3][64], flags [n_slots][64]. Level l reads F_src = F[p_l] and writes
+// LBM_STORAGE_FX64), M [n_slots][8][64] (lbm_comp.h), A, E, r [n_slots][64], the face fluxes
+// [n_slots][3][64], flags [n_slots][64], and with the Spalart-Allmaras model nu~ and the wall
+// distance [n_slots][64] (docs/spec/turbulence.md 9.5). Level l reads F_src = F[p_l] and writes
 // F_dst = F[1 - p_l]; the caller keeps the parities p_l. One F buffer is the AA pattern
 // (14.16); LBM_STORAGE_INT64 the integer path (14.18). Cells of the wall mask belong to the
 // wall stages of lbm_wall.h (14.21): the passes skip them.
@@ -41,7 +42,7 @@ extern "C" {
 
 typedef struct lbm_pool_comp_fields {
     void* f[2];               // F0, F1: [n_slots][27][64]; F1 null: one buffer, AA (14.16)
-    double* m;                // [n_slots][7][64]
+    double* m;                // [n_slots][8][64]
     double* a;                // [n_slots][64]
     int64_t* e;               // [n_slots][64]
     uint32_t* r;              // [n_slots][64], remainder of E in 1/N_l of its unit
@@ -59,6 +60,11 @@ typedef struct lbm_pool_comp_fields {
                                // tree (docs/spec/force.md 2.4, F-D2), the cell centres of a
                                // force with LBM_FORCE_FIELD; null for none (such a force is
                                // then refused)
+    double* nt;                // [n_slots][64]: stored nu~ of the Spalart-Allmaras model
+                               // (lattice units of level 0, the same on every level); null for
+                               // none (the model is then refused)
+    const float* dist;         // [n_slots][64]: wall distance in cells of the slot's level, the
+                               // caller's (also of the patches a regrid made); as nt
 } lbm_pool_comp_fields;
 
 // ------------------------------------------------------------- CPU: one range per call
@@ -69,7 +75,9 @@ typedef struct lbm_pool_comp_fields {
 // Pass `pass` (LBM_POOL_COMP_*) on the slots slots[i], i in [begin, end), with F_src =
 // F[parity]. The collision of a ghost or covered cell at depth d (the Chebyshev distance to the
 // nearest real cell of the level, from the neighbour table and the slot roles) is the whole
-// collision for d <= 2, the collision without the entropy step for d = 3 and nothing beyond;
+// collision for d <= 2, the collision without the entropy step for d = 3 (with the
+// Spalart-Allmaras model also without the step of nu~, whose eddy viscosity it takes) and
+// nothing beyond;
 // the flux pass of such a cell computes only the faces whose other cell is real; the energy
 // pass skips every slot that is not real. Flux and energy do nothing unless the parameters
 // keep the total energy (LBM_COMP_ENERGY_TOTAL, gamma != 1).
@@ -87,7 +95,8 @@ int32_t lbm_pool_cpu_comp_pass(const lbm_pool_comp_fields* f, int32_t pass, int3
 // octant is the node number mod 8), src[i] the slot of its coarse leaf (LBM_POOL_TABLE_GHOST).
 // Coarse M -> F[fine_parity], A of the ghost (lbm/comp_level.h comp_prolong_cell with `fine`
 // and `coarse`, the parameters of the two levels with their forces at that time,
-// docs/spec/force.md 4), E = LBM_COMP_ENERGY_NONE, r = 0. *out_fallback = cells that took the
+// docs/spec/force.md 4), E = LBM_COMP_ENERGY_NONE, r = 0; with the Spalart-Allmaras model nu~
+// of the ghost from the coarse M too. *out_fallback = cells that took the
 // holder cell's values.
 int32_t lbm_pool_cpu_comp_prolong(const lbm_pool_comp_fields* f, int32_t fine_parity,
                                   const uint64_t* slots, const uint64_t* nodes,
@@ -97,8 +106,8 @@ int32_t lbm_pool_cpu_comp_prolong(const lbm_pool_comp_fields* f, int32_t fine_pa
 
 // Covered patches i in [begin, end) of a level: slots[i] its slot, children[8 i ..] the slots
 // of its children (LBM_POOL_TABLE_COVERED, -1 for none). F[fine_parity], E, A, r of the
-// children -> F[coarse_parity], E, A, r of the covered cell (comp_restrict_cell); n_child = N
-// of the fine level (lbm_comp.h, 8^(L - l - 1)).
+// children -> F[coarse_parity], E, A, r of the covered cell (comp_restrict_cell), with the
+// Spalart-Allmaras model nu~ too; n_child = N of the fine level (lbm_comp.h, 8^(L - l - 1)).
 int32_t lbm_pool_cpu_comp_restrict(const lbm_pool_comp_fields* f, int32_t fine_parity,
                                    int32_t coarse_parity, const uint64_t* slots,
                                    const int64_t* children, uint64_t begin, uint64_t end,
@@ -127,7 +136,9 @@ int32_t lbm_pool_cpu_comp_reflux(const lbm_pool_tree_view* t, const lbm_pool_com
 // M of the cell takes drho, u, theta and A (rows 0 .. 5), which the conservation pass reads. A
 // merged patch: comp_restrict_cell of its eight old children (F0, E, A, r) with `finer` (level
 // l + 1) and `self`, n_child = N of level l + 1; only F is written (E, A and r are the E
-// move's), and with a body force E and r too. F0 is written; every level holds its state in F0
+// move's), and with a body force E and r too. With the Spalart-Allmaras model this move writes
+// nu~ of both kinds of cell (the E move does not know it): a new child takes that of
+// comp_prolong_state, a merged cell that of comp_restrict_cell. F0 is written; every level holds its state in F0
 // (aligned). *out_fallback = cells of new children whose coarse stencil was not complete. The
 // slot roles are not read.
 int32_t lbm_pool_cpu_comp_move(const lbm_pool_tree_view* t, const lbm_pool_comp_fields* f,
@@ -244,7 +255,7 @@ int32_t lbm_pool_tree_gpu_comp_wall_view(lbm_pool_tree_gpu* t, const lbm_pool_co
 
 // ------------------------------------------------------------- the refinement indicator (12)
 //
-// The indicator of lbm_indicator.h (amr_pool.md section 12, n_macro 7: M is [slots][7][64]) of
+// The indicator of lbm_indicator.h (amr_pool.md section 12, n_macro 8: M is [slots][8][64]) of
 // the patches [0, n) of the tree's patch list (LBM_POOL_LIST_PATCH_SLOTS, their slots) from the
 // fields' M and flags and the tree's neighbour table, on the tree's device, so that a regrid
 // reads no M back. The Laplacian pass runs over the slots [0, n_used) (the slots in use,

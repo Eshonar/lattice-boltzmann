@@ -127,6 +127,9 @@ pub struct WallState {
     pub f: Vec<f64>,
     pub a: Vec<f64>,
     pub e: Vec<i64>,
+    /// The stored `nu~` of the Spalart-Allmaras model per table node, in the lattice units of
+    /// level 0 (`docs/spec/turbulence.md` 9.5); empty without the model.
+    pub nt: Vec<f64>,
 }
 
 /// [`WallState`] with the populations as raw slots of the level's storage, as the checkpoint
@@ -514,7 +517,7 @@ impl CompWalls {
         let WallSlots { f: slots, a, e } = self.slots(level, kp)?;
         let mut f = vec![0.0; slots.len()];
         cell::decode(self.storage, &slots, &mut f)?;
-        Ok(WallState { f, a, e })
+        Ok(WallState { f, a, e, nt: Vec::new() })
     }
 
     /// Level slot of every table node (`-1 - k` for node `k` of the secondary buffer).
@@ -683,5 +686,10 @@ pub fn ffi_comp_table(t: &KernelTable, ct: &CompKernelTable) -> LbmWallCompTable
         sf_slot: ct.sf_slot.as_ptr(),
         eg_start: ct.eg_start.as_ptr(),
         eg_item: ct.eg_item.as_ptr(),
+        sa: i64::from(ct.sa),
+        sa_class: ct.sa_class.as_ptr(),
+        sa_ring: ct.sa_ring.as_ptr(),
+        sa_dist: ct.sa_dist.as_ptr(),
+        sa_full: ct.sa_full.as_ptr(),
     }
 }

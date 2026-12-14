@@ -170,6 +170,12 @@ int check_origin(const lbm_pool_comp_fields* f, const lbm_comp_params* p, const 
         return lbm::set_error(LBM_ERR_INVALID_ARG,
                               "%s: a force with a position part and no slot origins", who);
     }
+    // the Spalart-Allmaras model reads nu~ and the wall distance (docs/spec/turbulence.md 9.5)
+    if (p->sa != LBM_COMP_SA_OFF && (!f->nt || !f->dist)) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG,
+                              "%s: the Spalart-Allmaras model and no nu~ or wall distance field",
+                              who);
+    }
     return LBM_OK;
 }
 
@@ -195,6 +201,7 @@ void launch_pass(cudaStream_t stream, const uint64_t* slots, const lbm_pool_comp
     const lbm::comp::View v = lbm::pool::comp_view(g, g.nbr, parity);
     lbm_comp_params no_entropy = prm;
     no_entropy.flags &= ~LBM_COMP_ENTROPY;
+    no_entropy.reserved = 1; // comp::sa_hold: nu~ stays where the entropy step is left out
     pass_kernel<L><<<blocks_for(n), lbm::PATCH_CELLS, 0, stream>>>(g, v, st, prm, no_entropy, pass,
                                                                    arg, parity, slots, begin, n,
                                                                    counter);
@@ -683,7 +690,7 @@ extern "C" int32_t lbm_pool_tree_gpu_comp_indicator(lbm_pool_tree_gpu* t,
     v.lap = lap;
     v.lap_ok = lap_ok;
     v.n_patches = n_used;
-    v.n_macro = 7; // M [slots][7][64] (lbm_comp.h)
+    v.n_macro = lbm::comp::M_COMP; // M [slots][8][64] (lbm_comp.h)
     v.reserved = 0;
     return lbm_indicator_gpu_run(p.device, &v, params, p.lists[LBM_POOL_LIST_PATCH_SLOTS], n, out);
 }

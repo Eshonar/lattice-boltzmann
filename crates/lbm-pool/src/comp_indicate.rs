@@ -1,5 +1,5 @@
 //! The refinement indicator (`docs/spec/amr_pool.md` section 12) of the fields of a
-//! compressible step where they live (`n_macro` 7, [`M_ROWS`](crate::comp_step::M_ROWS)): the
+//! compressible step where they live (`n_macro` = [`M_ROWS`](crate::comp_step::M_ROWS)): the
 //! CPU reads its host fields, the GPU runs both passes on its device and reads back only the
 //! patch values, so a regrid reads no M back (14.25). Both give the bits of
 //! [`cpu_indicator`](crate::indicator::cpu_indicator) on a host copy of the fields.

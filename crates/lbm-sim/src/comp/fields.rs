@@ -110,9 +110,13 @@ pub struct Wanted {
     pub eddy_viscosity: bool,
     pub sensor: bool,
     pub schlieren: bool,
+    /// `nu~ / nu_inf` of the Spalart-Allmaras model: the cell's own stored value, which needs
+    /// no neighbours (not part of [`Wanted::any`]).
+    pub nu_tilde: bool,
 }
 
 impl Wanted {
+    /// Whether a field that needs the velocity gradient or the neighbours' density is named.
     pub fn any(&self) -> bool {
         self.vorticity || self.q || self.eddy_viscosity || self.sensor || self.schlieren
     }
@@ -129,6 +133,8 @@ pub struct LevelFields {
     pub eddy_viscosity: Vec<f64>,
     pub sensor: Vec<f64>,
     pub schlieren: Vec<f64>,
+    /// `nu~ / nu_inf` of the Spalart-Allmaras model; the run fills it, not [`LevelFields::set`].
+    pub nu_tilde: Vec<f64>,
 }
 
 impl LevelFields {
@@ -143,6 +149,7 @@ impl LevelFields {
             eddy_viscosity: sized(wanted.eddy_viscosity, 1),
             sensor: sized(wanted.sensor, 1),
             schlieren: sized(wanted.schlieren, 1),
+            nu_tilde: sized(wanted.nu_tilde, 1),
         }
     }
 

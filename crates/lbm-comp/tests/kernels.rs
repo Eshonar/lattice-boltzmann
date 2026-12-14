@@ -964,8 +964,50 @@ fn level_cases() -> Vec<(String, CompParams, Force, Force, bool)> {
     out
 }
 
-/// Spec 15.6 and 15.7, force.md F-T2: the element functions of `lbm/comp_level.h` on the CPU
-/// and on the GPU give the bits of `lbm_comp::level`, with every kind of body force.
+/// A case of [`level_cases`].
+type LevelCase = (String, CompParams, Force, Force, bool);
+
+/// The cases of the level coupling with the Spalart-Allmaras model
+/// (`docs/spec/turbulence.md` 9.5): a case of [`level_cases`] and `sa_scale` of its coarse
+/// level (1 at level 0, 4 at level 2). Air with every kind of body force, and Sutherland's
+/// viscosity (the molecular viscosity of the eddy viscosity depends on the temperature).
+fn sa_level_cases() -> Vec<(LevelCase, Option<f64>)> {
+    let base = level_cases();
+    let mut out = Vec::new();
+    for (i, case) in base.iter().enumerate() {
+        let scale = if case.0.starts_with("air, ") && case.4 {
+            1.0
+        } else if case.0.starts_with("kinetic Galilean, Sutherland, entropy, uniform") {
+            4.0
+        } else {
+            continue;
+        };
+        let mut c = base[i].clone();
+        c.0 = format!("{}, Spalart-Allmaras (sa_scale {scale})", c.0);
+        out.push((c, Some(scale)));
+    }
+    assert!(out.len() >= 3, "cases with the model: {}", out.len());
+    out
+}
+
+/// A `nu~` of some 0.01 to 100 times `nu`.
+fn some_nt(rng: &mut Rng, nu: f64) -> f64 {
+    nu * 10f64.powf(2.0 * rng.next())
+}
+
+/// The kernel parameters `kp` with the Spalart-Allmaras model at `sa_scale`, if any.
+fn with_sa(mut kp: comp::CompParams, sa: Option<f64>) -> comp::CompParams {
+    if let Some(scale) = sa {
+        kp.sa = comp::SA_RANS;
+        kp.sa_scale = scale;
+        kp.sa_far = 3.0 * kp.nu / scale;
+    }
+    kp
+}
+
+/// Spec 15.6 and 15.7, force.md F-T2, turbulence.md 9.5: the element functions of
+/// `lbm/comp_level.h` on the CPU and on the GPU give the bits of `lbm_comp::level`, with every
+/// kind of body force, without and with the Spalart-Allmaras model.
 #[test]
 fn level_coupling_is_bit_identical_to_the_reference() {
     use lbm_comp::force::stored_velocity;
@@ -975,41 +1017,66 @@ fn level_coupling_is_bit_identical_to_the_reference() {
     let lat = Lattice::<f64>::new();
     let gpu = gpu_available();
     let mut rng = Rng(0x7a3d_1c55_e0f2_9b41);
+    // the numbers of the model's inputs come from their own generator: the cases without the
+    // model keep the inputs they had before the model
+    let mut rng_sa = Rng(0x3c6e_f372_fe94_f82b);
     let mut counts = [0usize; 4];
-    for (name, par, now, prev, use_grad) in level_cases() {
+    let (mut sa_cases, mut floored, mut eddy) = (0usize, 0usize, 0usize);
+    let mut cases: Vec<(LevelCase, Option<f64>)> =
+        level_cases().into_iter().map(|c| (c, None)).collect();
+    cases.extend(sa_level_cases());
+    for ((name, par, now, prev, use_grad), sa) in cases {
+        sa_cases += usize::from(sa.is_some());
         // the coarse level at level 0; the fine level of the pair at level 1: half the cell,
-        // twice the lattice viscosity, half the force (force.md 5.2)
+        // twice the lattice viscosity, half the force (force.md 5.2), twice sa_scale
         let cforce = force_step(&now, &prev, 0);
         let fforce = force_step(&now, &prev, 1);
         let lp = LevelParams {
             par,
             force: cforce,
             use_grad,
+            sa,
         };
-        let kp = kernel_params_force(&par, cforce, use_grad, Storage::Fp64);
+        let kp = with_sa(kernel_params_force(&par, cforce, use_grad, Storage::Fp64), sa);
         let mut fine_par = par;
         fine_par.base.nu = par.base.nu * 2.0;
+        let fsa = sa.map(|scale| 2.0 * scale);
         let fp = LevelParams {
             par: fine_par,
             force: fforce,
             use_grad,
+            sa: fsa,
         };
-        let fkp = kernel_params_force(&fine_par, fforce, use_grad, Storage::Fp64);
+        let fkp = with_sa(kernel_params_force(&fine_par, fforce, use_grad, Storage::Fp64), fsa);
+        // the viscosity of the coarse level in the lattice units of level 0, as nu~ is stored
+        let nu0 = par.base.nu / sa.unwrap_or(1.0);
 
         // rebuild (with the defect source) at a cell centre, theta, the level debt h
-        let states: Vec<_> = (0..1500).map(|_| random_cell(&mut rng, 0.02)).collect();
+        let mut states: Vec<_> = (0..1500).map(|_| random_cell(&mut rng, 0.02)).collect();
+        for (i, s) in states.iter_mut().enumerate() {
+            // in the lattice units of the level; every ninth cell has none
+            s.nt = if i % 9 == 0 { 0.0 } else { some_nt(&mut rng_sa, par.base.nu) };
+        }
         let xs: Vec<[f64; 3]> = states.iter().map(|_| random_centre(&mut rng)).collect();
         let kstates: Vec<_> = states.iter().map(kernel_state).collect();
+        let nts: Vec<f64> = states.iter().map(|s| s.nt).collect();
         let gpu_out = gpu.then(|| {
-            comp::level::gpu::rebuild_cells_at(0, &kp, &kstates, &xs).expect("gpu rebuild")
+            comp::level::gpu::rebuild_cells_sa(0, &kp, &kstates, &xs, &nts).expect("gpu rebuild")
         });
         for (i, s) in states.iter().enumerate() {
             let x = xs[i];
             let src = lv::defect_source(&lp, s);
             let f = lv::rebuild_cell_at(&lat, &lp, s, x, &src);
             let ksrc = comp::level::defect_source(&kp, &kstates[i]).expect("cpu source");
-            let kf =
-                comp::level::rebuild_cell_at(&kp, &kstates[i], &x, &ksrc).expect("cpu rebuild");
+            let kf = comp::level::rebuild_cell_sa(&kp, &kstates[i], &x, s.nt, &ksrc)
+                .expect("cpu rebuild");
+            if sa.is_some() && s.nt > 0.0 {
+                // the model's eddy viscosity is in the rates: the distribution differs from
+                // that of the same cell without nu~
+                let plain = comp::level::rebuild_cell_sa(&kp, &kstates[i], &x, 0.0, &ksrc)
+                    .expect("cpu rebuild");
+                eddy += usize::from(bits(&plain) != bits(&kf));
+            }
             assert_eq!(bits(&src), bits(&ksrc), "{name}: source of cell {i}");
             assert_eq!(bits(&f), bits(&kf), "{name}: rebuild of cell {i}");
             if let Some(g) = &gpu_out {
@@ -1055,21 +1122,37 @@ fn level_coupling_is_bit_identical_to_the_reference() {
             let holder = base.map(|b| b + 0.01 * rng.next());
             let high = [rng.next() > 0.0, rng.next() > 0.0, rng.next() > 0.0];
             let full = i % 11 != 0;
+            // the stored nu~ of the stencil about a mean; every fifth stencil jumps between
+            // zero and a value, so that its interpolant can fall below zero (the floor)
+            let mean = some_nt(&mut rng_sa, nu0);
+            let nt: [f64; STENCIL] = std::array::from_fn(|_| {
+                let r = rng_sa.next();
+                if i % 5 == 0 { if r > 0.0 { mean } else { 0.0 } } else { mean * (1.0 + 0.3 * r) }
+            });
+            let nt_holder = if i % 7 == 0 { -mean } else { mean * (1.0 + 0.3 * rng_sa.next()) };
             inputs.push(ProlongInput {
                 stencil: full.then_some(st),
                 high,
                 holder,
                 x: random_centre(&mut rng),
+                nt,
+                nt_holder,
             });
         }
         let kin: Vec<comp::CompProlongIn> = inputs
             .iter()
-            .map(|p| comp::CompProlongIn {
-                stencil: p.stencil.unwrap_or([[0.0; STENCIL]; PROLONG_QUANTITIES]),
-                holder: p.holder,
-                high: p.high.map(i32::from),
-                full: i32::from(p.stencil.is_some()),
-                x: p.x,
+            .map(|p| {
+                // the kernels' stencil has the stored nu~ as its sixth quantity
+                let five = p.stencil.unwrap_or([[0.0; STENCIL]; PROLONG_QUANTITIES]);
+                comp::CompProlongIn {
+                    stencil: std::array::from_fn(|k| if k < PROLONG_QUANTITIES { five[k] } else { p.nt }),
+                    holder: std::array::from_fn(|k| {
+                        if k < PROLONG_QUANTITIES { p.holder[k] } else { p.nt_holder }
+                    }),
+                    high: p.high.map(i32::from),
+                    full: i32::from(p.stencil.is_some()),
+                    x: p.x,
+                }
             })
             .collect();
         let gpu_out =
@@ -1080,6 +1163,13 @@ fn level_coupling_is_bit_identical_to_the_reference() {
             assert_eq!(bits(&r.f), bits(&k.f), "{name}: ghost {i}");
             assert_eq!(r.a.to_bits(), k.a.to_bits(), "{name}: ghost {i} A");
             assert_eq!(i32::from(r.from_stencil), k.from_stencil, "{name}: ghost {i} source");
+            assert_eq!(r.nt.to_bits(), k.nt.to_bits(), "{name}: ghost {i} nu~");
+            if sa.is_some() {
+                assert!(r.nt >= 0.0, "{name}: ghost {i} nu~ {}", r.nt);
+                floored += usize::from(r.nt == 0.0);
+            } else {
+                assert_eq!(r.nt.to_bits(), 0, "{name}: ghost {i} has nu~ without the model");
+            }
             if let Some(g) = &gpu_out {
                 assert_eq!(g[i], k, "{name}: GPU ghost {i}");
             }
@@ -1099,6 +1189,7 @@ fn level_coupling_is_bit_identical_to_the_reference() {
                 a: [0.0; OCTANTS],
                 fluid: [true; OCTANTS],
                 x: random_centre(&mut rng),
+                nt: std::array::from_fn(|_| some_nt(&mut rng_sa, nu0)),
             };
             for k in 0..OCTANTS {
                 let s = random_cell(&mut rng, 0.01);
@@ -1135,6 +1226,7 @@ fn level_coupling_is_bit_identical_to_the_reference() {
                 n_child: *n_child,
                 reserved: 0,
                 x: ch.x,
+                nt: ch.nt,
             })
             .collect();
         let gpu_out = gpu
@@ -1150,6 +1242,8 @@ fn level_coupling_is_bit_identical_to_the_reference() {
                     assert_eq!((r.e, r.r), (k.e, k.r), "{name}: covered cell {i} E");
                     assert_eq!(r.a.to_bits(), k.a.to_bits(), "{name}: covered cell {i} A");
                     assert_eq!(r.theta.to_bits(), k.theta.to_bits(), "{name}: covered {i} theta");
+                    assert_eq!(r.nt.to_bits(), k.nt.to_bits(), "{name}: covered {i} nu~");
+                    assert_eq!(r.nt > 0.0, sa.is_some(), "{name}: covered {i} nu~ {}", r.nt);
                 }
             }
             if let Some(g) = &gpu_out {
@@ -1193,11 +1287,14 @@ fn level_coupling_is_bit_identical_to_the_reference() {
     }
     println!(
         "level coupling, Rust = CPU{}: {} rebuilds and theta selections, {} ghosts, {} covered \
-         cells, {} flux corrections, bit for bit",
+         cells, {} flux corrections, bit for bit; {sa_cases} of the cases with the \
+         Spalart-Allmaras model ({eddy} rebuilds changed by its eddy viscosity, {floored} ghosts \
+         with nu~ at the floor)",
         if gpu { " = GPU" } else { "" },
         counts[0],
         counts[1],
         counts[2],
         counts[3]
     );
+    assert!(sa_cases >= 3 && eddy > 1000 && floored > 10, "the model's cases did not act");
 }

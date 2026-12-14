@@ -14,6 +14,12 @@
 //! * [`Exchange::Reflux`]: F and the face fluxes of the fine level, owner to RFX;
 //! * [`Exchange::Children`]: F, E, A and r of the finer level, owner to CKID.
 //!
+//! With the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.8) M has an eighth row, `nu~`
+//! before the step, which is all a pass reads of another patch's `nu~`; the covered cells take
+//! the mean of their children's `nu~`, so [`Exchange::Children`] carries that row too
+//! ([`rows_of`]), and so do the move sources of a regrid ([`move_rows`]) and a patch that
+//! changes its owner ([`recut_rows_of`], with its wall distance).
+//!
 //! With the AA layout (14.16) every exchange moves rows of the one buffer `F0`, and a step at
 //! parity 0 has no [`Exchange::Push`]: its collision writes only the device's own cells.
 //!
@@ -529,16 +535,19 @@ fn kind(x: Exchange) -> usize {
 }
 
 /// The rows of exchange `x` when its level holds its state in `F[parity]` (14.14); with the
-/// AA layout (`aa`) the same rows of `F0`, which holds every parity (14.16).
-pub fn rows_of(x: Exchange, parity: u8, aa: bool) -> Vec<CompRows> {
+/// AA layout (`aa`) the same rows of `F0`, which holds every parity (14.16). With the
+/// Spalart-Allmaras model (`sa`) the children also bring their `nu~` (turbulence.md 9.5: the
+/// covered cell's mean); the other passes read `nu~` of the step in M.
+pub fn rows_of(x: Exchange, parity: u8, aa: bool, sa: bool) -> Vec<CompRows> {
     if aa {
-        return rows_of(x, 0, false).into_iter().map(|r| if let CompRows::F(_) = r { CompRows::F(0) } else { r }).collect();
+        return rows_of(x, 0, false, sa).into_iter().map(|r| if let CompRows::F(_) = r { CompRows::F(0) } else { r }).collect();
     }
     match x {
         Exchange::Macro(_) => vec![CompRows::M],
         Exchange::Push(_) | Exchange::Post(_) => vec![CompRows::F(1 - parity)],
         Exchange::Faces(_) => vec![CompRows::Flux],
         Exchange::Reflux(_) => vec![CompRows::F(parity), CompRows::Flux],
+        Exchange::Children(_) if sa => vec![CompRows::F(parity), CompRows::State, CompRows::Nt],
         Exchange::Children(_) => vec![CompRows::F(parity), CompRows::State],
     }
 }
@@ -546,6 +555,16 @@ pub fn rows_of(x: Exchange, parity: u8, aa: bool) -> Vec<CompRows> {
 /// The rows a move reads in the old slots of its sources (14.14, regrid step 3): F0, M, E, A
 /// and r.
 pub const MOVE_ROWS: [CompRows; 3] = [CompRows::F(0), CompRows::M, CompRows::State];
+
+/// [`MOVE_ROWS`], and with the Spalart-Allmaras model (`sa`) `nu~`: a merged cell takes the
+/// mean of its old children's (a new child reads its parent's neighbourhood in M).
+pub fn move_rows(sa: bool) -> Vec<CompRows> {
+    let mut rows = MOVE_ROWS.to_vec();
+    if sa {
+        rows.push(CompRows::Nt);
+    }
+    rows
+}
 
 /// The exchange lists of one tree (made after every derive): per level and exchange, the
 /// non-empty lists between pairs of devices.
@@ -584,6 +603,11 @@ fn check_devices(devs: &[&mut dyn CompStepDevice], who: &str) -> Result<(), Kern
         }
         if dev.aa() != first.aa() {
             return Err(KernelError::invalid(format!("{who}: device {d} has another F layout")));
+        }
+        if dev.state().sa() != first.state().sa() {
+            return Err(KernelError::invalid(format!(
+                "{who}: device {d} differs from device 0 in the Spalart-Allmaras model"
+            )));
         }
     }
     Ok(())
@@ -665,7 +689,7 @@ pub fn exchange(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, x: Exch
     for (i, d) in devs.iter_mut().enumerate() {
         timed(|| d.sync(), |t, s| *StepTimes::at(&mut t.sync, i) += s)?;
     }
-    let rows = rows_of(x, parity, aa);
+    let rows = rows_of(x, parity, aa, devs[0].state().sa());
     let merge_into = if aa { 0 } else { 1 - parity };
     for k in list {
         let (from, to_i) = (k.from as usize, k.to as usize);
@@ -788,10 +812,19 @@ pub fn plan_lane(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lane: 
     if nl < 2 || max_moved == 0 || !dev.aa() {
         return Ok(());
     }
+    // with the Spalart-Allmaras model nu~ and the wall distance move with the patches
+    // (turbulence.md 9.6): the buffer is made for the rows of the run
+    let rows = crate::transit::TransitRows { sa: dev.state().sa() };
+    if lane.exec.rows() != rows {
+        return Err(KernelError::invalid(format!(
+            "{who}: the buffer carries the rows {:?}, the home steps with {rows:?}",
+            lane.exec.rows()
+        )));
+    }
     let l = nl - 1;
     let mut inp = dev.transit_inputs(l)?;
     // side rows are host memory beside rows in host memory (14.50)
-    let side_bytes = if dev.rows_access(&crate::transit::DOWN_ROWS)?.in_host() { side_bytes } else { 0 };
+    let side_bytes = if dev.rows_access(rows.down_rows())?.in_host() { side_bytes } else { 0 };
     // the slots of the home in the exchanges inside a window
     let me = lane.home as u32;
     let mut barred = Vec::new();
@@ -813,7 +846,7 @@ pub fn plan_lane(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lane: 
     }
     // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
     if plan.side_rows() > 0 {
-        match crate::transit::SideRows::new(plan.side_kept, plan.side_held) {
+        match crate::transit::SideRows::new(plan.rows, plan.side_kept, plan.side_held) {
             Ok(side) => lane.side = Some(side),
             Err(_) => {
                 // the host does not give the memory: the plan the free slots alone allow
@@ -884,7 +917,7 @@ fn window_begin(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize) -> Res
     h.since = Instant::now();
     // the roles first: without them (a prepare since the plan) nothing may start
     dev.window(true)?;
-    let access = dev.rows_access(&crate::transit::DOWN_ROWS)?.with_side(h.side)?;
+    let access = dev.rows_access(h.plan.rows.down_rows())?.with_side(h.side)?;
     // SAFETY: the fields of this device, whose passes are done (rows_access waited); no other
     // thread uses them now, and the plan is of their patch list (a prepare drops the roles).
     timed(
@@ -904,7 +937,7 @@ fn window_end(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize) -> Resul
     let who = "comp_devices::step_transit";
     // the home's own passes of the window are queued: they are done when the rows are asked
     // for, which the time of the open window counts
-    let access = dev.rows_access(&crate::transit::DOWN_ROWS)?.with_side(h.side)?;
+    let access = dev.rows_access(h.plan.rows.down_rows())?.with_side(h.side)?;
     if let Ok(mut t) = TIMES.lock() {
         t.transit.open += h.since.elapsed().as_secs_f64();
     }
@@ -1165,7 +1198,7 @@ fn exchange_thread(dev: &mut dyn CompStepDevice, links: &CompLinks, x: Exchange,
         return Ok(());
     }
     timed(|| dev.sync(), |t, s| *StepTimes::at(&mut t.sync, me) += s)?;
-    let rows = rows_of(x, parity, aa);
+    let rows = rows_of(x, parity, aa, dev.state().sa());
     for k in list.iter().filter(|k| k.from == me32) {
         let packed = timed(|| dev.gather(&rows, &k.send), |t, s| *StepTimes::at(&mut t.gather, me) += s)?;
         if let Ok(mut t) = TIMES.lock() {
@@ -1373,6 +1406,7 @@ fn macro_levels(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, align: 
 /// source from its owner to every device that needs it. `n_patches` is the old patch count.
 pub fn move_sources(devs: &mut [&mut dyn CompStepDevice], n_patches: u64) -> Result<u64, KernelError> {
     let nd = devs.len();
+    let row_list = move_rows(devs.first().is_some_and(|d| d.state().sa()));
     let mut rows = 0u64;
     for from in 0..nd {
         for to in 0..nd {
@@ -1392,8 +1426,8 @@ pub fn move_sources(devs: &mut [&mut dyn CompStepDevice], n_patches: u64) -> Res
             if send.is_empty() {
                 continue;
             }
-            let packed = devs[from].gather(&MOVE_ROWS, &send)?;
-            devs[to].scatter(&MOVE_ROWS, &recv, &packed)?;
+            let packed = devs[from].gather(&row_list, &send)?;
+            devs[to].scatter(&row_list, &recv, &packed)?;
             rows += send.len() as u64;
         }
     }
@@ -1405,6 +1439,15 @@ pub fn move_sources(devs: &mut [&mut dyn CompStepDevice], n_patches: u64) -> Res
 /// (F in the one buffer, M, E, A, r) and the cell flags.
 pub const RECUT_ROWS: [CompRows; 4] = [CompRows::F(0), CompRows::M, CompRows::State, CompRows::Flags];
 
+/// [`RECUT_ROWS`], and with the Spalart-Allmaras model (`sa`) `nu~` and the wall distance.
+pub fn recut_rows_of(sa: bool) -> Vec<CompRows> {
+    let mut rows = RECUT_ROWS.to_vec();
+    if sa {
+        rows.extend([CompRows::Nt, CompRows::Dist]);
+    }
+    rows
+}
+
 /// Step 3 of a recut (8.7), after `prepare_recut` on every device (the placements hold the new
 /// cuts and the old ones): every patch whose owner changes goes from its old owner to its new
 /// one, `piece` patches at a time, so that no buffer holds more than a piece. `n_patches` is
@@ -1412,6 +1455,7 @@ pub const RECUT_ROWS: [CompRows; 4] = [CompRows::F(0), CompRows::M, CompRows::St
 pub fn recut_rows(devs: &mut [&mut dyn CompStepDevice], n_patches: u64, piece: usize) -> Result<u64, KernelError> {
     let nd = devs.len();
     let piece = piece.max(1);
+    let recut = recut_rows_of(devs.first().is_some_and(|d| d.state().sa()));
     let mut rows = 0u64;
     for from in 0..nd {
         for to in 0..nd {
@@ -1429,8 +1473,8 @@ pub fn recut_rows(devs: &mut [&mut dyn CompStepDevice], n_patches: u64, piece: u
                 )));
             }
             for (s, r) in send.chunks(piece).zip(recv.chunks(piece)) {
-                let packed = devs[from].gather(&RECUT_ROWS, s)?;
-                devs[to].scatter(&RECUT_ROWS, r, &packed)?;
+                let packed = devs[from].gather(&recut, s)?;
+                devs[to].scatter(&recut, r, &packed)?;
             }
             rows += send.len() as u64;
         }
@@ -1445,14 +1489,22 @@ mod tests {
 
     #[test]
     fn rows_follow_the_parity() {
-        assert_eq!(rows_of(Exchange::Push(1), 0, false), vec![CompRows::F(1)]);
-        assert_eq!(rows_of(Exchange::Post(1), 1, false), vec![CompRows::F(0)]);
-        assert_eq!(rows_of(Exchange::Reflux(2), 1, false), vec![CompRows::F(1), CompRows::Flux]);
-        assert_eq!(rows_of(Exchange::Children(1), 0, false), vec![CompRows::F(0), CompRows::State]);
+        assert_eq!(rows_of(Exchange::Push(1), 0, false, false), vec![CompRows::F(1)]);
+        assert_eq!(rows_of(Exchange::Post(1), 1, false, false), vec![CompRows::F(0)]);
+        assert_eq!(rows_of(Exchange::Reflux(2), 1, false, false), vec![CompRows::F(1), CompRows::Flux]);
+        assert_eq!(rows_of(Exchange::Children(1), 0, false, false), vec![CompRows::F(0), CompRows::State]);
         // the AA layout: every parity in F0
-        assert_eq!(rows_of(Exchange::Push(1), 0, true), vec![CompRows::F(0)]);
-        assert_eq!(rows_of(Exchange::Reflux(2), 1, true), vec![CompRows::F(0), CompRows::Flux]);
-        assert_eq!(rows_of(Exchange::Macro(0), 1, true), vec![CompRows::M]);
+        assert_eq!(rows_of(Exchange::Push(1), 0, true, false), vec![CompRows::F(0)]);
+        assert_eq!(rows_of(Exchange::Reflux(2), 1, true, false), vec![CompRows::F(0), CompRows::Flux]);
+        assert_eq!(rows_of(Exchange::Macro(0), 1, true, false), vec![CompRows::M]);
+        // the Spalart-Allmaras model: only the children bring a row more
+        for x in [Exchange::Macro(1), Exchange::Push(1), Exchange::Post(1), Exchange::Faces(1), Exchange::Reflux(1)] {
+            assert_eq!(rows_of(x, 1, false, true), rows_of(x, 1, false, false));
+        }
+        assert_eq!(rows_of(Exchange::Children(1), 1, true, true), vec![CompRows::F(0), CompRows::State, CompRows::Nt]);
+        assert_eq!(move_rows(false), MOVE_ROWS.to_vec());
+        assert_eq!(move_rows(true).last(), Some(&CompRows::Nt));
+        assert_eq!(recut_rows_of(true)[4..], [CompRows::Nt, CompRows::Dist]);
         assert_eq!(Exchange::Faces(0).mask(), NEED_HALO);
     }
 }

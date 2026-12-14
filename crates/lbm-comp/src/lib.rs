@@ -31,6 +31,7 @@ pub mod level;
 pub mod linear;
 pub mod params;
 pub mod riemann;
+pub mod sa;
 pub mod sim;
 pub mod thermo;
 

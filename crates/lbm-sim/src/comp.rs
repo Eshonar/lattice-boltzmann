@@ -202,6 +202,10 @@ pub fn kernel_params(par: &RefParams, storage: Storage) -> Result<comp::CompPara
         flags,
         storage: 0,
         frac: 0,
+        sa_scale: 1.0,
+        sa_far: 0.0,
+        sa: 0,
+        reserved: 0,
     }
     .with_storage(storage))
 }
@@ -935,7 +939,11 @@ impl CompRun {
                 mach[i] = s2.sqrt() / (u.gamma * theta / 3.0).sqrt();
             }
         }
-        let wanted = wanted_of(fields);
+        // (the single-level run has no Spalart-Allmaras model, turbulence.md 9.8: no nu~)
+        let wanted = Wanted {
+            nu_tilde: false,
+            ..wanted_of(fields)
+        };
         let derived = match &config.compressible {
             Some(comp_config) if wanted.any() => {
                 let par = reference_params(config, comp_config, &u);
@@ -1304,6 +1312,7 @@ impl Outputs {
             Field::EddyViscosity => scalar(&d.eddy_viscosity),
             Field::Sensor => scalar(&d.sensor),
             Field::Schlieren => scalar(&d.schlieren),
+            Field::NuTilde => scalar(&d.nu_tilde),
             _ => None,
         }
     }
@@ -1419,6 +1428,7 @@ fn wanted_of(fields: &[Field]) -> Wanted {
         eddy_viscosity: fields.contains(&Field::EddyViscosity),
         sensor: fields.contains(&Field::Sensor),
         schlieren: fields.contains(&Field::Schlieren),
+        nu_tilde: fields.contains(&Field::NuTilde),
     }
 }
 

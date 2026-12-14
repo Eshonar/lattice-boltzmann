@@ -304,6 +304,18 @@ impl Config {
     pub fn compressible_units(&self) -> Option<CompUnits> {
         self.compressible.as_ref().map(|c| CompUnits::new(self, c))
     }
+
+    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+    /// Field bytes per cell of the compressible step of this case on the pool:
+    /// [`POOL_BYTES_PER_CELL`], and [`POOL_SA_BYTES_PER_CELL`] with the Spalart-Allmaras
+    /// model.
+    pub fn pool_bytes_per_cell(&self) -> u64 {
+        match self.turbulence.model {
+            TurbulenceModel::Subgrid => POOL_BYTES_PER_CELL,
+            TurbulenceModel::Sa => POOL_BYTES_PER_CELL + POOL_SA_BYTES_PER_CELL,
+        }
+    }
+    // ==================== turbulence: end
 }
 
 /// The checks of a case with `[compressible]`: the table's values, and what the
@@ -320,6 +332,32 @@ pub(super) fn issues(config: &Config) -> Vec<KeyIssue> {
         })
     };
     let positive = |v: f64| v.is_finite() && v > 0.0;
+    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+    if config.turbulence.model == TurbulenceModel::Sa {
+        if config.max_level() == 0 {
+            add(
+                "turbulence.model",
+                "\"sa\" runs on the grid with refinement: the case needs amr.max_level of 1 or more (docs/spec/turbulence.md 9.8)"
+                    .to_string(),
+            );
+        }
+        if let Some(g) = config.geometry.iter().find(|g| g.surface != SurfaceModel::WallModel) {
+            add(
+                "turbulence.model",
+                format!(
+                    "\"sa\" needs surface = \"wall_model\" on every body, `{}` has another (docs/spec/turbulence.md 4)",
+                    g.file
+                ),
+            );
+        }
+        if comp.energy != EnergyVariable::Total {
+            add(
+                "turbulence.model",
+                "\"sa\" needs compressible.energy = \"total\" (docs/spec/turbulence.md 8)".to_string(),
+            );
+        }
+    }
+    // ==================== turbulence: end
     if !(comp.gamma.is_finite() && comp.gamma > 1.0) {
         add(
             "compressible.gamma",
@@ -501,7 +539,7 @@ pub(super) fn issues(config: &Config) -> Vec<KeyIssue> {
     }
     // ==================== light grid: end
     if config.max_level() > 0 {
-        if config.cell_limit(POOL_BYTES_PER_CELL).is_none() {
+        if config.cell_limit(config.pool_bytes_per_cell()).is_none() {
             add(
                 "amr.max_cells",
                 "the compressible run with refinement needs amr.max_cells or amr.memory_gb: the flow indicator's threshold fills the cell budget (spec 18.5)"
@@ -522,9 +560,14 @@ pub(super) fn issues(config: &Config) -> Vec<KeyIssue> {
     issues
 }
 
-/// Field bytes per cell of the compressible step on the pool, AA (spec 18.5): F 216, M 56,
-/// A 8, E 8, r 4, face fluxes 24, flags 1, masks 1.
-pub const POOL_BYTES_PER_CELL: u64 = 318;
+/// Field bytes per cell of the compressible step on the pool, AA (spec 18.5): F 216, M 64
+/// (eight values since the Spalart-Allmaras model, `docs/spec/turbulence.md` 9.1, with the
+/// model on or off), A 8, E 8, r 4, face fluxes 24, flags 1, masks 1.
+pub const POOL_BYTES_PER_CELL: u64 = 326;
+
+/// Field bytes per cell the Spalart-Allmaras model adds (`docs/spec/turbulence.md` 9.1): `nu~`
+/// 8 and the wall distance 4.
+pub const POOL_SA_BYTES_PER_CELL: u64 = 12;
 
 /// Advice about a compressible case: what the compressible run leaves out, and values
 /// that are valid but unusual. Nothing here stops a run.

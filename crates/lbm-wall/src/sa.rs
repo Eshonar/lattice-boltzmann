@@ -1,0 +1,347 @@
+//! Spalart-Allmaras one-equation model of the boundary layer and the shielding function of
+//! DDES (`docs/spec/turbulence.md` 2, 3, 5): the functions of one node, with `+ - * /`, `sqrt`
+//! and the deterministic `exp` and `ln` of [`crate::detmath`] only, every operation in a fixed
+//! order, so that the kernels can give the same bits (spec 9).
+//!
+//! The model is SA without the `f_t2` term, with the limiter of the modified vorticity of
+//! Allmaras, Johnson and Spalart (2012). All values are in lattice units of the node's level.
+
+use crate::detmath::{det_exp, det_ln};
+
+// The viscous damping `f_v1`, its constant, the eddy viscosity and the floor at zero are
+// lbm-comp's: its level coupling needs them too (spec 9.5).
+pub use lbm_comp::sa::{C_V1, eddy_viscosity, f_v1, floor0};
+
+/// Production constant.
+pub const C_B1: f64 = 0.1355;
+/// Turbulent Prandtl number of the model's diffusion.
+pub const SIGMA: f64 = 2.0 / 3.0;
+/// Constant of the gradient-squared term.
+pub const C_B2: f64 = 0.622;
+/// von Karman constant.
+pub const KAPPA: f64 = 0.41;
+/// Constants of the destruction function `f_w`.
+pub const C_W2: f64 = 0.3;
+/// `c_w3^6` (`c_w3 = 2`).
+pub const C_W3_6: f64 = 64.0;
+/// Constants of the limiter of the modified vorticity.
+pub const C_2: f64 = 0.7;
+/// See [`C_2`].
+pub const C_3: f64 = 0.9;
+/// Grid length constant of DES.
+pub const C_DES: f64 = 0.65;
+/// `f_w` in the equilibrium of the model's LES mode (low-Reynolds correction `psi`).
+pub const F_W_STAR: f64 = 0.424;
+
+/// Destruction constant `c_w1 = c_b1 / kappa^2 + (1 + c_b2) / sigma`.
+pub fn c_w1() -> f64 {
+    C_B1 / (KAPPA * KAPPA) + (1.0 + C_B2) / SIGMA
+}
+
+/// `f_v2 = 1 - chi / (1 + chi f_v1)`.
+pub fn f_v2(chi: f64) -> f64 {
+    1.0 - chi / (1.0 + chi * f_v1(chi))
+}
+
+/// Modified vorticity `S~ = Omega + nu~ f_v2 / (kappa^2 d^2)`, limited as in the 2012 paper
+/// (never negative; at least `0.1 Omega`).
+pub fn s_tilde(omega: f64, nu_tilde: f64, nu: f64, d: f64) -> f64 {
+    let sbar = nu_tilde * f_v2(nu_tilde / nu) / (KAPPA * KAPPA * d * d);
+    if sbar >= -C_2 * omega {
+        omega + sbar
+    } else {
+        omega + omega * (C_2 * C_2 * omega + C_3 * sbar) / ((C_3 - 2.0 * C_2) * omega - sbar)
+    }
+}
+
+/// Destruction function `f_w = g [(1 + c_w3^6) / (g^6 + c_w3^6)]^(1/6)` with
+/// `g = r + c_w2 (r^6 - r)`, `r = min(nu~ / (S~ kappa^2 d^2), 10)` (`r = 10` where `S~ = 0`).
+pub fn f_w(nu_tilde: f64, s_tilde: f64, d: f64) -> f64 {
+    let mut r = 10.0;
+    if s_tilde > 0.0 {
+        let q = nu_tilde / (s_tilde * (KAPPA * KAPPA * d * d));
+        if q < 10.0 {
+            r = q;
+        }
+    }
+    let r2 = r * r;
+    let g = r + C_W2 * (r2 * r2 * r2 - r);
+    let g2 = g * g;
+    let h = (1.0 + C_W3_6) / (g2 * g2 * g2 + C_W3_6);
+    g * det_exp(det_ln(h) / 6.0)
+}
+
+/// Shielding function of DDES, `f_d = 1 - tanh((8 r_d)^3)` with
+/// `r_d = (nu_t + nu) / (sqrt(U_ij U_ij) kappa^2 d^2)`: 0 inside an attached layer, 1 outside.
+/// `grad_norm` is `sqrt(U_ij U_ij)`. Computed as `2 E / (1 + E)`, `E = exp(-2 (8 r_d)^3)`.
+pub fn f_d(nu_t: f64, nu: f64, grad_norm: f64, d: f64) -> f64 {
+    shield(nu_t, nu, grad_norm, d, 8.0)
+}
+
+/// Shielding function with the strength `c` in place of 8, `1 - tanh((c r_d)^3)`.
+pub fn shield(nu_t: f64, nu: f64, grad_norm: f64, d: f64, c: f64) -> f64 {
+    let g = if grad_norm > 1e-10 { grad_norm } else { 1e-10 };
+    let rd = (nu_t + nu) / (g * (KAPPA * KAPPA * d * d));
+    let a = c * rd;
+    let e = det_exp(-2.0 * (a * a * a));
+    2.0 * e / (1.0 + e)
+}
+
+/// Strength of the shielding where the flow runs along the wall (Wagner, Anderson, Wang,
+/// Vatsa, AIAA SciTech 2026: 50 in place of 8; spec 3.2).
+pub const C_SHIELD_ALIGNED: f64 = 50.0;
+/// Cosine of 5 degrees: up to this angle between the velocity and the wall the shielding
+/// has its whole strength.
+pub const COS_ALIGNED: f64 = 0.996_194_698_091_745_5;
+/// Cosine of 30 degrees: from this angle on there is no shielding.
+pub const COS_DETACHED: f64 = 0.866_025_403_784_438_6;
+
+/// `cos(pi t)` for `t` in [0, 1], from the series (the same digits on every machine).
+fn cos_pi(t: f64) -> f64 {
+    let half = |t: f64| {
+        let x = std::f64::consts::PI * t;
+        let x2 = x * x;
+        let mut c = 1.0;
+        // Horner in x^2 from the term x^22 / 22! down
+        for k in (1..=11).rev() {
+            c = 1.0 - c * x2 / f64::from((2 * k - 1) * (2 * k));
+        }
+        c
+    };
+    if t <= 0.5 { half(t) } else { -half(1.0 - t) }
+}
+
+/// Factor `beta` on the strength of the shielding by the direction of the flow: 1 where the
+/// velocity `u` (in the frame of the wall) is within 5 degrees of the plane of the wall
+/// (`n` is along the gradient of the wall distance), 0 beyond 30 degrees,
+/// `(1 + sin(zeta)) / 2` between with `zeta` linear in the cosine of the angle. Without a
+/// direction (`u = 0`) it is 1.
+pub fn flow_alignment(u: [f64; 3], n: [f64; 3]) -> f64 {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (uu, nn, un) = (dot(u, u), dot(n, n), dot(u, n));
+    if uu <= 0.0 || nn <= 0.0 {
+        return 1.0;
+    }
+    let cos = (1.0 - un * un / (uu * nn)).max(0.0).sqrt();
+    if cos >= COS_ALIGNED {
+        1.0
+    } else if cos <= COS_DETACHED {
+        0.0
+    } else {
+        // sin(pi (1/2 - t)) = cos(pi t)
+        0.5 * (1.0 + cos_pi((cos - COS_ALIGNED) / (COS_DETACHED - COS_ALIGNED)))
+    }
+}
+
+/// Low-Reynolds correction of the grid length of DDES,
+/// `psi^2 = min(100, (1 - c_b1 f_v2 / (c_w1 kappa^2 f_w*)) / f_v1)` (no `f_t2`).
+pub fn psi(chi: f64) -> f64 {
+    let v = (1.0 - C_B1 * f_v2(chi) / (c_w1() * (KAPPA * KAPPA) * F_W_STAR)) / f_v1(chi);
+    // `v` is +inf at chi = 0
+    if v < 100.0 { v.sqrt() } else { 10.0 }
+}
+
+/// Length of the model in DDES, `d~ = d - f_d max(0, d - C_DES psi delta)`; `delta` is the
+/// cell edge.
+pub fn ddes_length(d: f64, f_d: f64, chi: f64, delta: f64) -> f64 {
+    d - f_d * floor0(d - C_DES * psi(chi) * delta)
+}
+
+/// Diffusion of the model at a node with the six neighbour values `nb`,
+/// `(1/sigma) sum_j [nu + (1 - c_b2) x / 2 + (1 + c_b2) nb_j / 2] (nb_j - x)` (spec 5.2).
+pub fn diffusion(nu: f64, x: f64, nb: &[f64; 6]) -> f64 {
+    let mut sum = 0.0;
+    for &v in nb {
+        sum += (nu + 0.5 * (1.0 - C_B2) * x + 0.5 * (1.0 + C_B2) * v) * (v - x);
+    }
+    sum / SIGMA
+}
+
+/// One step of a node (spec 5.3): `x` is `nu~` at the node before the step, `advected` its
+/// value at the departure point, `nb` the six neighbour values, `omega` the vorticity
+/// magnitude and `d` the length of the model (the wall distance, or `d~`).
+pub fn step(nu: f64, x: f64, advected: f64, nb: &[f64; 6], omega: f64, d: f64) -> f64 {
+    let st = s_tilde(omega, x, nu, d);
+    let production = C_B1 * st * x;
+    let rate = c_w1() * f_w(x, st, d) * x / (d * d);
+    floor0((advected + diffusion(nu, x, nb) + production) / (1.0 + rate))
+}
+
+/// `nu~` at the wall distance `y` on the curve `k y + c y^2` that has the wall law's slope
+/// `k = kappa u_tau` at the wall and the value `x0` at the distance `y0` (spec 4): what a
+/// node that sees the wall reads at a point of its stencil that is not a full cell. Behind
+/// the wall (`y < 0`) the curve goes on. The quadratic part is the node's difference from
+/// the wall law, brought to zero at the wall: beyond the node's own distance, and beyond its
+/// mirror point behind the wall, the difference is carried as it is (`|y / y0| <= 1` in the
+/// quadratic part, which every point of the stencil at a plane wall keeps anyway). Without
+/// that bound a node whose `y0` is small reads its own difference back many times larger.
+pub fn wall_curve(k: f64, y: f64, y0: f64, x0: f64) -> f64 {
+    if y0 <= 0.0 {
+        return k * y;
+    }
+    let mut q = y / y0;
+    if q > 1.0 {
+        q = 1.0;
+    }
+    if q < -1.0 {
+        q = -1.0;
+    }
+    k * y + (x0 - k * y0) * q * q
+}
+
+/// Weights of the cubic interpolation of an axis at the departure coordinate `d` (cells,
+/// relative to the node): the first of the four nodes as an offset from the node (`-2` or
+/// `-1`), and the weights (`docs/spec/compressible.md` 6.2).
+pub fn cubic_weights(d: f64) -> (i32, [f64; 4]) {
+    let mut i0 = d.floor();
+    let mut t = d - i0;
+    if i0 < -1.0 {
+        i0 = -1.0;
+        t = 0.0;
+    } else if i0 > 0.0 {
+        i0 = 0.0;
+        t = 1.0;
+    }
+    let w = [
+        -t * (t - 1.0) * (t - 2.0) / 6.0,
+        (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0,
+        -(t + 1.0) * t * (t - 2.0) / 2.0,
+        (t + 1.0) * t * (t - 1.0) / 6.0,
+    ];
+    (i0 as i32 - 1, w)
+}
+
+/// Weights of the quadratic interpolation of an axis on the offsets `-1, 0, 1` at the
+/// departure coordinate `d` (`|d| <= 1`), spec 5.1.
+pub fn quadratic_weights(d: f64) -> [f64; 3] {
+    [
+        d * (d - 1.0) / 2.0,
+        (1.0 - d) * (1.0 + d),
+        d * (d + 1.0) / 2.0,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shielding_weakens_with_the_angle_of_the_flow_to_the_wall() {
+        let n = [0.0, 0.0, 1.0];
+        let at = |deg: f64| {
+            let a = deg.to_radians();
+            flow_alignment([a.cos(), 0.0, a.sin()], n)
+        };
+        assert_eq!(at(0.0), 1.0);
+        assert_eq!(at(4.9), 1.0);
+        assert_eq!(at(-4.9), 1.0);
+        assert_eq!(at(30.1), 0.0);
+        assert_eq!(at(90.0), 0.0);
+        assert_eq!(flow_alignment([0.0; 3], n), 1.0);
+        // between: the published curve, falling with the angle
+        let mut last = 1.0;
+        for deg in [6.0, 10.0, 15.0, 20.0, 25.0, 29.0] {
+            let a: f64 = deg;
+            let t = (a.to_radians().cos() - COS_ALIGNED) / (COS_DETACHED - COS_ALIGNED);
+            let want = 0.5 * ((std::f64::consts::PI * (0.5 - t)).sin() + 1.0);
+            let got = at(deg);
+            assert!((got - want).abs() < 1e-12, "{deg}: {got} {want}");
+            assert!(got < last);
+            last = got;
+        }
+        // the strength 8 is the published function
+        assert_eq!(
+            shield(3e-3, 1e-5, 0.02, 4.0, 8.0),
+            f_d(3e-3, 1e-5, 0.02, 4.0)
+        );
+        // 50 keeps a layer the 8 lets go: r_d = 0.05
+        let (nu_t, g, d) = (0.05 * KAPPA * KAPPA * 16.0 * 0.02 - 1e-5, 0.02, 4.0);
+        assert!(f_d(nu_t, 1e-5, g, d) > 0.9);
+        assert!(shield(nu_t, 1e-5, g, d, C_SHIELD_ALIGNED) < 1e-6);
+    }
+
+    #[test]
+    fn functions_at_their_limits() {
+        // r = 1: g = 1, f_w = 1
+        let (nt, d) = (0.01, 2.0);
+        let st = nt / (KAPPA * KAPPA * d * d);
+        assert!((f_w(nt, st, d) - 1.0).abs() < 1e-14);
+        // r = 10 where S~ = 0, and the largest f_w
+        let top = f_w(nt, 0.0, d);
+        assert!(
+            (top - (1.0f64 + 64.0).powf(1.0 / 6.0)).abs() < 1e-5,
+            "{top}"
+        );
+        // damping
+        assert_eq!(f_v1(0.0), 0.0);
+        assert!((f_v1(1e4) - 1.0).abs() < 1e-9);
+        assert_eq!(f_v2(0.0), 1.0);
+        assert!(f_v2(18.4).abs() < 2e-3);
+        // shielding: r_d = 1 in the log layer, 0 far from the wall
+        let (ut, y, nu) = (0.004, 5.0, 2e-5);
+        let nut = KAPPA * ut * y;
+        assert!(f_d(nut, 0.0, ut / (KAPPA * y), y) < 1e-200);
+        assert!((f_d(nu, nu, 0.01, 1e4) - 1.0).abs() < 1e-12);
+        // low-Reynolds correction: 1 at large chi, capped at 10
+        assert!((psi(1e4) - 1.0).abs() < 1e-3);
+        assert_eq!(psi(0.0), 10.0);
+        assert_eq!(ddes_length(5.0, 0.0, 100.0, 1.0), 5.0);
+        assert!((ddes_length(5.0, 1.0, 1e6, 1.0) - C_DES).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_log_layer_is_a_steady_solution() {
+        // nu~ = kappa u_tau y with Omega = u_tau / (kappa y) (above the viscous layer):
+        // production - destruction + diffusion = 0, to the size of the terms that f_v1 and
+        // f_v2 still leave at chi = 400 and of the sum's rounding
+        let (ut, nu) = (0.004, 1e-9);
+        let y = 12.0;
+        let v = |yy: f64| KAPPA * ut * yy;
+        let x = v(y);
+        let omega = ut / (KAPPA * y);
+        let st = s_tilde(omega, x, nu, y);
+        assert!((st / omega - 1.0).abs() < 1e-6);
+        let production = C_B1 * st * x;
+        let destruction = c_w1() * f_w(x, st, y) * (x / y) * (x / y);
+        // the field varies along one axis only
+        let nb = [v(y - 1.0), v(y + 1.0), x, x, x, x];
+        let diff = diffusion(nu, x, &nb);
+        let scale = C_B1 * ut * ut;
+        assert!(
+            ((production - destruction + diff) / scale).abs() < 1e-5,
+            "{production} {destruction} {diff}"
+        );
+        // and one step leaves it where it is
+        let next = step(nu, x, x, &nb, omega, y);
+        assert!((next / x - 1.0).abs() < 1e-7, "{next} {x}");
+    }
+
+    #[test]
+    fn the_les_mode_is_a_smagorinsky_model() {
+        // production = destruction with the grid length: nu~ = c_b1 / (c_w1 f_w*) S d~^2
+        // (0.0417 S for d~ = 0.65), and f_w there is f_w* = 0.424
+        let (nu, s, dt) = (1e-9, 0.02, C_DES);
+        let x = C_B1 / (c_w1() * F_W_STAR) * s * dt * dt;
+        assert!((x / s - 0.0417).abs() < 2e-4, "{}", x / s);
+        let st = s_tilde(s, x, nu, dt);
+        let fw = f_w(x, st, dt);
+        assert!((fw - F_W_STAR).abs() < 5e-3, "{fw}");
+    }
+
+    #[test]
+    fn interpolation_weights() {
+        for &d in &[-0.9, -0.31, 0.0, 0.2, 0.75] {
+            let (first, w) = cubic_weights(d);
+            assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-14);
+            // exact for a cubic
+            let f = |x: f64| 1.0 + x - 0.5 * x * x + 0.25 * x * x * x;
+            let got: f64 = (0..4).map(|k| w[k] * f(f64::from(first + k as i32))).sum();
+            assert!((got - f(d)).abs() < 1e-13, "{d}: {got}");
+            let q = quadratic_weights(d);
+            assert!((q.iter().sum::<f64>() - 1.0).abs() < 1e-14);
+            let f2 = |x: f64| 1.0 + x - 0.5 * x * x;
+            let got: f64 = (0..3).map(|k| q[k] * f2(k as f64 - 1.0)).sum();
+            assert!((got - f2(d)).abs() < 1e-13, "{d}: {got}");
+        }
+    }
+}

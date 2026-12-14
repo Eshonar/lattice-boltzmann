@@ -32,6 +32,10 @@ pub struct Config {
     pub amr: AmrConfig,
     #[serde(default)]
     pub collision: CollisionConfig,
+    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+    #[serde(default, skip_serializing_if = "TurbulenceConfig::is_default")]
+    pub turbulence: TurbulenceConfig,
+    // ==================== turbulence: end
     #[serde(default)]
     pub startup: StartupConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -651,6 +655,36 @@ impl Default for CollisionConfig {
     }
 }
 
+// ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+/// The model of the turbulence the grid does not resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TurbulenceModel {
+    /// The subgrid model of `[collision]` in every cell and the wall function at the walls.
+    #[default]
+    Subgrid,
+    /// The Spalart-Allmaras model (`docs/spec/turbulence.md`): one transport equation for
+    /// `nu~`, whose eddy viscosity takes the place of the subgrid model's. For compressible
+    /// cases with refinement whose bodies have `surface = "wall_model"`.
+    Sa,
+}
+
+/// `[turbulence]`: the model of the turbulence the grid does not resolve
+/// (`docs/spec/turbulence.md`). Without the table the subgrid model of `[collision]`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TurbulenceConfig {
+    pub model: TurbulenceModel,
+}
+
+impl TurbulenceConfig {
+    /// True for the table of a case file without `[turbulence]`.
+    pub fn is_default(&self) -> bool {
+        *self == TurbulenceConfig::default()
+    }
+}
+// ==================== turbulence: end
+
 /// Number format of the distribution buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -931,11 +965,15 @@ pub enum Field {
     /// Numerical schlieren `|grad rho| / rho` in 1/m: large across a shock and wherever the
     /// density changes over a few cells. The compressible run computes it.
     Schlieren,
+    /// `nu~ / nu_inf`: the working variable of the Spalart-Allmaras model over the kinematic
+    /// viscosity of the reference state. A run with `turbulence.model = "sa"` computes it;
+    /// there `eddy_viscosity` is the eddy viscosity of the model.
+    NuTilde,
 }
 
 impl Field {
     /// Every field, in declaration order.
-    pub const ALL: [Field; 20] = [
+    pub const ALL: [Field; 21] = [
         Field::Density,
         Field::Pressure,
         Field::Velocity,
@@ -956,6 +994,7 @@ impl Field {
         Field::Flags,
         Field::FluidFraction,
         Field::Schlieren,
+        Field::NuTilde,
     ];
 
     /// Name used in configuration files and as the array name in VTK files.
@@ -981,6 +1020,7 @@ impl Field {
             Field::Flags => "flags",
             Field::FluidFraction => "fluid_fraction",
             Field::Schlieren => "schlieren",
+            Field::NuTilde => "nu_tilde",
         }
     }
 

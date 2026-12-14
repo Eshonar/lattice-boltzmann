@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use lbm_comp::CompParams as RefParams;
@@ -36,12 +37,13 @@ use lbm_pool::comp_open::{FACES, Face, Layer, OpenTables, PaddedBox};
 use lbm_pool::comp_step::{CompMultiStep, CompStepFields, M_ROWS};
 use lbm_pool::comp_wall::{CompWallExec, CompWalls, LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_E, LBM_WALL_COMP_BUF_F};
 use lbm_kernels::wall_comp::{
-    LBM_WALL_COMP_BUF_EXCHANGE, LBM_WALL_COMP_BUF_M, LBM_WALL_COMP_BUF_NU_W, LBM_WALL_COMP_BUF_T_DIR, LBM_WALL_COMP_BUF_TAU_W,
+    LBM_WALL_COMP_BUF_EXCHANGE, LBM_WALL_COMP_BUF_M, LBM_WALL_COMP_BUF_NT, LBM_WALL_COMP_BUF_NU_W, LBM_WALL_COMP_BUF_T_DIR, LBM_WALL_COMP_BUF_TAU_W,
     LBM_WALL_COMP_BUF_THETA_W, LBM_WALL_COMP_BUF_U_TAU,
 };
 use lbm_pool::tree::{self, DecideOptions, Forest, List, Pool as PoolKind, TreeBox, TreeExec};
+use lbm_pool::comp_move::SA_DIST_FAR;
 use lbm_pool::{CpuTree, Split};
-use lbm_wall::{AxisKind, CellFrame, CompWallSim, Face as BoxFace, WallGeometry, WallSim, WholeTable};
+use lbm_wall::{AxisKind, CellFrame, CompWallSim, Face as BoxFace, SaOuter, SaWallNodes, SpalartAllmaras, WallGeometry, WallRule, WallSim, WholeTable};
 use rayon::prelude::*;
 
 use super::kernel_params;
@@ -97,6 +99,47 @@ pub struct NodeWallValues {
 }
 // ==================== wall forces: end
 
+// ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+/// `nu~ / nu` of the free stream of the Spalart-Allmaras model: the first state, the far field
+/// of open faces and the table nodes of new walls (`docs/spec/turbulence.md` 2: 3, the value
+/// of the fully turbulent form).
+pub const SA_FREE_STREAM: f64 = 3.0;
+
+/// The shifts of the copies of the bodies beyond periodic faces that a wall distance looks at:
+/// one period back and forth along every periodic axis the bodies' box `bounds` does not
+/// span, in every combination. Bodies that span an axis pass through its faces: their mesh
+/// goes on beyond the faces and stands for its own copies there (`origin` and `length` are
+/// the lower corner and the size of the domain, m).
+fn body_images(origin: [f64; 3], length: [f64; 3], periodic: [bool; 3], bounds: ([f64; 3], [f64; 3])) -> Vec<[f64; 3]> {
+    let free = [0, 1, 2].map(|a| {
+        let tol = 1e-9 * length[a];
+        periodic[a] && !(bounds.0[a] <= origin[a] + tol && bounds.1[a] >= origin[a] + length[a] - tol)
+    });
+    let mut out = Vec::new();
+    for k in 0..27usize {
+        let step = [k % 3, (k / 3) % 3, k / 9].map(|v| v as f64 - 1.0);
+        if step == [0.0; 3] || (0..3).any(|a| step[a] != 0.0 && !free[a]) {
+            continue;
+        }
+        out.push([0, 1, 2].map(|a| step[a] * length[a]));
+    }
+    out
+}
+
+/// The distance of `p` (m) from the surface of the bodies and from its copies shifted by
+/// `images` ([`body_images`]), m.
+fn body_distance(surface: &Surface, images: &[[f64; 3]], p: [f64; 3]) -> f64 {
+    let mut d = surface.distance(vec3(p[0], p[1], p[2])).abs();
+    for s in images {
+        // a copy shifted by `s` is as far from `p` as the bodies are from `p - s`
+        if let Some(hit) = surface.sample_within(vec3(p[0] - s[0], p[1] - s[1], p[2] - s[2]), d) {
+            d = d.min(hit.distance.abs());
+        }
+    }
+    d
+}
+// ==================== turbulence: end
+
 /// The bodies of the case before the pool exists.
 pub struct WallPlan {
     // ==================== wall band: begin (amr_pool.md 14.36, C-D46)
@@ -141,8 +184,13 @@ pub struct WallPlan {
     /// The lower corner of the domain, m, and the bodies' bounding box.
     origin: [f64; 3],
     bounds: ([f64; 3], [f64; 3]),
-    surface: Surface,
+    surface: Arc<Surface>,
     // ==================== wall band: end
+    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+    /// The shifts of the bodies' copies beyond periodic faces that the wall distance of the
+    /// Spalart-Allmaras model looks at ([`body_images`]).
+    images: Vec<[f64; 3]>,
+    // ==================== turbulence: end
     /// The free stream the table nodes start at: distributions and entropy variable.
     df: [f64; Q],
     /// The format of the F slots of ℓ_w (Fx64(60) on the integer path).
@@ -583,6 +631,11 @@ impl WallPlan {
         // the body force is the run's, not the reference's: comp_level_params makes the step of
         // ℓ_w (cell 2^-ℓw, force.md 5.2) and the commands set it between steps
         want.force = params.force;
+        // so is the Spalart-Allmaras model: the reference does not carry it, and the factor of
+        // the stored nu~ doubles with the level also when the model is off (turbulence.md 9.5)
+        want.sa = params.sa;
+        want.sa_scale = params.sa_scale;
+        want.sa_far = params.sa_far;
         if want != *params {
             return Err(SimError::Invalid(format!(
                 "[[geometry]]: the reference of level {lw} does not give the kernel parameters of the level"
@@ -620,6 +673,17 @@ impl WallPlan {
             return Ok(None);
         };
         // ==================== light grid: end
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // the surface is shared with the distance function of the reference stepper
+        let surface = Arc::new(surface);
+        let images = body_images(origin, [0, 1, 2].map(|a| cells[a] as f64 * dx), periodic, (bmin, bmax));
+        let sa = params.sa != comp::SA_OFF;
+        if sa && !matches!(rule, WallRule::WallModel { .. }) {
+            return Err(SimError::Unsupported(
+                "turbulence.model = \"sa\" needs surface = \"wall_model\" on the bodies (docs/spec/turbulence.md 4)".into(),
+            ));
+        }
+        // ==================== turbulence: end
         lap("bodies, band and region");
 
         // ==================== wall band: begin (amr_pool.md 14.36, C-D46)
@@ -633,8 +697,23 @@ impl WallPlan {
             // not looked at: the box is a part of the level
             AxisKind::Open => [BoxFace::Outflow; 2],
         });
-        let sim = WallSim::new(geo, reference.base, faces, rule);
+        let mut sim = WallSim::new(geo, reference.base, faces, rule);
         lap("wall nodes");
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // the model of the run on the reference stepper, which gives the table its classes,
+        // stencils and distances: no shielding, nu~ solved in the cells of the wall function
+        // (T-D2, turbulence.md 4.1). The distance of a node is that of its centroid, in cells.
+        if sa {
+            let (surface, images) = (surface.clone(), images.clone());
+            sim.set_spalart_allmaras(Some(SpalartAllmaras {
+                distance: Box::new(move |x: [f64; 3]| body_distance(&surface, &images, [0, 1, 2].map(|a| corner[a] + x[a] * dx)) / dx),
+                free_stream: SA_FREE_STREAM,
+                outer: SaOuter::Rans,
+                wall_nodes: SaWallNodes::Solved { model_eddy: false },
+            }));
+            lap("classes and distances of the model");
+        }
+        // ==================== turbulence: end
         let mut stepper = CompWallSim::new(sim, reference.clone());
         lap("faces and links");
 
@@ -761,6 +840,7 @@ impl WallPlan {
             bounds: (bmin, bmax),
             surface,
             // ==================== wall band: end
+            images,
             df: *df,
             slots,
             a_inf,
@@ -772,6 +852,31 @@ impl WallPlan {
             times,
         }))
     }
+
+    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+    /// The wall distance of the Spalart-Allmaras model in the cells of `patches` (the level and
+    /// the tree coordinates of each), `[patches][64]` into `out` in cells of each patch's
+    /// level, as the fields hold it: the distance of the cell centre from the surface of the
+    /// bodies and its copies beyond periodic faces ([`body_images`]), at most
+    /// [`SA_DIST_FAR`]. On the threads.
+    pub fn cell_distances(&self, patches: &[(u8, [u32; 3])], out: &mut [f32]) {
+        assert_eq!(out.len(), patches.len() * PATCH_CELLS, "cell_distances: one value per cell");
+        let (surface, images): (&Surface, &[[f64; 3]]) = (&self.surface, &self.images);
+        let (dx, lw, origin, pad) = (self.dx, self.level, self.origin, self.pad);
+        out.par_chunks_mut(PATCH_CELLS).zip(patches.par_iter()).for_each(|(o, &(l, t))| {
+            // cells of ℓ_w in a cell of the patch's level
+            let s = (1u64 << lw.saturating_sub(usize::from(l))) as f64;
+            for (c, v) in o.iter_mut().enumerate() {
+                let p = [0, 1, 2].map(|a| {
+                    let x = f64::from(t[a]) * PATCH_N as f64 + ((c >> (2 * a)) & 3) as f64 + 0.5;
+                    origin[a] + (x * s - pad[a] as f64) * dx
+                });
+                let d = body_distance(surface, images, p) / (dx * s);
+                *v = d.min(f64::from(SA_DIST_FAR)) as f32;
+            }
+        });
+    }
+    // ==================== turbulence: end
 
     // ==================== wall level bytes: begin (amr_pool.md 14.49, C-D79)
     /// The bytes the wall level of the whole table takes on a device with memory of its own
@@ -1021,6 +1126,11 @@ impl WallPlan {
         walls.set(ex, f, ms, LBM_WALL_COMP_BUF_F, &fv)?;
         walls.set(ex, f, ms, LBM_WALL_COMP_BUF_A, &vec![self.a_inf; nn])?;
         walls.set_i64(ex, f, ms, LBM_WALL_COMP_BUF_E, &vec![ENERGY_NONE; nn])?;
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        if ms.sa() {
+            walls.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, &vec![ms.params(lw).sa_far; nn])?;
+        }
+        // ==================== turbulence: end
         // ==================== wall band: begin (amr_pool.md 14.36, C-D46)
         // the cells inside the bodies beyond the band: masked apart from the walls
         let (ibits, icells) = self.interior_bits(&by_key, cap);
@@ -1286,6 +1396,7 @@ impl<W> PoolWalls<W> {
             f: self.walls.get(ex, f, ms, LBM_WALL_COMP_BUF_F)?,
             a: self.walls.get(ex, f, ms, LBM_WALL_COMP_BUF_A)?,
             e: self.walls.get_i64(ex, f, ms, LBM_WALL_COMP_BUF_E)?,
+            nt: if ms.sa() { self.walls.get(ex, f, ms, LBM_WALL_COMP_BUF_NT)? } else { Vec::new() },
         })
     }
 
@@ -1307,7 +1418,22 @@ impl<W> PoolWalls<W> {
         }
         self.walls.set(ex, f, ms, LBM_WALL_COMP_BUF_F, &state.f)?;
         self.walls.set(ex, f, ms, LBM_WALL_COMP_BUF_A, &state.a)?;
-        self.walls.set_i64(ex, f, ms, LBM_WALL_COMP_BUF_E, &state.e)
+        self.walls.set_i64(ex, f, ms, LBM_WALL_COMP_BUF_E, &state.e)?;
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // nu~ of a state that holds it, in a run with the model (a state without it leaves the
+        // nodes theirs)
+        if ms.sa() && !state.nt.is_empty() {
+            if state.nt.len() != want[1] {
+                return Err(KernelError::invalid(format!(
+                    "PoolWalls::set_state: {} values of nu~ for {} table nodes",
+                    state.nt.len(),
+                    want[1]
+                )));
+            }
+            self.walls.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, &state.nt)?;
+        }
+        // ==================== turbulence: end
+        Ok(())
     }
 
     /// The stored values of the masked cells from the present state, as the macroscopic pass
@@ -1635,6 +1761,13 @@ impl WallPlan {
         w.set(ex, f, ms, LBM_WALL_COMP_BUF_F, &fv)?;
         w.set(ex, f, ms, LBM_WALL_COMP_BUF_A, &vec![self.a_inf; nn])?;
         w.set_i64(ex, f, ms, LBM_WALL_COMP_BUF_E, &vec![ENERGY_NONE; nn])?;
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // nu~ of every table node at the free stream of the model (the secondary nodes hold
+        // none yet; the first nodes' cells hold it already at a start)
+        if ms.sa() {
+            w.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, &vec![ms.params(lw).sa_far; nn])?;
+        }
+        // ==================== turbulence: end
         // the marks of the cells the device holds
         let cap = ex.capacity(PoolKind::Slots)? as usize;
         // ==================== wall band: begin (amr_pool.md 14.36, C-D46)
@@ -1756,10 +1889,17 @@ pub fn wall_parts(pieces: &[&WallPiece]) -> Result<Vec<WallPart>, SimError> {
 /// ([`DeviceWalls::state_own`]): each node from its owner. `nodes` is
 /// [`DeviceWalls::nodes`]. Refuses a node given twice or not at all.
 pub fn join_state(nodes: usize, parts: &[(Vec<u32>, WallState)]) -> Result<WallState, SimError> {
-    let mut out = WallState { f: vec![0.0; nodes * Q], a: vec![0.0; nodes], e: vec![0; nodes] };
+    // nu~ of the Spalart-Allmaras model when the parts hold it (turbulence.md 9.8)
+    let sa = parts.iter().any(|(_, s)| !s.nt.is_empty());
+    let mut out = WallState {
+        f: vec![0.0; nodes * Q],
+        a: vec![0.0; nodes],
+        e: vec![0; nodes],
+        nt: vec![0.0; if sa { nodes } else { 0 }],
+    };
     let mut seen = vec![false; nodes];
     for (ids, s) in parts {
-        if s.f.len() != ids.len() * Q || s.a.len() != ids.len() || s.e.len() != ids.len() {
+        if s.f.len() != ids.len() * Q || s.a.len() != ids.len() || s.e.len() != ids.len() || (sa && s.nt.len() != ids.len()) {
             return Err(SimError::Invalid(format!(
                 "join_state: {} table nodes with {} populations, {} A and {} E",
                 ids.len(),
@@ -1776,6 +1916,9 @@ pub fn join_state(nodes: usize, parts: &[(Vec<u32>, WallState)]) -> Result<WallS
             out.f[g * Q..(g + 1) * Q].copy_from_slice(&s.f[k * Q..(k + 1) * Q]);
             out.a[g] = s.a[k];
             out.e[g] = s.e[k];
+            if sa {
+                out.nt[g] = s.nt[k];
+            }
         }
     }
     if let Some(g) = seen.iter().position(|&s| !s) {
@@ -1926,7 +2069,10 @@ impl<W> DeviceWalls<W> {
         fv.truncate(n * Q);
         av.truncate(n);
         ev.truncate(n);
-        Ok((self.node_global[..n].to_vec(), WallState { f: fv, a: av, e: ev }))
+        // nu~ of the Spalart-Allmaras model, in a run with it (turbulence.md 9.8)
+        let mut nt = if ms.sa() { w.get(ex, f, ms, LBM_WALL_COMP_BUF_NT)? } else { Vec::new() };
+        nt.truncate(n);
+        Ok((self.node_global[..n].to_vec(), WallState { f: fv, a: av, e: ev, nt }))
     }
 
     // ==================== wall forces: begin (amr_pool.md 14.34)
@@ -1998,10 +2144,30 @@ impl<W> DeviceWalls<W> {
         let fv: Vec<f64> = g.iter().flat_map(|&i| state.f[i as usize * Q..(i as usize + 1) * Q].iter().copied()).collect();
         let av: Vec<f64> = g.iter().map(|&i| state.a[i as usize]).collect();
         let ev: Vec<i64> = g.iter().map(|&i| state.e[i as usize]).collect();
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        // nu~ of a state that holds it, in a run with the model (a state without it leaves the
+        // nodes theirs)
+        let nt: Option<Vec<f64>> = if ms.sa() && !state.nt.is_empty() {
+            if state.nt.len() != want[1] {
+                return Err(KernelError::invalid(format!(
+                    "DeviceWalls::set_state: {} values of nu~ for {} table nodes",
+                    state.nt.len(),
+                    want[1]
+                )));
+            }
+            Some(g.iter().map(|&i| state.nt[i as usize]).collect())
+        } else {
+            None
+        };
+        // ==================== turbulence: end
         let w = self.walls.walls();
         w.set(ex, f, ms, LBM_WALL_COMP_BUF_F, &fv)?;
         w.set(ex, f, ms, LBM_WALL_COMP_BUF_A, &av)?;
-        w.set_i64(ex, f, ms, LBM_WALL_COMP_BUF_E, &ev)
+        w.set_i64(ex, f, ms, LBM_WALL_COMP_BUF_E, &ev)?;
+        if let Some(nt) = &nt {
+            w.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, nt)?;
+        }
+        Ok(())
     }
 
     /// [`PoolWalls::refresh_forced`] of the masked cells the device owns: the own ring cells and

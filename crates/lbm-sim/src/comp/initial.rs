@@ -355,6 +355,7 @@ impl InitialSource {
             par: *reference,
             force: lbm_comp::ForceStep::NONE,
             use_grad: true,
+            sa: None,
         };
         let lattice = lbm_ref::Lattice::<f64>::new();
         let n = cells.len();
@@ -402,6 +403,7 @@ impl InitialSource {
                 grad_u: std::array::from_fn(|ax| [d[ax][1], d[ax][2], d[ax][3]]),
                 grad_rho: std::array::from_fn(|ax| d[ax][0]),
                 grad_theta: std::array::from_fn(|ax| d[ax][4]),
+                nt: 0.0,
             };
             let src = defect_source(&lv, &cell);
             df[i] = rebuild_cell_at(&lattice, &lv, &cell, [0.0; 3], &src);

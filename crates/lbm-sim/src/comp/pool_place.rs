@@ -6,7 +6,6 @@
 //! updates it does in a second. The functions are pure; [`host_memory`] alone asks the system.
 
 use lbm_core::PATCH_CELLS;
-use lbm_io::config::POOL_BYTES_PER_CELL;
 
 /// Bytes a cell takes for the pass of the refinement indicator (its Laplacian and a flag).
 const INDICATOR_BYTES_PER_CELL: u64 = 9;
@@ -19,9 +18,12 @@ const TABLE_BYTES_PER_SLOT: u64 = 2 * 27 * 8 + 12 + 20;
 /// change (C-D52).
 pub const TREES: u64 = 2;
 
-/// Bytes of one data slot on a device: the fields of its 64 cells, the indicator's scratch,
-/// and its rows in both trees.
-pub const SLOT_BYTES: u64 = PATCH_CELLS as u64 * (POOL_BYTES_PER_CELL + INDICATOR_BYTES_PER_CELL) + TREES * TABLE_BYTES_PER_SLOT;
+/// Bytes of one data slot on a device when the fields of a cell take `cell` bytes
+/// (`Config::pool_bytes_per_cell`: more with the Spalart-Allmaras model): the fields of its 64
+/// cells, the indicator's scratch, and its rows in both trees.
+pub const fn slot_bytes(cell: u64) -> u64 {
+    PATCH_CELLS as u64 * (cell + INDICATOR_BYTES_PER_CELL) + TREES * TABLE_BYTES_PER_SLOT
+}
 
 /// Bytes of one node in one tree: the key, ten byte arrays, child, data slot, the 27
 /// neighbours, an eighth of a parent, eight lists, the ghost source and the eight child slots
@@ -59,6 +61,8 @@ pub struct Room {
     /// user, twice: the old and the new patches of a regrid): the trees are sized for no more.
     /// `None`: the memory decides.
     pub most: Option<u64>,
+    /// Bytes of one data slot ([`slot_bytes`]).
+    pub slot: u64,
 }
 
 /// The pools of a run.
@@ -94,7 +98,7 @@ impl Room {
     /// Slots of device `d` when the pools have `total` slots in all.
     fn slots_at(&self, d: usize, total: u64) -> u64 {
         let trees = TREES * NODE_BYTES * (self.nodes_for(self.held(total)) - self.nodes);
-        self.bytes[d].saturating_sub(trees) / SLOT_BYTES
+        self.bytes[d].saturating_sub(trees) / self.slot
     }
 
     /// The pools (C-D49, C-D50): every device's memory holds its slots and both its trees,
@@ -430,6 +434,10 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lbm_io::config::{POOL_BYTES_PER_CELL, POOL_SA_BYTES_PER_CELL};
+
+    /// A data slot of a run without the Spalart-Allmaras model.
+    const SLOT_BYTES: u64 = slot_bytes(POOL_BYTES_PER_CELL);
 
     #[test]
     fn a_split_follows_the_speeds_up_to_the_caps() {
@@ -461,7 +469,10 @@ mod tests {
             nodes0: 1_000_000,
             patches0: 1_000_000,
             most: None,
+            slot: SLOT_BYTES,
         };
+        // the fields of the Spalart-Allmaras model in every cell of a slot (turbulence.md 9.1)
+        assert_eq!(slot_bytes(POOL_BYTES_PER_CELL + POOL_SA_BYTES_PER_CELL) - SLOT_BYTES, 12 * PATCH_CELLS as u64);
         let s = room.sizes();
         let total: u64 = s.slots.iter().sum();
         assert_eq!(s.nodes, room.nodes_for(total));

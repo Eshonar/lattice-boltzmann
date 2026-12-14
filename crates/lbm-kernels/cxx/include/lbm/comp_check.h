@@ -110,6 +110,21 @@ inline int check_params(const lbm_comp_params* prm, const char* who) {
                          "and LBM_COMP_CUBIC_FD (frac %d, energy %d, gamma %g, flags 0x%x)",
                          who, prm->frac, prm->energy, prm->gamma, prm->flags);
     }
+    // docs/spec/turbulence.md 9.2: the Spalart-Allmaras model reads the velocity gradient
+    if (prm->sa != LBM_COMP_SA_OFF) {
+        if (prm->sa != LBM_COMP_SA_RANS || prm->reserved != 0 ||
+            !(prm->flags & LBM_COMP_USE_GRAD) || !(prm->sa_scale > 0.0) ||
+            !std::isfinite(prm->sa_scale) || !(prm->sa_far >= 0.0) ||
+            !std::isfinite(prm->sa_far)) {
+            return set_error(LBM_ERR_INVALID_ARG,
+                             "%s: the Spalart-Allmaras model needs sa = 1, gradients, "
+                             "sa_scale > 0 and sa_far >= 0 (sa %d, flags 0x%x, sa_scale %g, "
+                             "sa_far %g)",
+                             who, prm->sa, prm->flags, prm->sa_scale, prm->sa_far);
+        }
+    } else if (prm->reserved != 0) {
+        return set_error(LBM_ERR_INVALID_ARG, "%s: reserved = %d", who, prm->reserved);
+    }
     return LBM_OK;
 }
 

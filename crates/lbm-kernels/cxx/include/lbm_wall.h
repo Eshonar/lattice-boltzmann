@@ -282,7 +282,10 @@ int32_t lbm_wall_gpu_stage_on_aa(lbm_wall_gpu* level, lbm_gpu_aa_level* on, int3
 //
 // One step: macro pass (sync); stages MACRO, WALL_FUNCTION, COLLIDE, REFLECT, GATHER; collision
 // pass; stage FLUX; flux pass; stage ENERGY and the energy pass (either order); the level's swap
-// and stage SWAP. A level with one F buffer (AA) needs a wall level created with aa = 1: the F
+// and stage SWAP. With the Spalart-Allmaras model (lbm_comp_params.sa) stage WALL_FUNCTION
+// writes the given nu~ of the nodes that do not solve it and stage COLLIDE advances the others
+// (M of every masked cell and of the cells within two cells of a ring cell must be written
+// before stage COLLIDE, as for the collision). A level with one F buffer (AA) needs a wall level created with aa = 1: the F
 // of every table node is then in its two node buffers.
 typedef struct lbm_wall_comp_table {
     int64_t n_ring;   // ring cells
@@ -312,6 +315,18 @@ typedef struct lbm_wall_comp_table {
     const int64_t* sf_slot;     // [n_surfel_entries]: mixing slot of the overlap
     const int64_t* eg_start;    // [n_nodes + n_ring + 1]
     const int64_t* eg_item;     // [n_items]: 4 k + kind (0 link k in, 1 out, 2 slot k in, 3 out)
+    // The Spalart-Allmaras model (docs/spec/turbulence.md 9.4): sa = 1 with the four arrays
+    // below, 0 without them (null). A stage with lbm_comp_params.sa set needs them.
+    int64_t sa;
+    const uint8_t* sa_class;    // [sa * n_nodes]: 0 nu~ given as kappa u_tau sqrt(rho_w / rho) d,
+                                // 1 given on the curve of the sampling node, 2 solved with the
+                                // cubic stencil, 3 quadratic, 4 upwind over the gradient
+                                // neighbours, 5 quadratic with the wall curve of the node in
+                                // the cells that are not full
+    const uint8_t* sa_ring;     // [sa * n_ring]: 2, 3 or 4 of the ring cells
+    const double* sa_dist;      // [sa * n_nodes]: wall distance of the node, cells
+    const uint32_t* sa_full;    // [sa * n_nodes]: bit (dx + 1) + 3 (dy + 1) + 9 (dz + 1) set
+                                // where the cell at that offset is full (class 5)
 } lbm_wall_comp_table;
 
 // Parameters of a stage: the compressible level's and Spalding's constants.
@@ -340,7 +355,7 @@ enum {
 enum {
     LBM_WALL_COMP_BUF_F = 0,          // 27
     LBM_WALL_COMP_BUF_F_DST = 1,      // 27
-    LBM_WALL_COMP_BUF_M = 2,          // 7: drho, ux, uy, uz, theta, A, rho^(gamma - 1)
+    LBM_WALL_COMP_BUF_M = 2,          // 8: drho, ux, uy, uz, theta, A, rho^(gamma - 1), nu~
     LBM_WALL_COMP_BUF_A = 3,          // 1
     LBM_WALL_COMP_BUF_E = 4,          // 1, int64
     LBM_WALL_COMP_BUF_POST = 5,       // 27
@@ -357,7 +372,9 @@ enum {
     LBM_WALL_COMP_BUF_U_S = 16,       // 1
     LBM_WALL_COMP_BUF_RING_NU_T = 17, // 1 per ring cell
     LBM_WALL_COMP_BUF_LINK_FLUX = 18, // 1 per link, int64
-    LBM_WALL_COMP_BUF_MIX_FLUX = 19   // 2 per mixing slot (em, ew), int64
+    LBM_WALL_COMP_BUF_MIX_FLUX = 19,  // 2 per mixing slot (em, ew), int64
+    LBM_WALL_COMP_BUF_NT = 20         // 1: nu~ of the Spalart-Allmaras model (first nodes: the
+                                      // level's nt, which must not be null)
 };
 
 typedef struct lbm_wall_comp_cpu lbm_wall_comp_cpu;

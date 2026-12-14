@@ -16,8 +16,8 @@ struct lbm_wall_comp_cpu {
 #define LBM_WALL_COMP_MEMBER(type, name, len) std::vector<type> c_##name;
     LBM_WALL_COMP_TABLE_ARRAYS(LBM_WALL_COMP_MEMBER)
 #undef LBM_WALL_COMP_MEMBER
-    // secondary nodes: F [S][27] ([cur] is the source), M [S][7], A, E
-    std::vector<double> s[2], sm, sa;
+    // secondary nodes: F [S][27] ([cur] is the source), M [S][8], A, E, nu~
+    std::vector<double> s[2], sm, sa, snt;
     std::vector<int64_t> se;
     // AA mode: F of every table node in node order, [n][27] each, [cur] is the source
     std::vector<double> nf[2];
@@ -60,8 +60,8 @@ wc::CTable ctable_view(const lbm_wall_comp_cpu& w) {
 }
 
 lbm::comp::View level_view(const lbm_comp_view* v) {
-    return lbm::comp::View{v->f_src, v->f_dst,     v->m,     v->a,     v->e,
-                           v->flux,  v->nbr,       v->wall_mask, v->range, v->origin};
+    return lbm::comp::View{v->f_src, v->f_dst,     v->m,     v->a,      v->e,  v->flux,
+                           v->nbr,   v->wall_mask, v->range, v->origin, v->nt, v->dist};
 }
 
 int32_t aa_of_layout(int32_t layout) {
@@ -105,6 +105,7 @@ wc::CBuffers buffers_view(lbm_wall_comp_cpu& w, const lbm_comp_view* on) {
     b.s_m = w.sm.data();
     b.s_a = w.sa.data();
     b.s_e = w.se.data();
+    b.s_nt = w.snt.data();
     b.tau_w = w.tau_w.data();
     b.rho_w = w.rho_w.data();
     b.nu_w = w.nu_w.data();
@@ -168,6 +169,10 @@ struct Access {
     int64_t* e_node(int64_t i) const {
         const int64_t ref = w.node_slot[i];
         return ref < 0 ? w.se.data() + (-1 - ref) : on->e + ref;
+    }
+    double* nt_node(int64_t i) const {
+        const int64_t ref = w.node_slot[i];
+        return ref < 0 ? w.snt.data() + (-1 - ref) : on->nt + ref;
     }
 };
 
@@ -245,6 +250,13 @@ void transfer(lbm_wall_comp_cpu& w, const lbm_comp_view* on, int32_t buf, void* 
                 d[i] = *acc.a_node(i);
             }
             break;
+        case LBM_WALL_COMP_BUF_NT:
+            if (to_level) {
+                *acc.nt_node(i) = d[i];
+            } else {
+                d[i] = *acc.nt_node(i);
+            }
+            break;
         default: // E
             if (to_level) {
                 *acc.e_node(i) = di[i];
@@ -262,6 +274,14 @@ int check_values(const lbm_wall_comp_cpu* level, int32_t buf, const void* data, 
     if (!data || width == 0 ||
         values != (uint64_t)wc::buf_entries(level->counts, level->ccounts, buf) * (uint64_t)width) {
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: invalid buffer, data or count", who);
+    }
+    return LBM_OK;
+}
+
+// nu~ of the first nodes is the level's.
+int check_nt(const lbm_comp_view* on, int32_t buf, const char* who) {
+    if (buf == LBM_WALL_COMP_BUF_NT && !on->nt) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the level has no nt", who);
     }
     return LBM_OK;
 }
@@ -288,12 +308,17 @@ void transfer_rows(lbm_wall_comp_cpu& w, const lbm_comp_view* on, int32_t buf, c
             }
             continue;
         }
+        // A and nu~ move as their bits
         int64_t* s;
         if (i < n) {
-            s = buf == LBM_WALL_COMP_BUF_A ? (int64_t*)acc.a_node(i) : acc.e_node(i);
+            s = buf == LBM_WALL_COMP_BUF_A    ? (int64_t*)acc.a_node(i)
+                : buf == LBM_WALL_COMP_BUF_NT ? (int64_t*)acc.nt_node(i)
+                                              : acc.e_node(i);
         } else {
             const int64_t slot = w.c_ring_slot[i - n];
-            s = buf == LBM_WALL_COMP_BUF_A ? (int64_t*)(on->a + slot) : on->e + slot;
+            s = buf == LBM_WALL_COMP_BUF_A    ? (int64_t*)(on->a + slot)
+                : buf == LBM_WALL_COMP_BUF_NT ? (int64_t*)(on->nt + slot)
+                                              : on->e + slot;
         }
         if (to_level) {
             *s = di[k];
@@ -317,7 +342,7 @@ void run_stage(int32_t stage, const lbm::wall::Table& t, const wc::CTable& ct,
         for (int64_t r = 0; r < nr; ++r) wc::kc1_ring<L>(ct, b, prm, st, r);
         break;
     case LBM_WALL_COMP_STAGE_WALL_FUNCTION:
-        for (int64_t i = 0; i < n; ++i) wc::kc2_wall_function(t, b, cp, i);
+        for (int64_t i = 0; i < n; ++i) wc::kc2_wall_function(t, ct, b, cp, i);
         break;
     case LBM_WALL_COMP_STAGE_COLLIDE:
         for (int64_t i = 0; i < n; ++i) wc::kc3_collide(t, ct, b, cp, st, i);
@@ -414,6 +439,7 @@ extern "C" int32_t lbm_wall_comp_cpu_create(const lbm_wall_table* table,
     for (int k = 0; k < 2; ++k) w->s[k].assign(sec * lbm::Q, 0.0);
     w->sm.assign(sec * wc::MC, 0.0);
     w->sa.assign(sec, 0.0);
+    w->snt.assign(sec, 0.0);
     w->se.assign(sec, lbm::comp::ENERGY_NONE);
     w->aa = aa != 0;
     if (w->aa) {
@@ -459,6 +485,7 @@ extern "C" int32_t lbm_wall_comp_cpu_set(lbm_wall_comp_cpu* level, const lbm_com
     const char* who = "lbm_wall_comp_cpu_set";
     if (int rc = check_on(level, on, who)) return rc;
     if (int rc = check_values(level, buf, src, values, who)) return rc;
+    if (int rc = check_nt(on, buf, who)) return rc;
     transfer(*level, on, buf, const_cast<void*>(src), values, true);
     return LBM_OK;
 }
@@ -468,6 +495,7 @@ extern "C" int32_t lbm_wall_comp_cpu_get(const lbm_wall_comp_cpu* level, const l
     const char* who = "lbm_wall_comp_cpu_get";
     if (int rc = check_on(level, on, who)) return rc;
     if (int rc = check_values(level, buf, dst, values, who)) return rc;
+    if (int rc = check_nt(on, buf, who)) return rc;
     transfer(const_cast<lbm_wall_comp_cpu&>(*level), on, buf, dst, values, false);
     return LBM_OK;
 }
@@ -484,6 +512,7 @@ extern "C" int32_t lbm_wall_comp_cpu_stage(lbm_wall_comp_cpu* level, const lbm_c
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: stage %d", who, stage);
     }
     if (int rc = wc::check_comp_params(params, who)) return rc;
+    if (int rc = wc::check_sa(params->comp, level->ccounts, on->nt && on->dist, who)) return rc;
     const lbm::wall::Table t = table_view(*level);
     const wc::CTable ct = ctable_view(*level);
     const wc::CBuffers b = buffers_view(*level, on);
@@ -522,6 +551,7 @@ extern "C" int32_t lbm_wall_comp_cpu_get_rows(const lbm_wall_comp_cpu* level,
                                               uint64_t values) {
     const char* who = "lbm_wall_comp_cpu_get_rows";
     if (int rc = check_on(level, on, who)) return rc;
+    if (int rc = check_nt(on, buf, who)) return rc;
     if (int rc = wc::check_rows(level->counts, level->ccounts, buf, rows, n_rows, dst, values,
                                 who)) {
         return rc;
@@ -535,6 +565,7 @@ extern "C" int32_t lbm_wall_comp_cpu_set_rows(lbm_wall_comp_cpu* level, const lb
                                               const void* src, uint64_t values) {
     const char* who = "lbm_wall_comp_cpu_set_rows";
     if (int rc = check_on(level, on, who)) return rc;
+    if (int rc = check_nt(on, buf, who)) return rc;
     if (int rc = wc::check_rows(level->counts, level->ccounts, buf, rows, n_rows, src, values,
                                 who)) {
         return rc;
@@ -580,7 +611,7 @@ void run_range(int32_t stage, int32_t part, const lbm::wall::Table& t, const wc:
             for (int64_t i = begin; i < end; ++i) wc::kc1_macro(t, ct, b, prm, st, i);
             break;
         case LBM_WALL_COMP_STAGE_WALL_FUNCTION:
-            for (int64_t i = begin; i < end; ++i) wc::kc2_wall_function(t, b, cp, i);
+            for (int64_t i = begin; i < end; ++i) wc::kc2_wall_function(t, ct, b, cp, i);
             break;
         case LBM_WALL_COMP_STAGE_COLLIDE:
             for (int64_t i = begin; i < end; ++i) wc::kc3_collide(t, ct, b, cp, st, i);
@@ -670,6 +701,7 @@ extern "C" int32_t lbm_wall_comp_cpu_stage_range(lbm_wall_comp_cpu* level,
     if (int rc = check_on(level, on, who)) return rc;
     if (int rc = check_stage_part(stage, part, who)) return rc;
     if (int rc = wc::check_comp_params(params, who)) return rc;
+    if (int rc = wc::check_sa(params->comp, level->ccounts, on->nt && on->dist, who)) return rc;
     const lbm::wall::Table t = table_view(*level);
     const wc::CTable ct = ctable_view(*level);
     const int64_t n = part_count(stage, part, t, ct);

@@ -2,36 +2,51 @@
 //! 8.11): one part owning every cell is the whole table; parts owning quarters of a periodic
 //! box around a sphere own every masked cell once, their own cells have the operations of the
 //! whole table (the same references, senders, links, wall elements and energy items), and the
-//! wall exchange gives every part the cells it repeats.
+//! wall exchange gives every part the cells it repeats. With the Spalart-Allmaras model
+//! (`docs/spec/turbulence.md` 9.4) the own cells have the classes of the whole table, and what
+//! their step of `nu~` reads is in the part.
 
 use lbm_comp::CompParams as RefParams;
 use lbm_geom::{GridFrame, Surface, SurfaceOptions, shapes, vec3};
 use lbm_wall::sim::comp::{CompKernelTable, TablePart, wall_exchange};
-use lbm_wall::{AxisKind, CompWallSim, Face, KernelTable, Spalding, WallGeometry, WallRule, WallSim};
+use lbm_wall::{
+    AxisKind, CompWallSim, Face, KernelTable, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallGeometry, WallRule,
+    WallSim,
+};
 
 const Q: usize = 27;
 const N: i64 = 32;
 
-fn sim(rule: WallRule) -> CompWallSim {
+/// The stepper of the sphere with `rule`; `sa`: with the Spalart-Allmaras model (no shielding,
+/// the solved wall condition).
+fn sim(rule: WallRule, sa: bool) -> CompWallSim {
     let mesh = shapes::icosphere(vec3(16.137, 15.927, 16.273), 4.3, 4);
     let surface = Surface::new(&mesh, SurfaceOptions::default());
     let frame = GridFrame::new(vec3(0.0, 0.0, 0.0), 1.0);
     let geo = WallGeometry::from_surface(&surface, &frame, 4, [N as usize; 3], [AxisKind::Periodic; 3], |_| [0.0; 3]);
     let par = RefParams::air(0.02, 0.6);
-    let sim = WallSim::new(geo, par.base, [[Face::Periodic; 2]; 3], rule);
+    let mut sim = WallSim::new(geo, par.base, [[Face::Periodic; 2]; 3], rule);
+    if sa {
+        let dist = move |x: [f64; 3]| surface.distance(vec3(x[0], x[1], x[2])).abs().max(0.25);
+        sim.set_spalart_allmaras(Some(SpalartAllmaras {
+            distance: Box::new(dist),
+            free_stream: 3.0,
+            outer: SaOuter::Rans,
+            wall_nodes: SaWallNodes::Solved { model_eddy: false },
+        }));
+    }
     CompWallSim::new(sim, par)
 }
 
-fn rules() -> Vec<(&'static str, WallRule)> {
+fn rules() -> Vec<(&'static str, WallRule, bool)> {
+    let wall_model = || WallRule::WallModel {
+        law: Spalding::default(),
+        y_min: 0.75,
+    };
     vec![
-        ("bounce-back", WallRule::BounceBack),
-        (
-            "wall model",
-            WallRule::WallModel {
-                law: Spalding::default(),
-                y_min: 0.75,
-            },
-        ),
+        ("bounce-back", WallRule::BounceBack, false),
+        ("wall model", wall_model(), false),
+        ("wall model, Spalart-Allmaras", wall_model(), true),
     ]
 }
 
@@ -102,14 +117,15 @@ fn comp_text(c: &CompKernelTable) -> Vec<(&'static str, String)> {
         ("ahead", dbg(&(&c.lk_ah_start, &c.lk_ah_ref, &c.lk_ah_w))),
         ("mixing", dbg(&(&c.mx_start, &c.mx_node, &c.sf_slot))),
         ("energy", dbg(&(&c.eg_start, &c.eg_item))),
+        ("model", dbg(&(c.sa, &c.sa_class, &c.sa_dist, &c.sa_full, &c.sa_ring))),
         ("mask", dbg(&mask)),
     ]
 }
 
 #[test]
 fn one_part_owning_every_cell_is_the_whole_table() {
-    for (name, rule) in rules() {
-        let s = sim(rule);
+    for (name, rule, sa) in rules() {
+        let s = sim(rule, sa);
         let (t, c) = s.kernel_table(slot).expect("whole table");
         let p = s.kernel_table_split(|x| Some(slot(x)), |_| true).expect("part");
         assert_eq!((p.n_own, p.n_col, p.ring_own, p.ring_col), (t.len(), t.len(), c.ring_slot.len(), c.ring_slot.len()), "{name}: tiers");
@@ -204,7 +220,84 @@ fn check_part(name: &str, d: u32, p: &TablePart, t: &KernelTable, c: &CompKernel
             .collect();
         assert_eq!(items, c.eg_item[c.eg_start[g] as usize..c.eg_start[g + 1] as usize].to_vec(), "{name} d{d}: energy items of {g}");
     }
-    format!(
+    // the Spalart-Allmaras model (turbulence.md 9.4): the own cells have the classes of the
+    // whole table, and what their step of nu~ reads is in the part
+    let mut model = String::new();
+    if c.sa {
+        use std::collections::{HashMap, HashSet};
+        assert!(pc.sa, "{name} d{d}: a part without the model");
+        let cell_of = |s: i64| [s % N, (s / N) % N, s / (N * N)];
+        // the table nodes by the slot of their cell (first nodes), the masked cells by slot
+        let whole_node: HashMap<i64, usize> = t.node_slot.iter().enumerate().filter(|x| *x.1 >= 0).map(|(i, &s)| (s, i)).collect();
+        let part_of: HashMap<usize, usize> = p.node_global.iter().enumerate().map(|(k, &i)| (i as usize, k)).collect();
+        let whole_masked: HashSet<i64> = t.node_slot.iter().copied().filter(|&s| s >= 0).chain(c.ring_slot.iter().copied()).collect();
+        let part_masked: HashSet<i64> = pt.node_slot.iter().copied().filter(|&s| s >= 0).chain(pc.ring_slot.iter().copied()).collect();
+        let (mut read, mut given, mut raised) = (0usize, 0usize, 0usize);
+        // the masked cells of the stencil of the cell at slot `s` are masked cells of the part
+        let mut stencil = |s: i64, reach: i64, full: u32, who: &str| {
+            let x = cell_of(s);
+            for dz in -reach..=reach {
+                for dy in -reach..=reach {
+                    for dx in -reach..=reach {
+                        if reach == 1 && (full >> ((dx + 1) + 3 * (dy + 1) + 9 * (dz + 1))) & 1 == 0 {
+                            continue;
+                        }
+                        let y = slot([x[0] + dx, x[1] + dy, x[2] + dz]);
+                        if whole_masked.contains(&y) {
+                            assert!(part_masked.contains(&y), "{name} d{d}: {who} reads nu~ of a masked cell outside the part");
+                            read += 1;
+                        }
+                    }
+                }
+            }
+        };
+        for k in 0..p.n_own {
+            let i = p.node_global[k] as usize;
+            assert_eq!(pc.sa_class[k], c.sa_class[i], "{name} d{d}: class of node {i}");
+            assert_eq!(pc.sa_dist[k].to_bits(), c.sa_dist[i].to_bits(), "{name} d{d}: wall distance of node {i}");
+            assert_eq!(pc.sa_full[k], c.sa_full[i], "{name} d{d}: full cells around node {i}");
+            match pc.sa_class[k] {
+                // quadratic and near: the full cells of the 3 x 3 x 3
+                3 | 5 => {
+                    assert!(pt.node_slot[k] >= 0, "{name} d{d}: node {i} of a full cell without its slot");
+                    stencil(pt.node_slot[k], 1, pc.sa_full[k], &format!("node {i}"));
+                }
+                // upwind: a neighbour that is a node of the wall function has the value of
+                // this step, so the part runs its C2 and C3
+                4 => {
+                    for a in 0..6 {
+                        if pt.grad_wall[k][a] != lbm_wall::sim::kernel_table::NO_WALL {
+                            continue;
+                        }
+                        let r = pt.grad_ref[k][a];
+                        let g = if r >= 0 { whole_node.get(&r).copied() } else { Some((-1 - sec_p[&r]) as usize) };
+                        let Some(g) = g else { continue };
+                        if c.sa_class[g] <= 1 {
+                            let j = *part_of.get(&g).unwrap_or_else(|| panic!("{name} d{d}: node {i} reads node {g} of the wall function, not in the part"));
+                            assert!(j < p.n_col, "{name} d{d}: node {i} reads the given value of node {g}, which the part does not collide");
+                            given += 1;
+                            raised += usize::from(j >= p.n_own);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for r in 0..p.ring_own {
+            let g = p.ring_global[r] as usize;
+            assert_eq!(pc.sa_ring[r], c.sa_ring[g], "{name} d{d}: class of ring cell {g}");
+            let reach = match pc.sa_ring[r] {
+                2 => 2,
+                3 => 1,
+                other => panic!("{name} d{d}: ring cell {g} of class {other}"),
+            };
+            stencil(pc.ring_slot[r], reach, 0x7FF_FFFF, &format!("ring cell {g}"));
+        }
+        model = format!(
+            "; model: own steps of nu~ read {read} masked cells and {given} given values, {raised} of them of nodes the part collides for that"
+        );
+    }
+    let line = format!(
         "{name} d{d}: table nodes {} own / {} collide / {} all, ring cells {} / {} / {}, {} links, {} surfels",
         p.n_own,
         p.n_col,
@@ -214,13 +307,14 @@ fn check_part(name: &str, d: u32, p: &TablePart, t: &KernelTable, c: &CompKernel
         p.ring_global.len(),
         p.link_global.len(),
         p.surfel_global.len()
-    )
+    );
+    line + &model
 }
 
 #[test]
 fn parts_of_four_devices_own_every_cell_once_with_the_operations_of_the_table() {
-    for (name, rule) in rules() {
-        let s = sim(rule);
+    for (name, rule, sa) in rules() {
+        let s = sim(rule, sa);
         let (t, c) = s.kernel_table(slot).expect("whole table");
         let parts: Vec<TablePart> = (0..4u32)
             .map(|d| {

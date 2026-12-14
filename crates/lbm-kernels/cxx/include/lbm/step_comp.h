@@ -3,9 +3,11 @@
 // does each GPU thread. They follow lbm_comp::CompSim::step operation by operation:
 //
 //   macro_cell    density, velocity, theta and A into M; A and E synchronised (spec 6.4);
+//                 with the Spalart-Allmaras model the copy of nu~ into M;
 //   collide_cell  gradients, sensor, blend factor and defect source from M, collision, push of
 //                 the 27 post-collision values into F_dst, the new A (semi-Lagrangian step
-//                 with conduction and dissipation);
+//                 with conduction and dissipation); with the model its eddy viscosity in the
+//                 collision and the new nu~ (docs/spec/turbulence.md 9.3);
 //   flux_cell     the total-energy fluxes through the cell's +x, +y, +z faces into the flux
 //                 buffer (spec 6.4, 13.4): every face is computed once;
 //   energy_cell   E minus the fluxes through the cell's six faces (the work of the body force
@@ -27,6 +29,7 @@
 #pragma once
 
 #include "comp.h"
+#include "sa.h"
 #include "storage.h"
 
 namespace lbm {
@@ -36,7 +39,7 @@ namespace comp {
 struct View {
     const void* f_src;
     void* f_dst;
-    double* m;     // [P][6][64]
+    double* m;     // [P][8][64]
     double* a;     // [P][64]
     int64_t* e;    // [P][64]
     int64_t* flux; // [P][3][64]
@@ -48,6 +51,10 @@ struct View {
     // [P][3]: patch coordinates at the level in the frame of the body force (docs/spec/
     // force.md 2.4, F-D2); read only with LBM_FORCE_FIELD, may be null otherwise.
     const int32_t* origin = nullptr;
+    // The Spalart-Allmaras model (docs/spec/turbulence.md 9.1), read only with prm.sa != 0:
+    // nu~ [P][64] in the lattice units of level 0 and the wall distance [P][64] in cells.
+    double* nt = nullptr;
+    const float* dist = nullptr;
 };
 
 // True when the wall stage takes cell c of patch p: the passes skip it.
@@ -215,6 +222,9 @@ LBM_HD LBM_INLINE void macro_cell(const View& v, const S& st, const lbm_comp_par
     m[4 * PATCH_CELLS] = theta;
     m[5 * PATCH_CELLS] = a;
     m[6 * PATCH_CELLS] = rpow;
+    // nu~ of the step: the cells around read it from M while the collision pass writes nt.
+    // 0 without the model: the pass writes every value of M
+    m[(size_t)MC_NT * PATCH_CELLS] = prm.sa != LBM_COMP_SA_OFF ? v.nt[ic] : 0.0;
     if (sync) {
         v.a[ic] = a;
         v.e[ic] = e;
@@ -412,7 +422,155 @@ LBM_HD LBM_INLINE void cell_inputs(const View& v, CellRef self, const Mac& m,
     ex.sigma = sigma;
 }
 
-// Collision pass for one cell (lbm_comp::CompSim::update_cell, then the push).
+// ------------------------------------------------ Spalart-Allmaras model (turbulence.md 9.3)
+//
+// The functions follow lbm_wall::sim::WallSim::sa_node_with (crates/lbm-wall/src/sim.rs)
+// operation by operation. nu~ of the step is read from M (MC_NT, the copy of the macroscopic
+// pass) and scaled to the lattice units of the level.
+
+// nu~ of cell r before the step, lattice units of the level.
+LBM_HD LBM_INLINE double sa_value(const View& v, const lbm_comp_params& prm, CellRef r) {
+    return prm.sa_scale * mval(v, r, MC_NT);
+}
+
+// Eddy viscosity of the model in a cell without a wall function, from M: nu~ f_v1(nu~ / nu)
+// with the molecular viscosity of the cell, as its collision takes it.
+LBM_HD LBM_INLINE double sa_eddy(const View& v, const lbm_comp_params& prm, CellRef r) {
+    const double rho = 1.0 + mval(v, r, MC_DRHO);
+    const double nu = kinematic_viscosity(prm, rho, mval(v, r, MC_THETA));
+    return sa::eddy_viscosity(sa_value(v, prm, r), nu);
+}
+
+// floor(d) limited to -1..0 (Rust's `(d.floor() as i32).clamp(-1, 0)`, NaN gives 0).
+LBM_HD LBM_INLINE int sa_cell_below(double d) {
+    const double f = floor(d);
+    if (!(f == f)) return 0;
+    if (f < -1.0) return -1;
+    if (f > 0.0) return 0;
+    return (int)f;
+}
+
+// nu~ at the departure point `dep` of cell r by cubic interpolation over 4^3 cells, bound by
+// the 2^3 cells around the point (class cubic: every cell of the 5^3 around r is a full cell).
+LBM_HD LBM_INLINE double sa_advect_cubic(const View& v, const lbm_comp_params& prm, CellRef r,
+                                         const double* dep, double x) {
+    const Stencil1 sx = axis_stencil(dep[0]);
+    const Stencil1 sy = axis_stencil(dep[1]);
+    const Stencil1 sz = axis_stencil(dep[2]);
+    double acc = 0.0;
+    double lo = INFINITY, hi = -INFINITY;
+    for (int kz = 0; kz < 4; ++kz) {
+        for (int ky = 0; ky < 4; ++ky) {
+            const double wyz = sy.w[ky] * sz.w[kz];
+            for (int kx = 0; kx < 4; ++kx) {
+                const CellRef n =
+                    cell_at(v, r.p, r.c, sx.i0 - 1 + kx, sy.i0 - 1 + ky, sz.i0 - 1 + kz);
+                const double vj = sa_value(v, prm, n);
+                acc += sx.w[kx] * wyz * (vj - x);
+                const bool inner = (kx == 1 || kx == 2) && (ky == 1 || ky == 2) &&
+                                   (kz == 1 || kz == 2);
+                if (inner) {
+                    // comparisons, not fmin and fmax: the same zero on every machine
+                    if (vj < lo) lo = vj;
+                    if (vj > hi) hi = vj;
+                }
+            }
+        }
+    }
+    double a = x + acc;
+    if (lo <= hi) {
+        if (a < lo) a = lo;
+        if (a > hi) a = hi;
+    }
+    return a;
+}
+
+// nu~ at the departure point by quadratic interpolation over the 3^3 values
+// val[(dx + 1) + 3 (dy + 1) + 9 (dz + 1)] around a cell, bound by the 2^3 values around the
+// point (classes quadratic and near).
+LBM_HD LBM_INLINE double sa_advect_quadratic(const double* val, const double* dep, double x) {
+    double w[3][3];
+    for (int a = 0; a < 3; ++a) sa::quadratic_weights(dep[a], w[a]);
+    double acc = 0.0;
+    for (int kz = 0; kz < 3; ++kz) {
+        for (int ky = 0; ky < 3; ++ky) {
+            const double wyz = w[1][ky] * w[2][kz];
+            for (int kx = 0; kx < 3; ++kx) {
+                acc += w[0][kx] * wyz * (val[kx + 3 * ky + 9 * kz] - x);
+            }
+        }
+    }
+    const int i0[3] = {sa_cell_below(dep[0]), sa_cell_below(dep[1]), sa_cell_below(dep[2])};
+    double lo = INFINITY, hi = -INFINITY;
+    for (int kz = 0; kz < 2; ++kz) {
+        for (int ky = 0; ky < 2; ++ky) {
+            for (int kx = 0; kx < 2; ++kx) {
+                const double vj =
+                    val[(i0[0] + kx + 1) + 3 * (i0[1] + ky + 1) + 9 * (i0[2] + kz + 1)];
+                if (vj < lo) lo = vj;
+                if (vj > hi) hi = vj;
+            }
+        }
+    }
+    double a = x + acc;
+    if (lo <= hi) {
+        if (a < lo) a = lo;
+        if (a > hi) a = hi;
+    }
+    return a;
+}
+
+// The six axis neighbours -x, +x, -y, +y, -z, +z out of the 3^3 values of sa_advect_quadratic.
+LBM_HD LBM_INLINE void sa_six(const double* val, double* nb) {
+    nb[0] = val[12];
+    nb[1] = val[14];
+    nb[2] = val[10];
+    nb[3] = val[16];
+    nb[4] = val[4];
+    nb[5] = val[22];
+}
+
+// First-order upwind value from the six neighbour values nb (class upwind; a wall face
+// passes x).
+LBM_HD LBM_INLINE double sa_advect_upwind(const double* nb, const double* u, double x) {
+    double a = x;
+    for (int k = 0; k < 3; ++k) {
+        const double up = nb[2 * k + (u[k] > 0.0 ? 0 : 1)];
+        a -= fabs(u[k]) * (x - up);
+    }
+    return a;
+}
+
+// Wall distance of cell r in cells of the level.
+LBM_HD LBM_INLINE double sa_distance(const View& v, CellRef r) {
+    return (double)v.dist[(size_t)r.p * PATCH_CELLS + r.c];
+}
+
+// The new nu~ of a cell of class cubic in the lattice units of the level: G and `nu` (the
+// molecular viscosity) are those of the cell's collision.
+LBM_HD LBM_INLINE double sa_step_cubic(const View& v, const lbm_comp_params& prm, CellRef r,
+                                       const Mac& m, const double* G, double nu) {
+    const double x = sa_value(v, prm, r);
+    double dep[3];
+    sa::departure(m.u, G, dep);
+    const double advected = sa_advect_cubic(v, prm, r, dep, x);
+    double nb[6];
+    for (int a = 0; a < 3; ++a) {
+        nb[2 * a] = sa_value(v, prm, along(v, r, a, -1));
+        nb[2 * a + 1] = sa_value(v, prm, along(v, r, a, 1));
+    }
+    return sa::step(nu, x, advected, nb, sa::vorticity(G), sa_distance(v, r));
+}
+
+// Stores nu~ of cell r given in the lattice units of the level.
+LBM_HD LBM_INLINE void sa_store(const View& v, const lbm_comp_params& prm, CellRef r,
+                                double x) {
+    v.nt[(size_t)r.p * PATCH_CELLS + r.c] = x / prm.sa_scale;
+}
+
+// Collision pass for one cell (lbm_comp::CompSim::update_cell, then the push). With the
+// Spalart-Allmaras model the cell is one of class cubic without a wall function: every cell
+// that sees a wall or has a cell that is not full within two cells is the wall stage's.
 template <int L, class S>
 LBM_HD LBM_INLINE void collide_cell(const View& v, const S& st, const lbm_comp_params& prm,
                                     patch_t p, uint32_t c) {
@@ -427,7 +585,18 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const S& st, const lbm_comp_p
     load_f<L>(v, st, self, f);
     centre_of(v, prm, self, x);
     lbm_comp_collision col;
-    collide(prm, f, ex, G, grho, has_grad, x, out, col);
+    if (sa_on(prm)) {
+        // the model's eddy viscosity joins the viscosity of the collision, WALE is left out
+        // (CompWallSim::collide_node); ex keeps the molecular one for the A step
+        const double nu_t = sa::eddy_viscosity(sa_value(v, prm, self), ex.nu);
+        lbm_comp_extras exc = ex;
+        exc.nu = ex.nu + nu_t;
+        collide_with(prm, f, exc, G, grho, has_grad, x, out, col, false);
+        col.nu_t = nu_t;
+        if (!sa_hold(prm)) sa_store(v, prm, self, sa_step_cubic(v, prm, self, m, G, ex.nu));
+    } else {
+        collide(prm, f, ex, G, grho, has_grad, x, out, col);
+    }
 
     const double a_new = (has(prm, LBM_COMP_ENTROPY) && prm.gamma != 1.0)
                              ? entropy_step(v, self, m, G, has_grad, ex, col, prm)
@@ -485,7 +654,10 @@ LBM_HD LBM_INLINE FaceTerms face_terms(const View& v, const lbm_comp_params& prm
     double u_f[3];
     for (int k = 0; k < 3; ++k) u_f[k] = (ml.u[k] + mr.u[k]) * 0.5;
     double nu_t = 0.0;
-    if (prm.c_wale != 0.0) {
+    if (sa_on(prm)) {
+        // the eddy viscosity of the collision of the two cells (turbulence.md 8, 9.3)
+        nu_t = (sa_eddy(v, prm, l) + sa_eddy(v, prm, r)) * 0.5;
+    } else if (prm.c_wale != 0.0) {
         // face gradient g[3 d + k] = d u_k / d x_d
         double g[9];
         for (int d = 0; d < 3; ++d) {

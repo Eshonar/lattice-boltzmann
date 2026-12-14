@@ -299,6 +299,8 @@ LBM_HD LBM_INLINE void macro_cell(const View& v, const lbm_comp_params& prm, pat
     m[4 * PATCH_CELLS] = mac.theta;
     m[5 * PATCH_CELLS] = mac.a;
     m[6 * PATCH_CELLS] = mac.rpow;
+    // nu~ of the step, as step_comp.h's macro_cell (fp64 on this path too, turbulence.md 9.7)
+    m[(size_t)MC_NT * PATCH_CELLS] = prm.sa != LBM_COMP_SA_OFF ? v.nt[ic] : 0.0;
     if (sync) {
         v.a[ic] = mac.a;
         v.e[ic] = mac.e;
@@ -560,7 +562,11 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const lbm_comp_params& prm, p
     lbm_comp_int_scalars s;
     s.theta = ex.theta;
     s.nu = ex.nu;
-    s.nu_t = (has_grad && prm.c_wale != 0.0) ? wale_ref(G, prm.c_wale) : 0.0;
+    // with the Spalart-Allmaras model its eddy viscosity instead of WALE, as step_comp.h's
+    // collide_cell; a nu~ that is not finite or too large ends in R4 through nu + nu_t
+    const bool model = sa_on(prm);
+    s.nu_t = model ? sa::eddy_viscosity(sa_value(v, prm, self), ex.nu)
+                   : (has_grad && prm.c_wale != 0.0) ? wale_ref(G, prm.c_wale) : 0.0;
     s.zeta_a = ex.zeta_a;
     s.sigma = ex.sigma;
     for (int a = 0; a < 3; ++a) s.source[a] = ex.source[a];
@@ -585,6 +591,8 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const lbm_comp_params& prm, p
     flags |= collide_scalars(prm, df, s, has_grad ? g : nullptr, x, out, col);
     // the work of the body force joins E here (force.md 2.3, F-D1)
     if (forced(prm) && dual(prm)) add_work(v.e + (size_t)p * PATCH_CELLS + c, col.work_e);
+    // the step of nu~ in fp64, from M: the same operations as on the fp64 path
+    if (model && !sa_hold(prm)) sa_store(v, prm, self, sa_step_cubic(v, prm, self, m, G, ex.nu));
 
     const double a_new = has(prm, LBM_COMP_ENTROPY)
                              ? entropy_step(v, self, m, G, has_grad, ex, col, prm)

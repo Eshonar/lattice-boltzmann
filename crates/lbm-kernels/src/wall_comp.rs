@@ -46,6 +46,13 @@ pub struct LbmWallCompTable {
     pub sf_slot: *const i64,
     pub eg_start: *const i64,
     pub eg_item: *const i64,
+    /// 1 with the four arrays of the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4),
+    /// else 0 and the arrays are not read.
+    pub sa: i64,
+    pub sa_class: *const u8,
+    pub sa_ring: *const u8,
+    pub sa_dist: *const f64,
+    pub sa_full: *const u32,
 }
 
 /// `lbm_wall_comp_params`: the compressible level's parameters and Spalding's constants.
@@ -91,6 +98,9 @@ pub const LBM_WALL_COMP_BUF_RING_NU_T: i32 = 17;
 pub const LBM_WALL_COMP_BUF_LINK_FLUX: i32 = 18;
 /// Two per mixing slot (`em`, `ew`), int64.
 pub const LBM_WALL_COMP_BUF_MIX_FLUX: i32 = 19;
+/// `nu~` of the Spalart-Allmaras model as stored (lattice units of level 0); the level needs
+/// the model's fields.
+pub const LBM_WALL_COMP_BUF_NT: i32 = 20;
 
 /// The stages of one step before the collision pass, in order.
 pub const BEFORE_COLLISION: [i32; 5] = [
@@ -201,6 +211,7 @@ fn buf_shape(buf: i32) -> Option<(usize, bool)> {
         | LBM_WALL_COMP_BUF_NU_W
         | LBM_WALL_COMP_BUF_THETA_W
         | LBM_WALL_COMP_BUF_U_S
+        | LBM_WALL_COMP_BUF_NT
         | LBM_WALL_COMP_BUF_RING_NU_T => (1, false),
         _ => return None,
     })
@@ -787,12 +798,13 @@ unsafe extern "C" {
 }
 
 /// Words of a row transfer of `n_rows` rows: 27 for F (the raw slots), one for A (the bits of
-/// f64) and E (int64).
+/// f64), E (int64) and `nu~` of the Spalart-Allmaras model (the bits of f64,
+/// `docs/spec/turbulence.md` 9.4).
 fn row_words(buf: i32, n_rows: usize, who: &str) -> Result<usize, KernelError> {
     match buf {
         LBM_WALL_COMP_BUF_F => Ok(lbm_core::Q * n_rows),
-        LBM_WALL_COMP_BUF_A | LBM_WALL_COMP_BUF_E => Ok(n_rows),
-        _ => Err(KernelError::invalid(format!("{who}: buffer {buf} (rows of F, A or E)"))),
+        LBM_WALL_COMP_BUF_A | LBM_WALL_COMP_BUF_E | LBM_WALL_COMP_BUF_NT => Ok(n_rows),
+        _ => Err(KernelError::invalid(format!("{who}: buffer {buf} (rows of F, A, E or nu~)"))),
     }
 }
 

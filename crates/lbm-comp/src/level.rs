@@ -32,6 +32,7 @@ use crate::force::{
     ForceStep, LBM_FORCE_FIELD, forced, kick_velocity, owes, pend_velocity, stored_velocity,
 };
 use crate::params::{CompParams, DefectScheme, EnergyScheme};
+use crate::sa::{eddy_viscosity, floor0};
 use crate::sim::sensor_of;
 use crate::thermo::{
     ENERGY_NONE, energy_to_f64, energy_to_fix_checked, kinematic_viscosity, kinetic_energy,
@@ -55,6 +56,11 @@ pub struct LevelParams {
     pub par: CompParams,
     pub force: ForceStep,
     pub use_grad: bool,
+    /// The Spalart-Allmaras model on the level (`docs/spec/turbulence.md` 9.5): `sa_scale`,
+    /// the factor from the stored `nu~` to that of the level's lattice units (`2^l`). With it
+    /// the eddy viscosity of a cell's `nu~` takes the place of WALE in the rates of
+    /// [`rebuild_about`], and the transfers carry `nu~`. `None`: no model.
+    pub sa: Option<f64>,
 }
 
 /// Macroscopic state of one cell and its gradients, in the lattice units of its level. `u`
@@ -68,6 +74,9 @@ pub struct CellState {
     pub grad_u: [[f64; 3]; 3],
     pub grad_rho: [f64; 3],
     pub grad_theta: [f64; 3],
+    /// `nu~` of the Spalart-Allmaras model in the lattice units of the level; read only with
+    /// [`LevelParams::sa`].
+    pub nt: f64,
 }
 
 /// Defect source `S_a = d_a Gamma_a` of a cell from its gradients (spec 15.1), with
@@ -173,8 +182,12 @@ pub fn rebuild_about(
     let has_src = *src != [0.0; 3];
     let g = &s.grad_u;
 
-    // rates of the first collision
-    let nu_t = if lv.use_grad && par.base.c_wale != 0.0 {
+    // rates of the first collision; with the Spalart-Allmaras model the eddy viscosity of the
+    // cell's nu~ in place of WALE, as the collision of the cell takes it (turbulence.md 9.5)
+    let nu_mol = kinematic_viscosity(par, rho, theta);
+    let nu_t = if lv.sa.is_some() {
+        eddy_viscosity(s.nt, nu_mol)
+    } else if lv.use_grad && par.base.c_wale != 0.0 {
         wale(g, par.base.c_wale)
     } else {
         0.0
@@ -184,7 +197,7 @@ pub fn rebuild_about(
     } else {
         (0.0, 0.0)
     };
-    let nu_eff = kinematic_viscosity(par, rho, theta) + nu_t;
+    let nu_eff = nu_mol + nu_t;
     let (omega1, omega2, _) = rates(par, theta, nu_eff, zeta_a);
     let rt = rho * theta;
     let rtg = rt * gb;
@@ -358,6 +371,12 @@ pub struct ProlongInput {
     /// Centre of the fine cell in level-0 cells (force.md 2.4), read only with
     /// `LBM_FORCE_FIELD`.
     pub x: [f64; 3],
+    /// The stored `nu~` of the Spalart-Allmaras model (lattice units of level 0) of the stencil
+    /// cells, read only with the model of the fine level ([`LevelParams::sa`]) and a whole
+    /// stencil: the sixth quantity of the kernels' stencil (`docs/spec/turbulence.md` 9.5).
+    pub nt: [f64; STENCIL],
+    /// The same of the coarse cell that holds the fine cell.
+    pub nt_holder: f64,
 }
 
 /// A ghost cell made by [`prolong_cell`].
@@ -370,6 +389,9 @@ pub struct Prolonged {
     /// False when the holder cell was used (stencil not whole, or `A <= 0` or `rho <= 0` at
     /// the fine centre).
     pub from_stencil: bool,
+    /// Stored `nu~` of the cell (lattice units of level 0): the interpolant or the holder's
+    /// value, not below zero; 0 without the model.
+    pub nt: f64,
 }
 
 /// The state of a ghost cell (spec 15.3) in the fine level's units: `drho`, `u` and `A` of the
@@ -400,10 +422,21 @@ pub fn prolong_state(
         q = inp.holder;
         d = [[0.0; 3]; PROLONG_QUANTITIES];
     }
+    // nu~ of the Spalart-Allmaras model (turbulence.md 9.5): the interpolant of the stencil
+    // the five quantities took, or the holder's value with theirs, not below zero, in the
+    // lattice units of the fine level
+    let nt = match fine.sa {
+        Some(scale) => {
+            let stored = if from_stencil { interpolate(&inp.nt, &w).0 } else { inp.nt_holder };
+            scale * floor0(stored)
+        }
+        None => 0.0,
+    };
     // fine lattice units: a fine cell is half a coarse cell
     let mut s = CellState {
         drho: q[0],
         u: [q[1], q[2], q[3]],
+        nt,
         ..CellState::default()
     };
     // inp.x is read only with LBM_FORCE_FIELD
@@ -462,6 +495,10 @@ pub fn prolong_cell(
         f: rebuild_about(lat, fine, &s, &w, &src),
         a,
         from_stencil,
+        nt: match fine.sa {
+            Some(scale) => s.nt / scale,
+            None => 0.0,
+        },
     }
 }
 
@@ -517,6 +554,8 @@ pub struct Children {
     /// Centre of the covered (coarse) cell in level-0 cells (force.md 2.4), read only with
     /// `LBM_FORCE_FIELD`; the children lie a quarter of a coarse cell off it.
     pub x: [f64; 3],
+    /// Stored `nu~` of the children, read only with the model of the coarse level.
+    pub nt: [f64; OCTANTS],
 }
 
 /// A covered cell made by [`restrict_cell`].
@@ -530,6 +569,8 @@ pub struct Restricted {
     /// The temperature ratio the distribution was built with (the macroscopic pass's choice
     /// from `e` and `a`).
     pub theta: f64,
+    /// Stored `nu~`: the mass-weighted mean of the fluid children; 0 without the model.
+    pub nt: f64,
 }
 
 /// Fine to coarse (spec 15.4): density averaged, velocity mass-weighted, `E` and `r` summed
@@ -634,6 +675,12 @@ pub fn restrict_cell(
         }
     }
     let a = restrict_entropy(&drho_f, &ch.a, &ch.fluid);
+    // nu~ (turbulence.md 9.5): the mass-weighted mean of the fluid children, as A
+    let nt = if coarse.sa.is_some() { restrict_entropy(&drho_f, &ch.nt, &ch.fluid) } else { 0.0 };
+    s.nt = match coarse.sa {
+        Some(scale) => scale * nt,
+        None => 0.0,
+    };
     s.theta = theta_of(&coarse.par, 1.0 + s.drho, &w_c, e, a);
     // gradients in coarse cell units: (sum over the upper four - sum over the lower four) / 2
     if n_fluid == 8 {
@@ -670,6 +717,7 @@ pub fn restrict_cell(
         r,
         a,
         theta: s.theta,
+        nt,
     })
 }
 

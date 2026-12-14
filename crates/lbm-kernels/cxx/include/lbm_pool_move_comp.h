@@ -34,7 +34,7 @@ typedef struct lbm_pool_comp_move_fields {
     const uint8_t* flags;     // [n_slots][64]
     const lbm_nbr_t* nbr_old; // [n_slots][27]: CPU only (the GPU reads the tree's table)
     uint64_t n_slots;
-    int32_t n_macro;          // 6 or 7 (compressible.md 13.3)
+    int32_t n_macro;          // 6, 7 or 8 (compressible.md 13.3, turbulence.md 9.1)
     int32_t levels_below;     // L - l for the level l of the listed nodes: 0 .. 10
 } lbm_pool_comp_move_fields;
 

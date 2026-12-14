@@ -231,7 +231,27 @@ pub struct CompKernelTable {
     /// Wall mask of the level: the first nodes of the table, the ring cells and the solid
     /// cells.
     pub mask: Vec<u64>,
+    /// The stepper has the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4): the four
+    /// arrays below are filled.
+    pub sa: bool,
+    /// Class of every table node in the step of `nu~`: [`SA_K_GIVEN`], [`SA_K_CURVE`], or
+    /// the class of [`WallSim::sa_node_classes`] of a node that solves the model (2 cubic,
+    /// 3 quadratic, 4 upwind, 5 quadratic with the wall curve).
+    pub sa_class: Vec<u8>,
+    /// The same of every ring cell (2, 3 or 4).
+    pub sa_ring: Vec<u8>,
+    /// Wall distance of every table node, cells.
+    pub sa_dist: Vec<f64>,
+    /// Per table node, bit `(dx + 1) + 3 (dy + 1) + 9 (dz + 1)`: that cell of the `3^3` around
+    /// is a full cell (read with class 5).
+    pub sa_full: Vec<u32>,
 }
+
+/// [`CompKernelTable::sa_class`] of a node of the wall function that holds
+/// `nu~ = kappa u_tau sqrt(rho_w / rho) d`.
+pub const SA_K_GIVEN: u8 = 0;
+/// [`CompKernelTable::sa_class`] of a cut cell that holds the wall curve of its sampling node.
+pub const SA_K_CURVE: u8 = 1;
 
 impl CompKernelTable {
     /// Gives back the spare capacity of every array (a table kept for long).
@@ -258,6 +278,10 @@ impl CompKernelTable {
         self.eg_start.shrink_to_fit();
         self.eg_item.shrink_to_fit();
         self.mask.shrink_to_fit();
+        self.sa_class.shrink_to_fit();
+        self.sa_ring.shrink_to_fit();
+        self.sa_dist.shrink_to_fit();
+        self.sa_full.shrink_to_fit();
     }
 }
 
@@ -308,6 +332,10 @@ impl CompWallSim {
         );
         assert!(sim.use_gradient, "compressible walls: gradients must be on");
         assert!(sim.blend.is_none() && sim.eddy.is_none(), "compressible walls: no experiment rules");
+        assert!(
+            sim.sa.is_none() || sim.params.c_wale == par.base.c_wale,
+            "compressible walls: the Spalart-Allmaras model blends with the WALE of the stepper"
+        );
         if matches!(sim.rule, WallRule::WallModel { .. }) {
             assert!(
                 sim.variant == WallModelVariant::SPEC || sim.variant == WallModelVariant::SURFEL,
@@ -896,7 +924,97 @@ impl CompWallSim {
                 ct.mask[(s >> 6) as usize] |= 1u64 << (s & 63);
             }
         }
+        self.kernel_table_sa(&t, &mut ct)?;
         Ok((t, ct))
+    }
+
+    /// The part of the table for the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4):
+    /// the classes of the masked cells and what their step reads. The kernels take the
+    /// unshielded model with the solved wall condition (4.1); every cell outside the mask
+    /// must have the 125 full cells of the cubic stencil around it.
+    ///
+    /// A box that is a part of a level (the walls of the pool: a band around the bodies, a
+    /// box with open faces) gets the classes of the whole level. The stepper's own classes
+    /// count the cells outside the box as missing, but they are full cells of the level: a
+    /// stencil leaves the box only on the fluid side (a cell without fluid within two cells of
+    /// a node lies within two cells of a cell the surface meets, inside every band), and the
+    /// ghost nodes of the box are regular cells of the level.
+    fn kernel_table_sa(&self, t: &KernelTable, ct: &mut CompKernelTable) -> Result<(), String> {
+        let sim = &self.sim;
+        let Some(model) = sim.spalart_allmaras() else {
+            return Ok(());
+        };
+        if model.outer != super::SaOuter::Rans
+            || model.wall_nodes != (super::SaWallNodes::Solved { model_eddy: false })
+        {
+            return Err("the compressible kernels take the Spalart-Allmaras model without shielding and \
+                        with the solved wall condition (SaOuter::Rans, SaWallNodes::Solved { model_eddy: false })"
+                .into());
+        }
+        let geo = &sim.geo;
+        let full_cell = |cell: [i64; 3]| {
+            if self.outside(cell) {
+                return true;
+            }
+            let r = geo.nodes_of(cell);
+            r.len() == 1 && (geo.nodes[r.start].ghost || geo.nodes[r.start].volume == 1.0)
+        };
+        // the class of a node and the full cells of the 3 x 3 x 3 around it
+        let class_of = |b: usize| -> (u8, u32) {
+            if self.part {
+                return sim.sa_class_with(b, full_cell);
+            }
+            let mut full = 0u32;
+            for k in 0..27usize {
+                let (dx, dy, dz) = (k % 3 + 1, (k / 3) % 3 + 1, k / 9 + 1);
+                if sim.sa_stencil[b][dz * 25 + dy * 5 + dx] != u32::MAX {
+                    full |= 1 << k;
+                }
+            }
+            (sim.sa_class[b], full)
+        };
+        ct.sa = true;
+        for &node in &t.node {
+            let b = node as usize;
+            let w = &sim.wall[b];
+            let sn = w.sample.0 as usize;
+            let (own, full) = class_of(b);
+            let class = match own {
+                super::SA_WALL if sn != b && sim.sa_band[sn] => SA_K_CURVE,
+                super::SA_WALL => SA_K_GIVEN,
+                super::SA_GHOST => return Err(format!("table node {b}: a boundary node")),
+                c => c,
+            };
+            let whole_cell = matches!(class, super::SA_CUBIC | super::SA_QUADRATIC | super::SA_NEAR);
+            if whole_cell && t.storage[b] < 0 {
+                return Err(format!("table node {b}: a full cell outside the patch slots"));
+            }
+            ct.sa_class.push(class);
+            ct.sa_dist.push(sim.sa_dist[b]);
+            ct.sa_full.push(full);
+        }
+        for &node in &ct.ring_node {
+            let class = class_of(node as usize).0;
+            if !matches!(class, super::SA_CUBIC | super::SA_QUADRATIC | super::SA_UPWIND) {
+                return Err(format!("ring node {node}: class {class} of the Spalart-Allmaras step"));
+            }
+            ct.sa_ring.push(class);
+        }
+        let mut masked = vec![false; geo.nodes.len()];
+        for &node in t.node.iter().chain(ct.ring_node.iter()) {
+            masked[node as usize] = true;
+        }
+        let bad = (0..geo.nodes.len()).into_par_iter().find_map_first(|b| {
+            if masked[b] || geo.nodes[b].ghost {
+                return None;
+            }
+            let class = class_of(b).0;
+            (class != super::SA_CUBIC).then_some((b, class))
+        });
+        if let Some((b, class)) = bad {
+            return Err(format!("node {b}: class {class} of the Spalart-Allmaras step outside the mask"));
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------ the step
@@ -911,7 +1029,12 @@ impl CompWallSim {
         if matches!(self.sim.rule, WallRule::WallModel { .. }) {
             self.wall_functions();
         }
+        // the Spalart-Allmaras model (`docs/spec/turbulence.md` 5.4, 8): the values of the
+        // cut cells before the collision, the step of nu~ from the state of the collision
+        let sa_local = self.sim.sa.is_some().then(|| self.sa_local());
+        self.sim.sa_boundary_with(sa_local.as_deref());
         self.collide_pass(&fs);
+        self.sim.sa_step_with(sa_local.as_deref());
         let moves = if matches!(self.sim.rule, WallRule::WallModel { .. }) && self.sim.variant.surfel {
             self.reflect_surfel_pass()
         } else {
@@ -1122,6 +1245,52 @@ impl CompWallSim {
     /// Collision of node `b` (`lbm_comp::sim::CompSim` cell update without the entropy step);
     /// a wall-model node takes the compressible wall-law eddy viscosity instead of WALE
     /// (spec 8.6, 3).
+    /// Eddy viscosity of the compressible wall law at node `b` (spec 8.6), for the density
+    /// `rho` and the molecular viscosity `nu` of the node:
+    /// `mu + mu_t = mu_w sqrt(rho / rho_w) (1 + nu_t+(y+))`, not below 0.
+    fn wall_law_eddy(&self, b: usize, rho: f64, nu: f64) -> f64 {
+        let WallRule::WallModel { law, .. } = self.sim.rule else {
+            return 0.0;
+        };
+        let w = &self.sim.wall[b];
+        let cw = &self.node_wall[b];
+        let yp = w.distance.max(0.0) * w.u_tau / cw.nu_w;
+        let mu_w = cw.rho_w * cw.nu_w;
+        let mu_t = mu_w * (rho / cw.rho_w).sqrt() * (1.0 + law.eddy_ratio(yp)) - rho * nu;
+        mu_t.max(0.0) / rho
+    }
+
+    /// `[nu, slope, k]` of every node for the step of the Spalart-Allmaras model
+    /// (`docs/spec/turbulence.md` 8): the molecular viscosity of the node and, where the node
+    /// has a wall function, the velocity slope of the compressible wall law at the node,
+    /// `tau_w / (mu + mu_t)`, and the slope of `nu~` at the wall,
+    /// `kappa u_tau sqrt(rho_w / rho)`.
+    fn sa_local(&self) -> Vec<[f64; 3]> {
+        let par = &self.par;
+        let one = |b: usize| {
+            let m = &self.m[b];
+            let rho = 1.0 + m[M_DRHO];
+            let nu = kinematic_viscosity(par, rho, m[M_THETA]);
+            let w = &self.sim.wall[b];
+            if w.area <= 0.0 {
+                return [nu, 0.0, 0.0];
+            }
+            let cw = &self.node_wall[b];
+            let nu_t = self.wall_law_eddy(b, rho, nu);
+            [
+                nu,
+                cw.tau_w / (rho * (nu + nu_t)),
+                crate::sa::KAPPA * w.u_tau * (cw.rho_w / rho).sqrt(),
+            ]
+        };
+        let nn = self.sim.geo.nodes.len();
+        if nn < PARALLEL_MIN_NODES {
+            (0..nn).map(one).collect()
+        } else {
+            (0..nn).into_par_iter().map(one).collect()
+        }
+    }
+
     fn collide_node(&self, b: usize, fs: &ForceStep) -> ([f64; Q], f64, f64) {
         let par = &self.par;
         let m = &self.m[b];
@@ -1147,19 +1316,20 @@ impl CompWallSim {
         };
         let x = self.node_centre(b, fs);
         let w = &self.sim.wall[b];
+        let sa = self.sim.sa.as_ref();
+        // with the Spalart-Allmaras model the nodes that see the wall keep the wall law's
+        // eddy viscosity (`docs/spec/turbulence.md` 4.1), the others take the model's
         let wall_law = matches!(self.sim.rule, WallRule::WallModel { .. })
             && w.area > 0.0
-            && par.base.c_wale != 0.0
-            && self.sim.wall_eddy == super::WallNodeEddy::WallLaw;
-        if wall_law {
-            let WallRule::WallModel { law, .. } = self.sim.rule else {
-                unreachable!()
+            && match sa {
+                Some(sa) => self.sim.sa_keeps_wall_law(b, sa),
+                None => par.base.c_wale != 0.0 && self.sim.wall_eddy == super::WallNodeEddy::WallLaw,
             };
-            let cw = &self.node_wall[b];
-            let yp = w.distance.max(0.0) * w.u_tau / cw.nu_w;
-            let mu_w = cw.rho_w * cw.nu_w;
-            let mu_t = mu_w * (rho / cw.rho_w).sqrt() * (1.0 + law.eddy_ratio(yp)) - rho * nu;
-            let nu_t = mu_t.max(0.0) / rho;
+        if wall_law || sa.is_some() {
+            let nu_t = match sa {
+                Some(sa) if !wall_law => self.sim.sa_model_eddy(b, &grad, sa, nu, par.base.c_wale).0,
+                _ => self.wall_law_eddy(b, rho, nu),
+            };
             let mut pw = *par;
             pw.base.c_wale = 0.0;
             ex.nu = nu + nu_t;
@@ -1751,7 +1921,10 @@ impl CompWallSim {
             }
         }
         let nu = kinematic_viscosity(par, rho_f, theta_f);
-        let nu_t = if par.base.c_wale != 0.0 {
+        let nu_t = if self.sim.sa.is_some() {
+            // the eddy viscosity of the collision of the two nodes (`turbulence.md` 8)
+            (self.nu_t[l] + self.nu_t[r]) * 0.5
+        } else if par.base.c_wale != 0.0 {
             wale(&g, par.base.c_wale)
         } else {
             0.0

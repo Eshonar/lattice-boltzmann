@@ -32,6 +32,9 @@ struct lbm_gpu_comp {
     lbm::nbr_t* nbr = nullptr;
     uint32_t* range = nullptr; // one word: the range record of the integer path (spec 17.8)
     int32_t* origin = nullptr; // patch origins [P][3] for LBM_FORCE_FIELD, or null (force.md 2.4)
+    // the Spalart-Allmaras model (turbulence.md 9.1): allocated by their first upload
+    double* nt = nullptr;      // nu~ [P][64]
+    float* dist = nullptr;     // wall distance [P][64]
     cudaStream_t stream = nullptr;
     cudaEvent_t ev_start = nullptr;
     cudaEvent_t ev_stop = nullptr;
@@ -45,6 +48,8 @@ constexpr size_t A_BYTES = (size_t)lbm::PATCH_CELLS * sizeof(double);
 constexpr size_t E_BYTES = (size_t)lbm::PATCH_CELLS * sizeof(int64_t);
 constexpr size_t FLUX_BYTES = 3 * (size_t)lbm::PATCH_CELLS * sizeof(int64_t);
 constexpr size_t NBR_BYTES = (size_t)lbm::NBR * sizeof(lbm::nbr_t);
+constexpr size_t NT_BYTES = (size_t)lbm::PATCH_CELLS * sizeof(double);
+constexpr size_t DIST_BYTES = (size_t)lbm::PATCH_CELLS * sizeof(float);
 
 // Patches per launch: the block index stays below the grid limit.
 constexpr uint64_t LAUNCH_PATCHES = 1ull << 28;
@@ -106,8 +111,8 @@ using lbm::comp::check_params;
 
 lbm::comp::View view_of(const lbm_gpu_comp* lv) {
     void* dst = lv->aa ? lv->f[0] : lv->f[1 - lv->src];
-    return lbm::comp::View{lv->f[lv->src], dst,     lv->m,    lv->a,     lv->e,
-                           lv->flux,       lv->nbr, lv->mask, lv->range, lv->origin};
+    return lbm::comp::View{lv->f[lv->src], dst,      lv->m,     lv->a,      lv->e,  lv->flux,
+                           lv->nbr,        lv->mask, lv->range, lv->origin, lv->nt, lv->dist};
 }
 
 template <int PASS, int L, class S>
@@ -141,6 +146,12 @@ int launch(lbm_gpu_comp* lv, const lbm_comp_params* prm, const char* who) {
                               "the level has no patch origins",
                               who);
     }
+    if (prm->sa != LBM_COMP_SA_OFF && (lv->nt == nullptr || lv->dist == nullptr)) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG,
+                              "%s: the Spalart-Allmaras model needs nt and dist of the level "
+                              "(upload LBM_COMP_BUF_NT and LBM_COMP_BUF_DIST first)",
+                              who);
+    }
     if ((PASS == PASS_FLUX || PASS == PASS_ENERGY) && !lbm::comp::dual(*prm)) return LBM_OK;
     if (prm->storage == LBM_STORAGE_FP64) {
         launch_with<PASS>(lv, lbm::StorageFp64{}, *prm);
@@ -170,6 +181,8 @@ cudaError_t release(lbm_gpu_comp* lv) {
     if (lv->nbr) keep(cudaFree(lv->nbr));
     if (lv->range) keep(cudaFree(lv->range));
     if (lv->origin) keep(cudaFree(lv->origin));
+    if (lv->nt) keep(cudaFree(lv->nt));
+    if (lv->dist) keep(cudaFree(lv->dist));
     if (lv->ev_start) keep(cudaEventDestroy(lv->ev_start));
     if (lv->ev_stop) keep(cudaEventDestroy(lv->ev_stop));
     if (lv->stream) keep(cudaStreamDestroy(lv->stream));
@@ -204,15 +217,41 @@ bool buffer_of(lbm_gpu_comp* lv, int32_t buffer, char*& base, size_t& per_patch)
         base = reinterpret_cast<char*>(lv->flux);
         per_patch = FLUX_BYTES;
         return true;
+    case LBM_COMP_BUF_NT:
+        base = reinterpret_cast<char*>(lv->nt);
+        per_patch = NT_BYTES;
+        return true;
+    case LBM_COMP_BUF_DIST:
+        base = reinterpret_cast<char*>(lv->dist);
+        per_patch = DIST_BYTES;
+        return true;
     default:
         return false;
     }
+}
+
+// The buffers of the Spalart-Allmaras model exist from their first upload on (zero elsewhere).
+int ensure_sa_buffer(lbm_gpu_comp* lv, int32_t buffer, bool upload, const char* who) {
+    if (buffer != LBM_COMP_BUF_NT && buffer != LBM_COMP_BUF_DIST) return LBM_OK;
+    void** p = buffer == LBM_COMP_BUF_NT ? reinterpret_cast<void**>(&lv->nt)
+                                         : reinterpret_cast<void**>(&lv->dist);
+    if (*p != nullptr) return LBM_OK;
+    if (!upload) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: buffer %d was never uploaded", who,
+                              buffer);
+    }
+    const size_t bytes =
+        (size_t)lv->n_patches * (buffer == LBM_COMP_BUF_NT ? NT_BYTES : DIST_BYTES);
+    LBM_CUDA_CHECK(cudaMalloc(p, bytes));
+    LBM_CUDA_CHECK(cudaMemsetAsync(*p, 0, bytes, lv->stream));
+    return LBM_OK;
 }
 
 int transfer(lbm_gpu_comp* lv, int32_t buffer, uint64_t first, uint64_t count, void* host,
              bool upload, const char* who) {
     if (int rc = use_level(lv, who)) return rc;
     if (!host && count > 0) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: host is null", who);
+    if (int rc = ensure_sa_buffer(lv, buffer, upload, who)) return rc;
     char* base = nullptr;
     size_t per_patch = 0;
     if (!buffer_of(lv, buffer, base, per_patch)) {
@@ -323,7 +362,8 @@ extern "C" int32_t lbm_gpu_comp_bytes(const lbm_gpu_comp* level, uint64_t* out_b
     const uint64_t f_buffers = level->aa ? 1 : 2;
     *out_bytes = level->n_patches * (f_buffers * F_BYTES + M_BYTES + A_BYTES + E_BYTES +
                                      FLUX_BYTES + NBR_BYTES +
-                                     (level->mask ? sizeof(uint64_t) : 0));
+                                     (level->mask ? sizeof(uint64_t) : 0) +
+                                     (level->nt ? NT_BYTES : 0) + (level->dist ? DIST_BYTES : 0));
     return LBM_OK;
 }
 
@@ -1086,6 +1126,8 @@ extern "C" int32_t lbm_gpu_comp_view(lbm_gpu_comp* level, lbm_comp_view* out, in
     out->reserved = 0;
     out->range = level->range;
     out->origin = level->origin; // force.md 2.4: the struct carries the patch origins
+    out->nt = level->nt;         // turbulence.md 9.1: null until uploaded
+    out->dist = level->dist;
     *out_device = level->device;
     *out_stream = (void*)level->stream;
     return LBM_OK;

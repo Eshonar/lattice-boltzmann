@@ -4,7 +4,9 @@
 // lbm_comp::CompSim (crates/lbm-comp/src/sim.rs) and lbm_comp::boundary operation by
 // operation, so a level with fp64 slots gives the bits of the reference:
 //
-//   ghost_macro   CompSim::fill_ghost_macro for one boundary cell (spec 14.2);
+//   ghost_macro   CompSim::fill_ghost_macro for one boundary cell (spec 14.2), and nu~ of
+//                 the Spalart-Allmaras model, which the reference does not have
+//                 (docs/spec/turbulence.md 7);
 //   ghost_send    CompSim::fill_ghost_post for one cell of the first layer (spec 14.3);
 //   ghost_flux    the flux through the face above a boundary cell below the box (spec 14.4);
 //   band_patch    absorb_populations, absorb_entropy and the first part of apply_pml for the
@@ -191,6 +193,28 @@ LBM_HD LBM_INLINE void ghost_macro(const View& v, const lbm_comp_params& prm,
     const CellRef b{g.patch, g.cell};
     for (int k = 0; k < 6; ++k) v.m[m_elem(b, k)] = s[k];
     v.m[m_elem(b, MC_RPOW)] = prm.gamma == 1.0 ? 1.0 : rho_pow(1.0 + s[0], prm);
+    // nu~ of the Spalart-Allmaras model (docs/spec/turbulence.md 7), the stored value as the
+    // macroscopic pass copies it: a transported quantity, so the free-stream value where the
+    // fluid enters the box through the owner's face, and the image's value where it leaves
+    // or runs along the face and at a symmetry face. The velocity through the face is the
+    // face's own where the face gives one (velocity, far field) and the image's otherwise
+    // (pressure, outflow).
+    // Without the model 0, as the macroscopic pass writes it.
+    double nt = 0.0;
+    if (sa_on(prm)) {
+        const lbm_comp_face& f = op.face[g.owner];
+        const int axis = g.owner >> 1;
+        double un = 0.0;
+        if (f.kind == LBM_COMP_FACE_VELOCITY || f.kind == LBM_COMP_FACE_FARFIELD) {
+            un = f.u[axis];
+        } else if (f.kind == LBM_COMP_FACE_PRESSURE || f.kind == LBM_COMP_FACE_OUTFLOW) {
+            un = mi.u[axis];
+        }
+        if (g.owner & 1u) un = -un; // into the box
+        const CellRef j{g.image_patch, g.image_cell};
+        nt = un > 0.0 ? prm.sa_far : v.m[m_elem(j, MC_NT)];
+    }
+    v.m[m_elem(b, MC_NT)] = nt;
 }
 
 // Direction q with the components of the mirrored axes reversed.

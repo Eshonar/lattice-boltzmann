@@ -43,6 +43,11 @@ pub struct LbmPoolCompFields {
     /// of a force with a position part (`docs/spec/force.md` 2.4, F-D2); null for none (such a
     /// force is then refused).
     pub origin: *const i32,
+    /// `[n_slots][64]`: stored `nu~` of the Spalart-Allmaras model (lattice units of level 0,
+    /// `docs/spec/turbulence.md` 9.5); null for none (the model is then refused).
+    pub nt: *mut f64,
+    /// `[n_slots][64]`: wall distance in cells of the slot's level; as `nt`.
+    pub dist: *const f32,
 }
 
 unsafe extern "C" {

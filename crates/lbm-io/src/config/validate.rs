@@ -104,6 +104,14 @@ impl Config {
         // ==================== compressible: begin (docs/spec/compressible.md 16)
         issues.0.extend(super::compressible::issues(self));
         // ==================== compressible: end
+        // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+        if self.turbulence.model == TurbulenceModel::Sa && self.compressible.is_none() {
+            issues.add(
+                "turbulence.model",
+                "\"sa\" is a model of the compressible run: the case needs [compressible] (docs/spec/turbulence.md 9.8)",
+            );
+        }
+        // ==================== turbulence: end
         if issues.0.is_empty() {
             Ok(())
         } else {

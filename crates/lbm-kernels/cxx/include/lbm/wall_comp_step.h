@@ -1,10 +1,12 @@
 // The wall stages of the compressible kernels (docs/spec/wall_kernel.md 8.9, W4b), one function
 // per node, ring cell, surfel or link and stage; the CPU loops call them and so does each GPU
 // thread:
-//   C1 MACRO          M (7 values), A and V E of the table nodes; macro_cell of the ring cells
-//   C2 WALL_FUNCTION  the compressible wall law (8.6) of the wall-law nodes
+//   C1 MACRO          M (8 values), A and V E of the table nodes; macro_cell of the ring cells
+//   C2 WALL_FUNCTION  the compressible wall law (8.6) of the wall-law nodes; with the
+//                     Spalart-Allmaras model the given nu~ of the nodes that do not solve it
 //   C3 COLLIDE        collision of the table nodes (wall-law eddy viscosity, 8.6) and of the
-//                     ring cells (step_comp.h without the entropy step)
+//                     ring cells (step_comp.h without the entropy step); with the model its
+//                     eddy viscosity and the new nu~ of both (docs/spec/turbulence.md 9.4)
 //   C4 REFLECT        surfels: reflection with the theta weights and the mixing pairs (8.8);
 //                     nodes: reflected values, momentum given to the wall, stress
 //   C5 GATHER         K6 of section 4 (wall::k6_values) with the R5 check of the integer path
@@ -19,8 +21,8 @@
 // CompWallSim::kernel_table.
 //
 // Storage of a table node: `ref` = node_slot >= 0 is a patch slot of the compressible level
-// (its F, M [P][7][64], A, E); ref < 0 is node -1 - ref of the secondary buffers (F [S][27],
-// M [S][7], A [S], E [S]). The F slots are in the level's storage (fp64, or Fx64 on the
+// (its F, M [P][8][64], A, E, nu~); ref < 0 is node -1 - ref of the secondary buffers
+// (F [S][27], M [S][8], A [S], E [S], nu~ [S]). The F slots are in the level's storage (fp64, or Fx64 on the
 // integer path). A masked cell i is table node i below n and ring cell i - n above; a ring
 // cell is a patch slot. On a one-buffer level (AA) the F of every table node is in the node
 // buffers of wall::Buffers, as in section 7.
@@ -40,7 +42,7 @@ namespace wall_comp {
 
 using comp::CellRef;
 
-constexpr int MC = comp::M_COMP; // values of M per node: drho, u, theta, A, rho^(gamma - 1)
+constexpr int MC = comp::M_COMP; // values of M per node: drho, u, theta, A, rho^(gamma - 1), nu~
 constexpr int MIX = 8;           // per mixing slot: m_in, m_out, F[3], S~[3]
 
 // lbm_wall::sim::comp::FACE_NONE, FACE_PLAIN and EG_*.
@@ -50,6 +52,18 @@ constexpr int64_t EG_INTO = 0;
 constexpr int64_t EG_FROM = 1;
 constexpr int64_t EG_MIX_INTO = 2;
 constexpr int64_t EG_MIX_FROM = 3;
+
+// Classes of a masked cell in the step of the Spalart-Allmaras model (lbm_wall_comp_table
+// sa_class and sa_ring, docs/spec/turbulence.md 9.4). A node of class SA_CUBIC or above that
+// has a wall function (KIND_WALL_LAW) is a full cell that sees the wall: it takes the slope
+// of its wall law for the vorticity (4.1).
+constexpr uint8_t SA_GIVEN = 0;     // nu~ = kappa u_tau sqrt(rho_w / rho) d
+constexpr uint8_t SA_CURVE = 1;     // nu~ on the curve of the node's sampling node
+constexpr uint8_t SA_CUBIC = 2;     // solved, every cell of the 5^3 around is full
+constexpr uint8_t SA_QUADRATIC = 3; // solved, every cell of the 3^3 around is full
+constexpr uint8_t SA_UPWIND = 4;    // solved over the six gradient neighbours
+constexpr uint8_t SA_NEAR = 5;      // solved, quadratic with the node's wall curve in the
+                                    // cells of the 3^3 that are not full (sa_full)
 
 // The compressible part of the table (lbm_wall_comp_table), device pointers on the GPU.
 struct CTable {
@@ -82,6 +96,11 @@ struct CTable {
     const int64_t* sf_slot;     // [surfel entries]
     const int64_t* eg_start;    // [n + R + 1]
     const int64_t* eg_item;     // [items]
+    // Spalart-Allmaras model (turbulence.md 9.4); read only with prm.sa != 0
+    const uint8_t* sa_class;    // [n] SA_* of the table nodes
+    const uint8_t* sa_ring;     // [R] SA_CUBIC, SA_QUADRATIC or SA_UPWIND of the ring cells
+    const double* sa_dist;      // [n] wall distance of the table nodes, cells
+    const uint32_t* sa_full;    // [n] bit (dx + 1) + 3 (dy + 1) + 9 (dz + 1): that cell is full
 };
 
 // Buffers of one step. `w` holds F (the level's F with the secondary or node buffers), the
@@ -90,9 +109,10 @@ struct CTable {
 struct CBuffers {
     wall::Buffers w;
     comp::View v;       // the compressible level
-    double* s_m;        // [S][7]
+    double* s_m;        // [S][8]
     double* s_a;        // [S]
     int64_t* s_e;       // [S]
+    double* s_nt;       // [S] nu~ of the secondary nodes (as the level's nt)
     double* tau_w;      // [n] 8.6
     double* rho_w;      // [n]
     double* nu_w;       // [n]
@@ -154,6 +174,15 @@ LBM_HD LBM_INLINE double* a_ptr(const CBuffers& b, int64_t ref) {
 
 LBM_HD LBM_INLINE int64_t* e_ptr(const CBuffers& b, int64_t ref) {
     return ref >= 0 ? b.v.e + ref : b.s_e + (-1 - ref);
+}
+
+LBM_HD LBM_INLINE double* nt_ptr(const CBuffers& b, int64_t ref) {
+    return ref >= 0 ? b.v.nt + ref : b.s_nt + (-1 - ref);
+}
+
+// nu~ of the node stored at `ref` before the step, lattice units of the level (its copy in M).
+LBM_HD LBM_INLINE double sa_load(const CBuffers& b, const lbm_comp_params& prm, int64_t ref) {
+    return prm.sa_scale * cm_load(b, ref, comp::MC_NT);
 }
 
 // The storage of M of masked cell i.
@@ -300,6 +329,7 @@ LBM_HD LBM_INLINE void kc1_macro(const wall::Table& t, const CTable& ct, const C
     cm_store(b, ref, comp::MC_THETA, theta);
     cm_store(b, ref, comp::MC_A, a);
     cm_store(b, ref, comp::MC_RPOW, rpow);
+    cm_store(b, ref, comp::MC_NT, comp::sa_on(prm) ? *nt_ptr(b, ref) : 0.0);
     *ap = a;
     *ep = e;
 }
@@ -322,8 +352,12 @@ LBM_HD LBM_INLINE void kc1_ring(const CTable& ct, const CBuffers& b, const lbm_c
 // The compressible wall law of table node i (CompWallSim::wall_functions, spec 8.6): wall
 // temperature and density by the adiabatic Crocco relation (recovery factor Pr_t), the van
 // Driest transformed sample speed, Spalding's u_tau at the wall viscosity, tau_w.
-LBM_HD LBM_INLINE void kc2_wall_function(const wall::Table& t, const CBuffers& b,
-                                         const CParams& cp, int64_t i) {
+// With the Spalart-Allmaras model the given nu~ of a node that does not solve the model
+// (WallSim::sa_boundary_with, turbulence.md 4.1): kappa u_tau sqrt(rho_w / rho) d, or the
+// curve through the value of the node's sampling node; into nu~ and its copy in M. No other
+// node of the stage reads that copy (a sampling node solves the model).
+LBM_HD LBM_INLINE void kc2_wall_function(const wall::Table& t, const CTable& ct,
+                                         const CBuffers& b, const CParams& cp, int64_t i) {
     double* td = b.w.t_dir + 3 * i;
     if (!(t.kind[i] & wall::KIND_WALL_LAW)) {
         b.w.u_tau[i] = 0.0;
@@ -375,6 +409,19 @@ LBM_HD LBM_INLINE void kc2_wall_function(const wall::Table& t, const CBuffers& b
     b.nu_w[i] = nu_w;
     b.u_s[i] = u_s;
     b.tau_w[i] = rho_w * (ut * ut);
+    if (comp::sa_on(prm) && ct.sa_class[i] <= SA_CURVE) {
+        const int64_t ref = t.node_slot[i];
+        const double rho = 1.0 + cm_load(b, ref, comp::MC_DRHO);
+        const double ks = sa::KAPPA * ut * sqrt(rho_w / rho);
+        const double d = ct.sa_dist[i];
+        double x = ks * d;
+        if (ct.sa_class[i] == SA_CURVE) {
+            x = sa::floor0(sa::wall_curve(ks, d, t.sample_y[i], sa_load(b, prm, s)));
+        }
+        const double stored = x / prm.sa_scale;
+        *nt_ptr(b, ref) = stored;
+        cm_store(b, ref, comp::MC_NT, stored);
+    }
 }
 
 // ------------------------------------------------------------------ C3 collision
@@ -526,7 +573,9 @@ LBM_HD LBM_INLINE void kc3_collide(const wall::Table& t, const CTable& ct, const
     const double* x = wall::node_centre(t, prm.force, i, xb);
     lbm_comp_collision col;
     double nu_t;
-    if ((t.kind[i] & wall::KIND_WALL_LAW) && prm.c_wale != 0.0) {
+    const bool sa_model = comp::sa_on(prm);
+    const bool wall_law = (t.kind[i] & wall::KIND_WALL_LAW) != 0;
+    if (wall_law && (sa_model || prm.c_wale != 0.0)) {
         const double yp = t.wall_y[i] * b.w.u_tau[i] / b.nu_w[i];
         const double mu_w = b.rho_w[i] * b.nu_w[i];
         const double mu_t = mu_w * sqrt(rho / b.rho_w[i]) * (1.0 + wall::eddy_ratio(cp.law, yp)) -
@@ -536,9 +585,70 @@ LBM_HD LBM_INLINE void kc3_collide(const wall::Table& t, const CTable& ct, const
         pw.c_wale = 0.0;
         ex.nu = nu + nu_t;
         comp::collide(pw, f, ex, G, grho, true, x, out, col);
+    } else if (sa_model) {
+        // the model's eddy viscosity in a node without a wall function (turbulence.md 4.1)
+        nu_t = sa::eddy_viscosity(sa_load(b, prm, ref), nu);
+        ex.nu = nu + nu_t;
+        comp::collide_with(prm, f, ex, G, grho, true, x, out, col, false);
     } else {
         comp::collide(prm, f, ex, G, grho, true, x, out, col);
         nu_t = col.nu_t;
+    }
+    if (sa_model && ct.sa_class[i] >= SA_CUBIC && i < ct.n_own) {
+        // the step of nu~ (WallSim::sa_node_with): a full cell that sees the wall takes the
+        // slope of its wall law for the vorticity and its wall curve in the cells that are
+        // not full. A device's own nodes only: the nu~ of the nodes it collides for another
+        // device (T3) comes from their owner with the wall exchange (wall_kernel.md 8.11),
+        // and their stencils may leave the cells the device holds
+        const uint8_t cls = ct.sa_class[i];
+        const double x0 = sa_load(b, prm, ref);
+        const double d = ct.sa_dist[i];
+        double omega, ks = 0.0;
+        if (wall_law) {
+            omega = b.tau_w[i] / (rho * (nu + nu_t));
+            ks = sa::KAPPA * b.w.u_tau[i] * sqrt(b.rho_w[i] / rho);
+        } else {
+            omega = sa::vorticity(G);
+        }
+        double advected, nb[6];
+        if (cls == SA_UPWIND) {
+            for (int k = 0; k < 6; ++k) {
+                nb[k] = t.grad_wall[6 * i + k] != wall::NO_WALL
+                            ? x0
+                            : sa_load(b, prm, t.grad_ref[6 * i + k]);
+            }
+            advected = comp::sa_advect_upwind(nb, m.u, x0);
+        } else {
+            // a full cell: the only node of its cell, in a patch slot
+            const CellRef self = cell_of(ref);
+            double dep[3];
+            sa::departure(m.u, G, dep);
+            if (cls == SA_CUBIC) {
+                advected = comp::sa_advect_cubic(b.v, prm, self, dep, x0);
+                for (int a = 0; a < 3; ++a) {
+                    nb[2 * a] = comp::sa_value(b.v, prm, comp::along(b.v, self, a, -1));
+                    nb[2 * a + 1] = comp::sa_value(b.v, prm, comp::along(b.v, self, a, 1));
+                }
+            } else {
+                const uint32_t full = cls == SA_NEAR ? ct.sa_full[i] : 0x7FFFFFFu;
+                const double* n = t.frame + wall::FRAME * i;
+                double val[27];
+                for (int k = 0; k < 27; ++k) {
+                    const int dx = k % 3 - 1, dy = (k / 3) % 3 - 1, dz = k / 9 - 1;
+                    if ((full >> k) & 1u) {
+                        val[k] = comp::sa_value(
+                            b.v, prm, comp::cell_at(b.v, self.p, self.c, dx, dy, dz));
+                    } else {
+                        const double y =
+                            d + n[0] * (double)dx + n[1] * (double)dy + n[2] * (double)dz;
+                        val[k] = sa::wall_curve(ks, y, d, x0);
+                    }
+                }
+                advected = comp::sa_advect_quadratic(val, dep, x0);
+                comp::sa_six(val, nb);
+            }
+        }
+        *nt_ptr(b, ref) = sa::step(nu, x0, advected, nb, omega, d) / prm.sa_scale;
     }
     // the work of the body force joins the node's E here, where w and u are those of the
     // collision: W V_b (force.md 2.3, F-D1). A copy node's E (T3) is replaced by the owner's in
@@ -563,6 +673,40 @@ LBM_HD LBM_INLINE void kc3_collide(const wall::Table& t, const CTable& ct, const
     comp::ci::record(b.v.range, flags);
 }
 
+// The step of nu~ of ring cell r from its value x0 of the step (WallSim::sa_node_with of a
+// node without a wall function): cubic as an ordinary cell, quadratic, or upwind over its six
+// neighbours, which are all nodes. fp64 on both paths.
+LBM_HD LBM_INLINE void sa_ring_step(const CTable& ct, const CBuffers& b,
+                                    const lbm_comp_params& prm, CellRef self, int64_t r,
+                                    const comp::Mac& m, const double* G, double nu, double x0) {
+    const uint8_t cls = ct.sa_ring[r];
+    double x1;
+    if (cls == SA_CUBIC) {
+        x1 = comp::sa_step_cubic(b.v, prm, self, m, G, nu);
+    } else {
+        double advected, nb[6];
+        if (cls == SA_QUADRATIC) {
+            double dep[3], val[27];
+            sa::departure(m.u, G, dep);
+            for (int k = 0; k < 27; ++k) {
+                val[k] = comp::sa_value(
+                    b.v, prm,
+                    comp::cell_at(b.v, self.p, self.c, k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1));
+            }
+            advected = comp::sa_advect_quadratic(val, dep, x0);
+            comp::sa_six(val, nb);
+        } else {
+            for (int a = 0; a < 3; ++a) {
+                nb[2 * a] = comp::sa_value(b.v, prm, comp::along(b.v, self, a, -1));
+                nb[2 * a + 1] = comp::sa_value(b.v, prm, comp::along(b.v, self, a, 1));
+            }
+            advected = comp::sa_advect_upwind(nb, m.u, x0);
+        }
+        x1 = sa::step(nu, x0, advected, nb, sa::vorticity(G), comp::sa_distance(b.v, self));
+    }
+    comp::sa_store(b.v, prm, self, x1);
+}
+
 // Ring cell r: the collision and push of step_comp.h (collide_cell) without the entropy step,
 // and the eddy viscosity the links of the cell use. On the integer path the collision and
 // push of comp_int.h's collide_cell, again without the entropy step.
@@ -580,7 +724,10 @@ LBM_HD LBM_INLINE void kc3_ring(const CTable& ct, const CBuffers& b, const lbm_c
         lbm_comp_int_scalars s;
         s.theta = ex.theta;
         s.nu = ex.nu;
-        s.nu_t = (has_grad && prm.c_wale != 0.0) ? comp::wale_ref(G, prm.c_wale) : 0.0;
+        const bool model = comp::sa_on(prm);
+        const double x0 = model ? comp::sa_value(b.v, prm, self) : 0.0;
+        s.nu_t = model ? sa::eddy_viscosity(x0, ex.nu)
+                       : (has_grad && prm.c_wale != 0.0) ? comp::wale_ref(G, prm.c_wale) : 0.0;
         s.zeta_a = ex.zeta_a;
         s.sigma = ex.sigma;
         for (int a = 0; a < 3; ++a) s.source[a] = ex.source[a];
@@ -610,13 +757,28 @@ LBM_HD LBM_INLINE void kc3_ring(const CTable& ct, const CBuffers& b, const lbm_c
         for (int q = 0; q < Q; ++q) dst[comp::post_at<L>(b.v, self, q)] = fo[q].v;
         b.ring_nu_t[r] = col.nu_t;
         ci::record(b.v.range, flags);
+        if (model && r < ct.ring_own) sa_ring_step(ct, b, prm, self, r, m, G, ex.nu, x0);
         return;
     }
     double f[Q], out[Q], x[3];
     comp::load_f<L>(b.v, st, self, f);
     comp::centre_of(b.v, prm, self, x);
     lbm_comp_collision col;
-    comp::collide(prm, f, ex, G, grho, has_grad, x, out, col);
+    if (comp::sa_on(prm)) {
+        // a ring cell has no wall function: the model's eddy viscosity, and the step of nu~
+        // of its class (cubic as an ordinary cell, quadratic, or upwind over its six
+        // neighbours, which are all nodes)
+        const double x0 = comp::sa_value(b.v, prm, self);
+        const double nu_t = sa::eddy_viscosity(x0, ex.nu);
+        lbm_comp_extras exc = ex;
+        exc.nu = ex.nu + nu_t;
+        comp::collide_with(prm, f, exc, G, grho, has_grad, x, out, col, false);
+        col.nu_t = nu_t;
+        // (a device's own ring cells only, as the table nodes)
+        if (r < ct.ring_own) sa_ring_step(ct, b, prm, self, r, m, G, ex.nu, x0);
+    } else {
+        comp::collide(prm, f, ex, G, grho, has_grad, x, out, col);
+    }
     for (int q = 0; q < Q; ++q) st.store(b.v.f_dst, comp::post_at<L>(b.v, self, q), out[q]);
     b.ring_nu_t[r] = col.nu_t;
     // the work of the body force joins E here (force.md 2.3, F-D1), as step_comp.h's

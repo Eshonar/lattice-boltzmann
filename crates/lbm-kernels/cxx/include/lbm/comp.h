@@ -24,13 +24,15 @@
 namespace lbm {
 namespace comp {
 
-// Stored macroscopic values per cell in the M buffer: drho, ux, uy, uz, theta, A and
-// rho^(gamma - 1) (computed once by the macroscopic pass, read by the flux pass).
-constexpr int M_COMP = 7;
+// Stored macroscopic values per cell in the M buffer: drho, ux, uy, uz, theta, A,
+// rho^(gamma - 1) (computed once by the macroscopic pass, read by the flux pass) and nu~ of
+// the Spalart-Allmaras model (docs/spec/turbulence.md 9.1; not written without the model).
+constexpr int M_COMP = 8;
 constexpr int MC_DRHO = 0;
 constexpr int MC_THETA = 4;
 constexpr int MC_A = 5;
 constexpr int MC_RPOW = 6; // rho^(gamma - 1), 1 when gamma == 1
+constexpr int MC_NT = 7;   // nu~ before the step, lattice units of level 0
 constexpr int64_t FLUX_NONE = LBM_COMP_FLUX_NONE;
 constexpr size_t MC_PER_PATCH = (size_t)M_COMP * PATCH_CELLS;
 
@@ -41,6 +43,14 @@ constexpr double ENERGY_ULP = 1.0 / 1152921504606846976.0;
 constexpr double TWO_63 = 9223372036854775808.0;
 
 LBM_HD LBM_INLINE bool has(const lbm_comp_params& prm, int flag) { return (prm.flags & flag) != 0; }
+
+// The Spalart-Allmaras model is on (docs/spec/turbulence.md 9.2).
+LBM_HD LBM_INLINE bool sa_on(const lbm_comp_params& prm) { return prm.sa != LBM_COMP_SA_OFF; }
+
+// The cell leaves nu~ as it is and collides with the eddy viscosity of that value
+// (turbulence.md 9.5): a ghost or covered cell of the pool whose stencil of the step is not
+// valid. Set by the pool's passes in their own copy of the parameters.
+LBM_HD LBM_INLINE bool sa_hold(const lbm_comp_params& prm) { return prm.reserved != 0; }
 
 // The entropy/energy pair is kept: total energy and gamma != 1.
 LBM_HD LBM_INLINE bool dual(const lbm_comp_params& prm) {
@@ -430,10 +440,13 @@ LBM_HD LBM_INLINE void closure(double drho, double rho, double k_x, double k_y, 
 // central moments about the stored velocity w, the first ones about w reflected (zero up to
 // rounding), relaxation and inverse transform about u, the correction after the collision
 // aimed at the momentum change rho (u - w), and the work W = KE(u) - KE(w) in `info`.
-LBM_HD LBM_INLINE void collide(const lbm_comp_params& prm, const double* df,
-                               const lbm_comp_extras& ex, const double* G, const double* grho,
-                               bool has_grad, const double* x, double* out,
-                               lbm_comp_collision& info) {
+// `wale` false leaves WALE out: ex.nu then holds the whole viscosity of the cell (the wall
+// law's or the Spalart-Allmaras model's eddy viscosity included), as the reference does with
+// c_wale = 0.
+LBM_HD LBM_INLINE void collide_with(const lbm_comp_params& prm, const double* df,
+                                    const lbm_comp_extras& ex, const double* G,
+                                    const double* grho, bool has_grad, const double* x,
+                                    double* out, lbm_comp_collision& info, bool wale) {
     const double third = 1.0 / 3.0;
     const double one = 1.0;
     const double theta = ex.theta;
@@ -476,7 +489,7 @@ LBM_HD LBM_INLINE void collide(const lbm_comp_params& prm, const double* df,
     const double ux2 = u[0] * u[0], uy2 = u[1] * u[1], uz2 = u[2] * u[2];
 
     // relaxation rates
-    const double nu_t = (has_grad && prm.c_wale != 0.0) ? wale_ref(G, prm.c_wale) : 0.0;
+    const double nu_t = (wale && has_grad && prm.c_wale != 0.0) ? wale_ref(G, prm.c_wale) : 0.0;
     const double nu_eff = ex.nu + nu_t;
     double omega1, omega2, zeta;
     rates(prm, theta, nu_eff, ex.zeta_a, omega1, omega2, zeta);
@@ -592,6 +605,13 @@ LBM_HD LBM_INLINE void collide(const lbm_comp_params& prm, const double* df,
     info.work = 0.0;
     info.work_e = 0;
     if (forced(prm)) work_of(rho, w, u, info.work, info.work_e);
+}
+
+LBM_HD LBM_INLINE void collide(const lbm_comp_params& prm, const double* df,
+                               const lbm_comp_extras& ex, const double* G, const double* grho,
+                               bool has_grad, const double* x, double* out,
+                               lbm_comp_collision& info) {
+    collide_with(prm, df, ex, G, grho, has_grad, x, out, info, true);
 }
 
 } // namespace comp

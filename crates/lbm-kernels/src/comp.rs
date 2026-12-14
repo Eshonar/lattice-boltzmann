@@ -31,14 +31,20 @@ use crate::ffi::{LBM_NBR_MAX, LBM_STORAGE_INT64, NbrIx};
 use crate::level::check_nbr;
 use crate::params::Storage;
 
-/// Stored macroscopic values per cell: `drho, ux, uy, uz, theta, A, rho^(gamma - 1)`.
-pub const COMP_M: usize = 7;
+/// Stored macroscopic values per cell: `drho, ux, uy, uz, theta, A, rho^(gamma - 1)` and the
+/// copy of `nu~` of the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.1).
+pub const COMP_M: usize = 8;
 /// Index of `theta` in the stored values.
 pub const COMP_M_THETA: usize = 4;
 /// Index of `A` in the stored values.
 pub const COMP_M_A: usize = 5;
 /// Index of `rho^(gamma - 1)` in the stored values.
 pub const COMP_M_RPOW: usize = 6;
+/// Index of the copy of `nu~` in the stored values (written only with the model).
+pub const COMP_M_NT: usize = 7;
+/// Turbulence models of the boundary layer (`lbm_comp_sa`).
+pub const SA_OFF: i32 = 0;
+pub const SA_RANS: i32 = 1;
 /// Face flux that could not be represented.
 pub const FLUX_NONE: i64 = i64::MIN;
 /// Marker of a cell without a valid total energy.
@@ -118,6 +124,11 @@ pub struct CompParams {
     pub sched_s1: f64,
     pub sched_m2: f64,
     pub sched_m3: f64,
+    /// Spalart-Allmaras model, read only with `sa != 0`: `2^l` on level `l` (`nu~` of the
+    /// level is `sa_scale` times the stored value), and `nu~` of the free stream in lattice
+    /// units of level 0.
+    pub sa_scale: f64,
+    pub sa_far: f64,
     pub visc: i32,
     pub defect: i32,
     pub energy: i32,
@@ -127,6 +138,9 @@ pub struct CompParams {
     pub flags: i32,
     pub storage: i32,
     pub frac: i32,
+    /// [`SA_OFF`] or [`SA_RANS`].
+    pub sa: i32,
+    pub reserved: i32,
 }
 
 impl CompParams {
@@ -202,22 +216,27 @@ pub struct CompCellState {
     pub gtheta: [f64; 3],
 }
 
-/// `lbm_comp_cell_state` as the C side reads it: the state and the cell's centre.
+/// `lbm_comp_cell_state` as the C side reads it: the state, the cell's centre and `nu~` of the
+/// Spalart-Allmaras model in the lattice units of the level (read only with the model,
+/// `docs/spec/turbulence.md` 9.5).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RawCellState {
     state: CompCellState,
     x: [f64; 3],
+    nt: f64,
 }
 
 /// What the coarse level gives one ghost cell (`lbm_comp_prolong_in`, spec 15.3).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompProlongIn {
-    /// Coarse `drho, ux, uy, uz, A` of the 4 x 4 x 4 stencil, index `x + 4y + 16z`.
-    pub stencil: [[f64; 64]; 5],
+    /// Coarse `drho, ux, uy, uz, A` of the 4 x 4 x 4 stencil, index `x + 4y + 16z`; the
+    /// sixth, read only with the Spalart-Allmaras model of the fine level, the stored `nu~`
+    /// (lattice units of level 0, `docs/spec/turbulence.md` 9.5).
+    pub stencil: [[f64; 64]; 6],
     /// The same of the coarse cell that holds the fine cell.
-    pub holder: [f64; 5],
+    pub holder: [f64; 6],
     /// Nonzero: the fine centre lies above the nearest coarse centre on that axis.
     pub high: [i32; 3],
     /// Nonzero: every stencil cell exists and is fluid.
@@ -235,6 +254,8 @@ pub struct CompProlongOut {
     pub a: f64,
     pub from_stencil: i32,
     pub reserved: i32,
+    /// Stored `nu~` of the ghost (lattice units of level 0); 0 without the model.
+    pub nt: f64,
 }
 
 /// The eight children of a covered cell (`lbm_comp_restrict_in`, spec 15.4).
@@ -251,6 +272,9 @@ pub struct CompRestrictIn {
     /// Centre of the coarse cell in level-0 cells (`docs/spec/force.md` 2.4), read only with
     /// `LBM_FORCE_FIELD`.
     pub x: [f64; 3],
+    /// Stored `nu~` of the children, read only with the Spalart-Allmaras model of the coarse
+    /// level.
+    pub nt: [f64; 8],
 }
 
 /// A covered cell (`lbm_comp_restrict_out`).
@@ -264,6 +288,8 @@ pub struct CompRestrictOut {
     pub r: u32,
     /// Zero when no child is fluid (nothing else written).
     pub ok: i32,
+    /// Stored `nu~`: the mass-weighted mean of the fluid children; 0 without the model.
+    pub nt: f64,
 }
 
 /// The flux correction of one coarse cell (`lbm_comp_reflux_in`, spec 15.5).
@@ -292,6 +318,8 @@ pub(crate) struct CompView {
     reserved: i32,
     range: *mut u32,
     origin: *const i32,
+    nt: *mut f64,
+    dist: *const f32,
 }
 
 /// The view crosses threads: within one pass the ranges of different threads write disjoint
@@ -314,6 +342,8 @@ const BUF_A: i32 = 2;
 const BUF_E: i32 = 3;
 const BUF_NBR: i32 = 4;
 const BUF_FLUX: i32 = 5;
+const BUF_NT: i32 = 6;
+const BUF_DIST: i32 = 7;
 
 unsafe extern "C" {
     fn lbm_cpu_comp_check(level: *const CompView, params: *const CompParams) -> i32;
@@ -714,7 +744,7 @@ pub mod level {
 
     /// Defect source `S` of a cell from its gradients (spec 15.1, `comp_defect_source`).
     pub fn defect_source(params: &CompParams, state: &CompCellState) -> Result<[f64; 3], KernelError> {
-        let raw = RawCellState { state: *state, x: [0.0; 3] };
+        let raw = RawCellState { state: *state, x: [0.0; 3], nt: 0.0 };
         let mut out = [0.0; 3];
         // SAFETY: valid references, out holds 3.
         check(unsafe { lbm_comp_defect_source(params, &raw, out.as_mut_ptr()) })?;
@@ -729,7 +759,21 @@ pub mod level {
         x: &[f64; 3],
         source: &[f64; 3],
     ) -> Result<[f64; Q], KernelError> {
-        let raw = RawCellState { state: *state, x: *x };
+        rebuild_cell_sa(params, state, x, 0.0, source)
+    }
+
+    /// [`rebuild_cell_at`] of a cell whose `nu~` of the Spalart-Allmaras model is `nt` in the
+    /// lattice units of the level (read only with `CompParams::sa`, whose eddy viscosity then
+    /// takes the place of WALE in the rates of the first collision,
+    /// `docs/spec/turbulence.md` 9.5).
+    pub fn rebuild_cell_sa(
+        params: &CompParams,
+        state: &CompCellState,
+        x: &[f64; 3],
+        nt: f64,
+        source: &[f64; 3],
+    ) -> Result<[f64; Q], KernelError> {
+        let raw = RawCellState { state: *state, x: *x, nt };
         let mut out = [0.0; Q];
         // SAFETY: valid references, source holds 3 and out 27.
         check(unsafe { lbm_comp_rebuild_cell(params, &raw, source.as_ptr(), out.as_mut_ptr()) })?;
@@ -831,11 +875,27 @@ pub mod level {
             states: &[CompCellState],
             x: &[[f64; 3]],
         ) -> Result<Vec<([f64; Q], [f64; 3])>, KernelError> {
-            if x.len() != states.len() {
-                return Err(KernelError::invalid("rebuild_cells_at: one centre per state"));
+            rebuild_cells_sa(device, params, states, x, &vec![0.0; states.len()])
+        }
+
+        /// [`rebuild_cells_at`] of cells whose `nu~` of the Spalart-Allmaras model is `nt`
+        /// (lattice units of the level; [`super::rebuild_cell_sa`]).
+        pub fn rebuild_cells_sa(
+            device: i32,
+            params: &CompParams,
+            states: &[CompCellState],
+            x: &[[f64; 3]],
+            nt: &[f64],
+        ) -> Result<Vec<([f64; Q], [f64; 3])>, KernelError> {
+            if x.len() != states.len() || nt.len() != states.len() {
+                return Err(KernelError::invalid("rebuild_cells_sa: one centre and one nu~ per state"));
             }
-            let input: Vec<RawCellState> =
-                states.iter().zip(x).map(|(s, x)| RawCellState { state: *s, x: *x }).collect();
+            let input: Vec<RawCellState> = states
+                .iter()
+                .zip(x)
+                .zip(nt)
+                .map(|((s, x), nt)| RawCellState { state: *s, x: *x, nt: *nt })
+                .collect();
             let raw = run(device, OP_REBUILD, Some(params), None, &input, [0.0f64; 30])?;
             Ok(raw
                 .iter()
@@ -894,6 +954,9 @@ pub struct CompLevel {
     wall_mask: Option<Vec<u64>>,
     /// Patch origins `[P][3]` for `LBM_FORCE_FIELD` (`lbm_comp_view::origin`), if any.
     origin: Option<Vec<i32>>,
+    /// `nu~` `[P][64]` and the wall distance `[P][64]` of the Spalart-Allmaras model
+    /// (`lbm_comp_view::nt` and `dist`), if any.
+    sa: Option<(Vec<f64>, Vec<f32>)>,
     m: Vec<f64>,
     a: Vec<f64>,
     e: Vec<i64>,
@@ -933,6 +996,7 @@ impl CompLevel {
             odd: false,
             wall_mask: None,
             origin: None,
+            sa: None,
             m: vec![0.0; cells * COMP_M],
             a: vec![1.0; cells],
             e: vec![ENERGY_NONE; cells],
@@ -1027,6 +1091,39 @@ impl CompLevel {
         }
         self.origin = origin;
         Ok(())
+    }
+
+    /// Sets or removes the fields of the Spalart-Allmaras model (`docs/spec/turbulence.md`
+    /// 9.1): `nu~` of every cell in lattice units of level 0 (`CompParams::sa_scale`) and the
+    /// wall distance of every cell centre in cells of the level, `[P][64]` each. A step with
+    /// `CompParams::sa` needs them.
+    pub fn set_sa(&mut self, fields: Option<(Vec<f64>, Vec<f32>)>) -> Result<(), KernelError> {
+        if let Some((nt, dist)) = &fields
+            && (nt.len() != self.n_patches * PATCH_CELLS || dist.len() != nt.len())
+        {
+            return Err(KernelError::invalid(format!(
+                "CompLevel: {} values of nu~ and {} wall distances for {} patches",
+                nt.len(),
+                dist.len(),
+                self.n_patches
+            )));
+        }
+        self.sa = fields;
+        Ok(())
+    }
+
+    /// `nu~` of the Spalart-Allmaras model, `[P][64]`, if any.
+    pub fn nu_tilde(&self) -> Option<&[f64]> {
+        self.sa.as_ref().map(|(nt, _)| nt.as_slice())
+    }
+
+    pub fn nu_tilde_mut(&mut self) -> Option<&mut [f64]> {
+        self.sa.as_mut().map(|(nt, _)| nt.as_mut_slice())
+    }
+
+    /// The wall distances of the Spalart-Allmaras model, `[P][64]`, if any.
+    pub fn wall_distance(&self) -> Option<&[f32]> {
+        self.sa.as_ref().map(|(_, d)| d.as_slice())
     }
 
     /// The cell at offset `d` (each component in -4..=4) from `cell` of `patch`.
@@ -1205,6 +1302,8 @@ impl CompLevel {
             reserved: 0,
             range: &mut *self.range,
             origin: self.origin.as_ref().map_or(std::ptr::null(), |o| o.as_ptr()),
+            nt: self.sa.as_mut().map_or(std::ptr::null_mut(), |(nt, _)| nt.as_mut_ptr()),
+            dist: self.sa.as_ref().map_or(std::ptr::null(), |(_, d)| d.as_ptr()),
         }
     }
 
@@ -1425,6 +1524,11 @@ impl GpuCompLevel {
             // SAFETY: every host buffer holds n patches of the buffer's element size.
             check(unsafe { lbm_gpu_comp_upload(self.raw.as_ptr(), buf, 0, n, ptr) })?;
         }
+        if let Some((nt, dist)) = &level.sa {
+            // SAFETY: as above; the device level makes the two buffers at their first upload.
+            check(unsafe { lbm_gpu_comp_upload(self.raw.as_ptr(), BUF_NT, 0, n, nt.as_ptr().cast()) })?;
+            check(unsafe { lbm_gpu_comp_upload(self.raw.as_ptr(), BUF_DIST, 0, n, dist.as_ptr().cast()) })?;
+        }
         Ok(())
     }
 
@@ -1448,6 +1552,10 @@ impl GpuCompLevel {
         for (buf, ptr) in parts {
             // SAFETY: every host buffer holds n patches of the buffer's element size.
             check(unsafe { lbm_gpu_comp_download(self.raw.as_ptr(), buf, 0, n, ptr) })?;
+        }
+        if let Some((nt, _)) = &mut level.sa {
+            // SAFETY: as above (the level was uploaded from a host level with these fields).
+            check(unsafe { lbm_gpu_comp_download(self.raw.as_ptr(), BUF_NT, 0, n, nt.as_mut_ptr().cast()) })?;
         }
         Ok(())
     }

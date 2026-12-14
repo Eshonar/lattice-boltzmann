@@ -576,3 +576,216 @@ fn snapshots_continue_bit_for_bit() {
         assert!(cpu_ok && gpu_ok != Some(false));
     }
 }
+// ------------------------------------------------- the Spalart-Allmaras model at open faces
+
+/// Velocity and box of the ducts of the Spalart-Allmaras tests.
+const SA_FLOW: [f64; 3] = [0.1, 0.0, 0.0];
+const SA_N: [usize; 3] = [48, 8, 8];
+
+/// Ducts along x in uniform flow (density 1, temperature ratio 1) with every kind of open
+/// face: entered, left and passed along.
+fn sa_ducts() -> Vec<(&'static str, [FaceKind; 6])> {
+    let g = CompParams::air(1e-3, 0.6).gamma;
+    let far = FaceKind::Farfield {
+        rho: 1.0,
+        u: SA_FLOW,
+        theta: 1.0,
+    };
+    vec![
+        (
+            "velocity in, outflow, symmetry and far field along y, z periodic",
+            [
+                FaceKind::velocity(SA_FLOW, 1.0, 1.0, g),
+                FaceKind::outflow(),
+                FaceKind::Symmetry,
+                far,
+                FaceKind::Periodic,
+                FaceKind::Periodic,
+            ],
+        ),
+        ("far field in, pressure out, far field along y and z", [far, FaceKind::pressure(1.0, 1.0), far, far, far, far]),
+    ]
+}
+
+/// `nu~` of the box cells of `level` along x: the mean over y and z at each x, and the
+/// largest difference of a cell from the mean of its x.
+fn nt_profile(level: &CompLevel, bx: &PaddedBox) -> (Vec<f64>, f64) {
+    let nt = level.nu_tilde().expect("nu~");
+    let n = SA_N;
+    let mut spread = 0.0f64;
+    let mean = (0..n[0])
+        .map(|x| {
+            let mut vals = Vec::with_capacity(n[1] * n[2]);
+            for z in 0..n[2] {
+                for y in 0..n[1] {
+                    let (p, c) = bx.locate([x as i64, y as i64, z as i64]).expect("box cell");
+                    vals.push(nt[p * PATCH_CELLS + c]);
+                }
+            }
+            let m = vals.iter().sum::<f64>() / vals.len() as f64;
+            spread = vals.iter().fold(spread, |s, v| s.max((v - m).abs()));
+            m
+        })
+        .collect();
+    (mean, spread)
+}
+
+fn same_nt_bits(a: &CompLevel, b: &CompLevel) -> bool {
+    let (x, y) = (a.nu_tilde().expect("nu~"), b.nu_tilde().expect("nu~"));
+    x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
+}
+
+/// `docs/spec/turbulence.md` 7 and 9.6: the Spalart-Allmaras model in boxes with open faces.
+/// The reference has no `nu~` at open faces, so the kernels are checked against each other
+/// (one thread, four threads and the GPU give the same bits after every step, in fp64 and on
+/// the integer path, on two F buffers and on one) and against what a transported quantity
+/// does in uniform flow, far from walls (no production, no destruction):
+///
+/// - the free-stream value stays;
+/// - a layer of larger `nu~` is carried out through the face the fluid leaves by, and the
+///   free-stream value stays where the fluid enters;
+/// - with ten times the free-stream value in the box, the free-stream value enters behind a
+///   front that moves with the flow, and the cells before the front keep their value.
+#[test]
+fn the_model_at_open_faces_agrees_on_cpu_and_gpu_and_follows_the_flow() {
+    let gpu = gpu_available();
+    let par = CompParams::air(1e-3, 0.6);
+    let far_nt = 3.0 * par.base.nu;
+    let n = SA_N;
+    // name, nu~ / free-stream value at the centre x of a cell, steps
+    type Start = (&'static str, fn(f64) -> f64, usize);
+    let starts: [Start; 3] = [
+        ("free stream", |_| 1.0, 60),
+        ("a layer leaves", |x| 1.0 + 5.0 * (-(x - 24.0) * (x - 24.0) / 18.0).exp(), 480),
+        ("the free stream enters", |_| 10.0, 200),
+    ];
+    let mut failures = Vec::new();
+    let mut report = String::new();
+    for (duct, faces) in sa_ducts() {
+        let case = Case {
+            name: duct,
+            par,
+            force: ForceStep::NONE,
+            n,
+            faces,
+            absorbing: Vec::new(),
+            absorb_target: (1.0, SA_FLOW, 1.0),
+            matched: Vec::new(),
+            match_target: (1.0, SA_FLOW, 1.0),
+            u0: SA_FLOW,
+            theta0: 1.0,
+            steps: 0,
+        };
+        let mut sim = CompSim::with_faces(n[0], n[1], n[2], par, faces);
+        sim.set_state(|_, _, _| (1.0, SA_FLOW, 1.0));
+        let (bx, tables, op) = case.kernel();
+        let open0 = CompOpen::new(tables);
+        for (storage, int) in [(Storage::Fp64, false), (Storage::Fx64 { frac: 60 }, true)] {
+            let mut kp = kernel_params_force(&par, ForceStep::NONE, true, storage);
+            if int {
+                kp = kp.with_int_arithmetic();
+            }
+            kp.sa = lbm_kernels::comp::SA_RANS;
+            kp.sa_scale = 1.0;
+            kp.sa_far = far_nt;
+            for layout in LAYOUTS {
+                for (what, start, steps) in starts {
+                    let mut one = level_from(&sim, &bx, storage, layout);
+                    let cells = one.n_patches() * PATCH_CELLS;
+                    let mut nt = vec![far_nt; cells];
+                    for x in 0..n[0] {
+                        for y in 0..n[1] {
+                            for z in 0..n[2] {
+                                let (p, c) = bx.locate([x as i64, y as i64, z as i64]).expect("box cell");
+                                nt[p * PATCH_CELLS + c] = far_nt * start(x as f64 + 0.5);
+                            }
+                        }
+                    }
+                    // no wall: at this distance the wall terms of the model are zero
+                    one.set_sa(Some((nt, vec![1.0e30f32; cells]))).expect("model fields");
+                    let (first, _) = nt_profile(&one, &bx);
+                    let mut four = one.clone();
+                    let mut open1 = open0.clone();
+                    let mut open4 = open0.clone();
+                    let mut dev = if gpu {
+                        let mut d = GpuCompLevel::new(0, one.n_patches(), layout).expect("GPU level");
+                        d.upload_from(&one).expect("upload");
+                        let o = GpuCompOpen::new(&mut d, &open1).expect("GPU open");
+                        Some((d, o, one.clone()))
+                    } else {
+                        None
+                    };
+                    let (mut threads_ok, mut gpu_ok) = (true, true);
+                    for _ in 0..steps {
+                        open1.step(&mut one, &kp, &op, 1).expect("CPU step");
+                        open4.step(&mut four, &kp, &op, 4).expect("CPU step, 4 threads");
+                        threads_ok &= same_level_bits(&one, &four) && same_nt_bits(&one, &four);
+                        if let Some((d, o, host)) = dev.as_mut() {
+                            o.step(d, &kp, &op).expect("GPU step");
+                            d.download_into(host).expect("download");
+                            gpu_ok &= same_level_bits(&one, host) && same_nt_bits(&one, host);
+                        }
+                    }
+                    let range = one.range_record();
+                    let (last, spread) = nt_profile(&one, &bx);
+                    let rel: Vec<f64> = last.iter().map(|v| v / far_nt).collect();
+                    let (lo, hi) = rel.iter().fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+                    // what the flow should have done with nu~
+                    let (flow_ok, note) = match what {
+                        "free stream" => {
+                            let off = rel.iter().fold(0.0f64, |m, v| m.max((v - 1.0).abs()));
+                            (off < 1e-12 && spread < 1e-12 * far_nt, format!("largest |nu~ / free - 1| {off:.2e}"))
+                        }
+                        "a layer leaves" => {
+                            // the layer's centre has gone 48 cells from x = 24: 24 cells past
+                            // the face it leaves by
+                            let left = hi - 1.0;
+                            let up = rel[..16].iter().fold(0.0f64, |m, v| m.max((v - 1.0).abs()));
+                            (
+                                left < 0.02 * 5.0 && lo > 1.0 - 1e-6 && up < 1e-6,
+                                format!("largest excess left {left:.3e} of 5, lowest {:.3e} below free, first 16 cells off by {up:.2e}", 1.0 - lo),
+                            )
+                        }
+                        _ => {
+                            // the front has gone 20 cells
+                            let behind = rel[..6].iter().fold(0.0f64, |m, v| m.max((v - 1.0).abs()));
+                            let ahead = rel[36..].iter().fold(0.0f64, |m, v| m.max((v - 10.0).abs()));
+                            let half = rel.iter().position(|v| *v > 5.5).unwrap_or(n[0]);
+                            (
+                                behind < 0.05 && ahead < 0.1 && (16..=24).contains(&half) && lo > 1.0 - 1e-6 && hi < 10.0 + 1e-6,
+                                format!("first 6 cells off by {behind:.2e}, cells from 36 off by {ahead:.2e} of 10, half value at x = {half}"),
+                            )
+                        }
+                    };
+                    let line = format!(
+                        "{duct}, {} [{layout:?}], {what} ({steps} steps): 4 threads {}, GPU {}, range record {range:#x}, \
+                         nu~ / free from {:.6} to {:.6} (start {:.6} to {:.6}), spread over y and z {:.1e}; {note}",
+                        if int { "int64" } else { "fp64" },
+                        if threads_ok { "same bits" } else { "DIFFER" },
+                        if dev.is_none() { "skipped" } else if gpu_ok { "same bits" } else { "DIFFERS" },
+                        lo,
+                        hi,
+                        first.iter().fold(f64::MAX, |a, v| a.min(*v)) / far_nt,
+                        first.iter().fold(f64::MIN, |a, v| a.max(*v)) / far_nt,
+                        spread / far_nt,
+                    );
+                    println!("{line}");
+                    report.push_str(&line);
+                    report.push('\n');
+                    if what == "the free stream enters" && layout == CompLayout::TwoBuffers {
+                        let row: Vec<String> = rel.iter().step_by(4).map(|v| format!("{v:.3}")).collect();
+                        report.push_str(&format!("  nu~ / free at x = 0, 4, ...: {}\n", row.join(" ")));
+                    }
+                    if !threads_ok || !gpu_ok || range != 0 || !flow_ok || spread > 1e-9 * far_nt {
+                        failures.push(format!("{duct}, {storage:?} [{layout:?}], {what}"));
+                    }
+                }
+            }
+        }
+    }
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../runs/wall/k4_sa_open.txt");
+    if let Err(e) = std::fs::write(path, &report) {
+        println!("could not write {path}: {e}");
+    }
+    assert!(failures.is_empty(), "failing cases: {failures:?}");
+}

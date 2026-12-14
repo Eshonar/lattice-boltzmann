@@ -1177,7 +1177,7 @@ impl crate::comp_step::CompStepExec for GpuTree {
     ) -> Result<crate::transit::RowsAccess, KernelError> {
         self.comp_fields(f, "GpuTree::comp_rows_access")?;
         self.comp_wait(f)?;
-        Ok(crate::transit::RowsAccess::dev(self.device, &f.dev_rows(rows)))
+        Ok(crate::transit::RowsAccess::dev(self.device, &f.dev_rows(rows)?))
     }
 
     fn comp_free_slots(&mut self, f: &mut Self::CompStepFields) -> Result<Vec<u64>, KernelError> {
@@ -1259,7 +1259,7 @@ impl crate::comp_step::CompStepExec for GpuTree {
     ) -> Result<Vec<u8>, KernelError> {
         self.comp_fields(f, "GpuTree::comp_gather")?;
         self.comp_wait(f)?;
-        crate::multi::dev_gather(self.device, &f.dev_rows(rows), slots)
+        crate::multi::dev_gather(self.device, &f.dev_rows(rows)?, slots)
     }
 
     fn comp_scatter(
@@ -1271,7 +1271,7 @@ impl crate::comp_step::CompStepExec for GpuTree {
     ) -> Result<(), KernelError> {
         self.comp_fields(f, "GpuTree::comp_scatter")?;
         self.comp_wait(f)?;
-        crate::multi::dev_scatter(self.device, &f.dev_rows(rows), slots, packed)
+        crate::multi::dev_scatter(self.device, &f.dev_rows(rows)?, slots, packed)
     }
 
     fn comp_merge(

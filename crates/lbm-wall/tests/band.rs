@@ -10,7 +10,10 @@ use lbm_core::Q;
 use lbm_geom::{GridFrame, Surface, SurfaceOptions, TriMesh, shapes, vec3};
 use lbm_comp::CompParams as RefParams;
 use lbm_wall::sim::comp::CompKernelTable;
-use lbm_wall::{AxisKind, CompWallSim, Face, KernelTable, Spalding, WallGeometry, WallRule, WallSim};
+use lbm_wall::{
+    AxisKind, CompWallSim, Face, KernelTable, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallGeometry, WallRule,
+    WallSim,
+};
 
 const OPEN: [AxisKind; 3] = [AxisKind::Open; 3];
 const P3: [AxisKind; 3] = [AxisKind::Periodic; 3];
@@ -186,10 +189,23 @@ fn a_band_of_reach_three_gives_the_box_near_the_wall() {
     }
 }
 
+/// What [`comp_table`] gives: the kernel table, the compressible one, and the cells and slots
+/// of the table nodes and of the ring cells.
+type CompTable = (KernelTable, CompKernelTable, Vec<([i64; 3], usize)>, Vec<([i64; 3], usize)>);
+
 /// The compressible kernel table (wall model) of `geo` on the slots of its extended box, and the
 /// cells of its table nodes and ring cells; the arrays indexed by the geometry's nodes are
 /// left empty.
-fn comp_table(geo: WallGeometry) -> (KernelTable, CompKernelTable, Vec<([i64; 3], usize)>, Vec<([i64; 3], usize)>) {
+fn comp_table(geo: WallGeometry) -> CompTable {
+    comp_table_with(geo, None)
+}
+
+/// [`comp_table`], with the Spalart-Allmaras model (no shielding, the solved wall condition) at
+/// the distance to the body `sa` when given.
+fn comp_table_with(
+    geo: WallGeometry,
+    sa: Option<&TriMesh>,
+) -> CompTable {
     let (n, axes) = (geo.n, geo.axes);
     let faces = axes.map(|k| match k {
         AxisKind::Periodic => [Face::Periodic; 2],
@@ -200,7 +216,18 @@ fn comp_table(geo: WallGeometry) -> (KernelTable, CompKernelTable, Vec<([i64; 3]
         law: Spalding::default(),
         y_min: 0.75,
     };
-    let comp = CompWallSim::new(WallSim::new(geo, par.base, faces, rule), par);
+    let mut sim = WallSim::new(geo, par.base, faces, rule);
+    if let Some(mesh) = sa {
+        let surface = Surface::new(mesh, SurfaceOptions::default());
+        let dist = move |x: [f64; 3]| surface.distance(vec3(x[0], x[1], x[2])).abs().max(0.25);
+        sim.set_spalart_allmaras(Some(SpalartAllmaras {
+            distance: Box::new(dist),
+            free_stream: 3.0,
+            outer: SaOuter::Rans,
+            wall_nodes: SaWallNodes::Solved { model_eddy: false },
+        }));
+    }
+    let comp = CompWallSim::new(sim, par);
     let (lo, hi) = WallGeometry::cell_range(n, axes);
     let ext = [0, 1, 2].map(|a| hi[a] - lo[a]);
     let (mut t, mut c) = comp
@@ -267,5 +294,59 @@ fn the_kernel_table_of_a_band_is_the_table_of_the_box() {
         assert_eq!(t(&dt), t(&bt), "{what}: table");
         assert_eq!(t(&dc), t(&bc), "{what}: compressible table");
         println!("{what}: {} table nodes, {} ring cells: the same table", dn.len(), dr.len());
+    }
+}
+
+/// With the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4) the table of a band carries
+/// the classes, wall distances and full cells of the box's table. The stencil of a ring cell at
+/// the edge of the band leaves the band, and the cells it misses there are full cells of the
+/// level. The periodic box holds every cell, so its classes are the stepper's own: the band's
+/// rule for the cells outside is compared with them.
+#[test]
+fn the_kernel_table_of_a_band_carries_the_model_of_the_box() {
+    for (mesh, n, axes, what) in [
+        (sphere(), [24usize, 24, 22], OPEN, "sphere, open box"),
+        (sphere(), [24, 24, 22], P3, "sphere, periodic box"),
+        (airfoil_like(), [30, 20, 8], PZ, "thin section, periodic z"),
+    ] {
+        let (dense, band) = box_and_band(&mesh, n, axes, 4, Some(3));
+        let whole = !dense.nodes.iter().any(|x| x.ghost);
+        assert!(band.nodes.iter().any(|x| x.ghost), "{what}: a band without boundary nodes");
+        let (_, dc, dn, dr) = comp_table_with(dense, Some(&mesh));
+        let (_, bc, bn, br) = comp_table_with(band, Some(&mesh));
+        assert!(dc.sa && bc.sa, "{what}: a table without the model");
+        assert_eq!(dn, bn, "{what}: table nodes");
+        assert_eq!(dr, br, "{what}: ring cells");
+        let first = |a: &[String], b: &[String]| (0..a.len().min(b.len())).find(|&i| a[i] != b[i]);
+        let text = |v: &dyn Fn(usize) -> String, len: usize| (0..len).map(v).collect::<Vec<String>>();
+        for (name, a, b, cells) in [
+            ("class of table node", text(&|i| t(&dc.sa_class[i]), dc.sa_class.len()), text(&|i| t(&bc.sa_class[i]), bc.sa_class.len()), &dn),
+            ("wall distance of table node", text(&|i| t(&dc.sa_dist[i]), dc.sa_dist.len()), text(&|i| t(&bc.sa_dist[i]), bc.sa_dist.len()), &dn),
+            ("full cells around table node", text(&|i| t(&dc.sa_full[i]), dc.sa_full.len()), text(&|i| t(&bc.sa_full[i]), bc.sa_full.len()), &dn),
+            ("class of ring cell", text(&|i| t(&dc.sa_ring[i]), dc.sa_ring.len()), text(&|i| t(&bc.sa_ring[i]), bc.sa_ring.len()), &dr),
+        ] {
+            assert_eq!((a.len(), b.len()), (cells.len(), cells.len()), "{what}: {name}: lengths");
+            if let Some(i) = first(&a, &b) {
+                panic!("{what}: {name} at {:?}: box {} band {}", cells[i], a[i], b[i]);
+            }
+        }
+        let (mut classes, mut ring) = ([0usize; 6], [0usize; 6]);
+        for &c in &dc.sa_class {
+            classes[c as usize] += 1;
+        }
+        for &c in &dc.sa_ring {
+            ring[c as usize] += 1;
+        }
+        // the comparison is not empty: the nodes of the wall condition and the near ones, and
+        // ring cells with a step of their own (which of the classes a shape has is the
+        // shape's: the sphere has no upwind table node)
+        assert!(classes[0] + classes[1] > 0 && classes[5] > 0, "{what}: table nodes by class {classes:?}, ring cells {ring:?}");
+        assert!(ring[2] + ring[3] + ring[4] > 0, "{what}: ring cells by class {ring:?}");
+        println!(
+            "{what}{}: table nodes by class (given, curve, cubic, quadratic, upwind, near) {classes:?}, ring cells (cubic, \
+             quadratic, upwind) {:?}: the band's table has the model of the box",
+            if whole { " (the box's classes are the stepper's own)" } else { "" },
+            &ring[2..5]
+        );
     }
 }

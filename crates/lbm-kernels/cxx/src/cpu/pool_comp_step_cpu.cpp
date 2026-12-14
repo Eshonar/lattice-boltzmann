@@ -34,6 +34,12 @@ int check_origin(const lbm_pool_comp_fields* f, const lbm_comp_params* p, const 
         return lbm::set_error(LBM_ERR_INVALID_ARG,
                               "%s: a force with a position part and no slot origins", who);
     }
+    // the Spalart-Allmaras model reads nu~ and the wall distance (docs/spec/turbulence.md 9.5)
+    if (p->sa != LBM_COMP_SA_OFF && (!f->nt || !f->dist)) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG,
+                              "%s: the Spalart-Allmaras model and no nu~ or wall distance field",
+                              who);
+    }
     return LBM_OK;
 }
 
@@ -70,6 +76,7 @@ int pass_layout(const lbm_pool_comp_fields& f, const S& st, const lbm_comp_param
     const lbm::comp::View v = lbm::pool::comp_view(f, f.nbr, parity);
     lbm_comp_params no_entropy = prm;
     no_entropy.flags &= ~LBM_COMP_ENTROPY;
+    no_entropy.reserved = 1; // comp::sa_hold: nu~ stays where the entropy step is left out
     for (uint64_t i = begin; i < end; ++i) {
         // no list: the slots [begin, end) themselves (fields of no tree, 14.40)
         const uint64_t s = slots ? slots[i] : i;

@@ -119,6 +119,8 @@ LBM_HD LBM_INLINE comp::View comp_view(const lbm_pool_comp_fields& f, const nbr_
     v.wall_mask = f.wall_mask;
     v.range = f.range;
     v.origin = f.origin;
+    v.nt = f.nt;
+    v.dist = f.dist;
     return v;
 }
 
@@ -141,6 +143,8 @@ inline lbm_comp_view comp_wall_view(const lbm_pool_comp_fields& f, const nbr_t* 
     o.reserved = 0;
     o.range = f.range;
     o.origin = f.origin;
+    o.nt = f.nt;
+    o.dist = f.dist;
     return o;
 }
 
@@ -211,7 +215,8 @@ LBM_HD LBM_INLINE bool comp_ring_energy(const lbm_pool_comp_fields& f, const com
 // depth 4 (2 in a stale ghost); a cell runs when the moments it reads (depth + 1) are valid,
 // with the entropy step when A two cells on (depth + 2) is valid too, and otherwise without it
 // (`no_entropy`: the parameters with LBM_COMP_ENTROPY cleared, which leaves A as the
-// macroscopic pass gave it). So depth <= 2 whole and depth 3 without the entropy step; in a
+// macroscopic pass gave it, and with the mark of comp::sa_hold, which leaves nu~ as it is: its
+// step reads as far as the entropy step, turbulence.md 9.5). So depth <= 2 whole and depth 3 without the entropy step; in a
 // stale ghost depth 1 without the entropy step and nothing beyond.
 template <int L, class S>
 LBM_HD LBM_INLINE void comp_collide_at(const lbm_pool_comp_fields& f, const comp::View& v,
@@ -339,6 +344,8 @@ LBM_HD LBM_INLINE void comp_gather_stencil(const lbm_pool_comp_fields& f, const 
                 const int k = x + 4 * y + 16 * z;
                 for (int j = 0; j < 4; ++j) in.stencil[j][k] = m[(size_t)j * PATCH_CELLS];
                 in.stencil[4][k] = m[(size_t)comp::MC_A * PATCH_CELLS];
+                // the stored nu~ of M, with the Spalart-Allmaras model's fields
+                if (f.nt) in.stencil[5][k] = m[(size_t)comp::MC_NT * PATCH_CELLS];
             }
         }
     }
@@ -346,6 +353,7 @@ LBM_HD LBM_INLINE void comp_gather_stencil(const lbm_pool_comp_fields& f, const 
     const double* h = f.m + (size_t)src * comp::MC_PER_PATCH + (size_t)(kc[0] + 4 * kc[1] + 16 * kc[2]);
     for (int j = 0; j < 4; ++j) in.holder[j] = h[(size_t)j * PATCH_CELLS];
     in.holder[4] = h[(size_t)comp::MC_A * PATCH_CELLS];
+    if (f.nt) in.holder[5] = h[(size_t)comp::MC_NT * PATCH_CELLS];
 }
 
 // Cell c of ghost slot `dst` in octant `oct` of the coarse slot `src` (14.6): the coarse
@@ -376,6 +384,7 @@ LBM_HD LBM_INLINE bool comp_prolong_at(const lbm_pool_comp_fields& f, const nbr_
     f.a[ic] = out.a;
     f.e[ic] = comp::ENERGY_NONE;
     f.r[ic] = 0u;
+    if (comp::sa_on(fine)) f.nt[ic] = out.nt;
     return out.from_stencil != 0;
 }
 
@@ -409,6 +418,7 @@ LBM_HD LBM_INLINE bool comp_gather_children(const lbm_pool_comp_fields& f, const
         in.e[k] = f.e[fcell];
         in.a[k] = f.a[fcell];
         in.r[k] = f.r[fcell];
+        in.nt[k] = f.nt ? f.nt[fcell] : 0.0;
     }
     in.n_child = n_child;
     in.reserved = 0u;
@@ -444,6 +454,7 @@ LBM_HD LBM_INLINE void comp_restrict_at(const lbm_pool_comp_fields& f, const S& 
     f.e[ic] = out.e;
     f.a[ic] = out.a;
     f.r[ic] = out.r;
+    if (comp::sa_on(coarse)) f.nt[ic] = out.nt;
 }
 
 LBM_HD LBM_INLINE bool comp_restrict_ok(const lbm_pool_comp_fields& f, int64_t dst,
@@ -708,6 +719,9 @@ LBM_HD LBM_INLINE bool comp_move_cell(const lbm_pool_comp_fields& f, const nbr_t
         lbm_comp_cell_state s;
         double a_stencil = 0.0, w[3];
         const bool used = comp::comp_prolong_state(self, coarse, in, s, a_stencil, w);
+        // nu~ of a new child: the ghost's rule (turbulence.md 9.5); the rebuild below takes the
+        // eddy viscosity of this value
+        if (comp::sa_on(self)) f.nt[ic] = s.nt / self.sa_scale;
         const double rho = 1.0 + s.drho;
         // ==================== regrid E + h: begin (docs/spec/force.md 3)
         const bool debt = comp::forced(self) || comp::forced(coarse);
@@ -762,6 +776,8 @@ LBM_HD LBM_INLINE bool comp_move_cell(const lbm_pool_comp_fields& f, const nbr_t
         st.store(f.f[0], at, out.f[q]);
         comp_written(f, st, f.f[0], at, q);
     }
+    // nu~ of a merged cell: the covered cell's rule (turbulence.md 9.5)
+    if (comp::sa_on(self)) f.nt[ic] = out.nt;
     if (comp::forced(finer) || comp::forced(self)) {
         f.e[ic] = out.e;
         f.r[ic] = out.r;
