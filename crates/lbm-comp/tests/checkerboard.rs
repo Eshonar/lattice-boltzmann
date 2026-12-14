@@ -359,7 +359,7 @@ fn checkerboard_report() {
             .into(),
     );
     both("lambda = 1 - 2T - (ux^2 + uy^2) + sqrt((ux^2 - uy^2)^2 + 16 ux^2 uy^2), T = theta / 3, of the".into());
-    both("product equilibrium streamed alone (airfoil3d_amr step13).".into());
+    both("product equilibrium streamed alone (derived for an earlier implementation).".into());
     for m in [1.1, 1.15, 1.2, 1.25, 1.3, 1.35, 1.4, 1.5, 1.6] {
         let th = theta_on_path(m);
         let u = velocity(th, m, 45.0);

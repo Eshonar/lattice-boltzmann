@@ -168,16 +168,17 @@ pub enum FilterStage {
     /// change stays in the cell. The rule of the spec.
     State,
     /// Experiment only (not in the spec): on the post-collision populations, before the
-    /// streaming, as airfoil3d_amr did. The streaming takes the momentum change of each cell
-    /// to its neighbours, so the momentum part acts with the opposite sign on a checkerboard.
+    /// streaming, as an earlier implementation did. The streaming takes the momentum change of
+    /// each cell to its neighbours, so the momentum part acts with the opposite sign on a
+    /// checkerboard.
     Post,
 }
 
 impl Checkerboard {
     /// The values of the measurements (report section 4.6): `K = 2`, `V = 1.2` (in-plane Mach
-    /// number 0.93 for air), on the state. airfoil3d_amr used `V = 1.7` (in-plane Mach 1.10) in
-    /// two dimensions; a flow along the body diagonal grows from an in-plane Mach number of
-    /// about 1.06 and needs the lower onset.
+    /// number 0.93 for air), on the state. An earlier implementation used `V = 1.7` (in-plane
+    /// Mach 1.10) in two dimensions; a flow along the body diagonal grows from an in-plane Mach
+    /// number of about 1.06 and needs the lower onset.
     pub const DEFAULT: Checkerboard = Checkerboard {
         strength: 2.0,
         onset: 1.2,
