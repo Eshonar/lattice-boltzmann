@@ -1841,6 +1841,11 @@ pub enum FineLevels {
     /// as much as its pool holds. While the patches above level 0 fit one device no cut goes
     /// through them, and the devices exchange at level 0 only.
     Pools,
+    /// Every level by itself (`docs/spec/amr_pool.md` 14.56, C-D88): the real patches of a
+    /// level, in Morton order, are split by the speeds of the devices, the finest level first
+    /// where a pool binds. Every substep of every level then takes the devices the same time.
+    /// A patch and the patch that covers it may lie on different devices.
+    Levels,
 }
 
 /// `[devices.balance]`: moving patches between the CPU and the GPUs from measured step

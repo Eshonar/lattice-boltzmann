@@ -1181,3 +1181,16 @@ fn p_t17_speeds_that_follow_the_steps_give_the_bits_of_one_device() {
     assert_eq!(run.speeds(), &on_the_box[..]);
 }
 // ==================== speeds from the steps: end
+
+// ==================== every level by itself: begin (amr_pool.md 14.56, C-D88)
+/// P-T18 (`amr_pool.md` 14.56, C-D88): with `devices.fine_levels = "levels"` every level is
+/// split by itself, so a patch and the patch that covers it lie on different devices between
+/// the cuts of two levels; every step has the bits of one device on every device set.
+#[test]
+fn p_t18_every_level_by_itself_gives_the_bits_of_one_device() {
+    let dir = fresh_dir("comp_pool_devices_t18");
+    let mut config = sphere_case(&dir, 2);
+    config.devices.fine_levels = lbm_io::config::FineLevels::Levels;
+    against_one(&config, &dir, 12, 0x18, "every level by itself");
+}
+// ==================== every level by itself: end
