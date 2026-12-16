@@ -104,6 +104,7 @@ struct lbm_pool_tree_gpu {
     uint64_t* offsets = nullptr;           // [n_nodes + 1]
     uint64_t* errors = nullptr;            // [n_nodes]
     uint64_t* scalar = nullptr;            // [1]
+    uint64_t* host_word = nullptr;         // [1], page-locked host memory
     void* temp = nullptr;
     size_t temp_bytes = 0;
     uint64_t* cuts = nullptr;              // [cut_levels * (n_devices - 1)] (amr_pool.md 8.2)
@@ -270,6 +271,7 @@ cudaError_t release_all(Tree* t) {
     note(cudaFree(t->offsets));
     note(cudaFree(t->errors));
     note(cudaFree(t->scalar));
+    if (t->host_word) note(cudaFreeHost(t->host_word));
     note(cudaFree(t->temp));
     for (int k = 0; k < 2; ++k) {
         if (t->pools[k] && lbm_pool_gpu_destroy(t->pools[k]) != LBM_OK && first == cudaSuccess) {
@@ -343,6 +345,10 @@ extern "C" int32_t lbm_pool_tree_gpu_create(int32_t device, uint64_t n_groups, u
     if (e == cudaSuccess) e = grow_nodes(t, n_groups);
     if (e == cudaSuccess) e = grow_slot_table(t, n_slots);
     if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&t->scalar), sizeof(uint64_t));
+    if (e == cudaSuccess) {
+        e = cudaHostAlloc(reinterpret_cast<void**>(&t->host_word), sizeof(uint64_t),
+                          cudaHostAllocDefault);
+    }
     if (e != cudaSuccess) {
         release_all(t);
         return lbm::cuda_fail(e, who);
@@ -962,6 +968,7 @@ int parts(lbm_pool_tree_gpu* t, Parts* out, const char* who) {
     static_assert(kLists == kPartLists && kTables == kPartTables, "Parts mirrors the tree");
     out->device = t->device;
     out->stream = t->stream;
+    out->host_word = t->host_word;
     out->v = t->v;
     for (int k = 0; k < kLists; ++k) out->lists[k] = t->lists[k];
     for (int k = 0; k < kTables; ++k) {

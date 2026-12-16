@@ -28,6 +28,14 @@ impl Split {
         }
     }
 
+    /// The split of a pass over patches: a patch is about a thousand times the work of a node.
+    pub(crate) fn patches(self) -> Self {
+        Split {
+            threads: self.threads,
+            grain: (self.grain >> 10).max(1),
+        }
+    }
+
     /// Number of ranges for `n` items.
     pub(crate) fn parts(self, n: u64) -> usize {
         let by_grain = n / self.grain.max(1);
@@ -59,7 +67,7 @@ pub(crate) fn range(n: u64, parts: usize, k: usize) -> (u64, u64) {
 // 3 % less of a step with 12 and with 16 threads; on a CPU with both kinds of cores they took
 // a tenth more. Kept workers on CPUs of their own (pinned) were no faster on cores of one kind
 // and slower elsewhere, so the workers are left to the system. The threads are kept where the
-// caller's CPUs are of one kind (Linux tells), and made at every pass elsewhere.
+// caller's CPUs are of one kind (Linux and Windows tell), and made at every pass elsewhere.
 // LBM_PASS_THREADS=made or kept says otherwise.
 
 use std::sync::Arc;
@@ -92,7 +100,13 @@ impl Affinity {
         Affinity(mask)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// CPU `c` is processor `c % 64` of processor group `c / 64`.
+    #[cfg(windows)]
+    fn now() -> Affinity {
+        Affinity(win::affinity())
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     fn now() -> Affinity {
         Affinity(Vec::new())
     }
@@ -104,14 +118,122 @@ impl Affinity {
     }
 }
 
-/// A measure of the speed of CPU `c` from the system's description (0 where it gives none).
-fn speed(c: usize) -> u64 {
-    std::fs::read_to_string(format!(
-        "/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"
-    ))
-    .ok()
-    .and_then(|v| v.trim().parse().ok())
-    .unwrap_or(0)
+/// A measure of the speed of every CPU of `cpus` from the system's description (0 where it gives
+/// none): the highest frequency on Linux.
+#[cfg(not(windows))]
+fn speeds(cpus: &[usize]) -> Vec<u64> {
+    let speed = |c: &usize| {
+        std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"
+        ))
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+    };
+    cpus.iter().map(speed).collect()
+}
+
+/// On Windows one more than the efficiency class of the CPU's core: a faster kind of core has a
+/// higher class, cores of one kind have one class.
+#[cfg(windows)]
+fn speeds(cpus: &[usize]) -> Vec<u64> {
+    let classes = win::efficiency_classes();
+    let class = |c: &usize| classes.iter().find(|(at, _)| at == c);
+    cpus.iter()
+        .map(|c| class(c).map_or(0, |&(_, e)| u64::from(e) + 1))
+        .collect()
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    /// `GROUP_AFFINITY`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct GroupAffinity {
+        mask: usize,
+        group: u16,
+        reserved: [u16; 3],
+    }
+
+    /// `SYSTEM_CPU_SET_INFORMATION` of the type `CpuSetInformation` (0).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CpuSet {
+        size: u32,
+        kind: i32,
+        id: u32,
+        group: u16,
+        logical_processor: u8,
+        core: u8,
+        last_level_cache: u8,
+        numa_node: u8,
+        efficiency_class: u8,
+        flags: u8,
+        scheduling_class: u32,
+        allocation_tag: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetThreadGroupAffinity(thread: *mut c_void, affinity: *mut GroupAffinity) -> i32;
+        fn GetSystemCpuSetInformation(
+            sets: *mut CpuSet,
+            bytes: u32,
+            returned: *mut u32,
+            process: *mut c_void,
+            flags: u32,
+        ) -> i32;
+    }
+
+    /// The CPUs of the calling thread, a word for every processor group (none when the system
+    /// refuses).
+    pub(super) fn affinity() -> Vec<u64> {
+        let mut a = GroupAffinity::default();
+        // SAFETY: the pseudo handle of the calling thread needs no close; `a` is the structure
+        // the call writes.
+        if unsafe { GetThreadGroupAffinity(GetCurrentThread(), &mut a) } == 0 {
+            return Vec::new();
+        }
+        let mut words = vec![0u64; usize::from(a.group) + 1];
+        words[usize::from(a.group)] = a.mask as u64;
+        words
+    }
+
+    /// Every CPU of the system as [`super::Affinity`] numbers them, with the efficiency class of
+    /// its core (none when the system refuses).
+    pub(super) fn efficiency_classes() -> Vec<(usize, u8)> {
+        let each = std::mem::size_of::<CpuSet>() as u32;
+        let mut bytes = 0u32;
+        // SAFETY: no buffer: the call only says how many bytes it needs (and fails for that). A
+        // null process is the system's own answer.
+        unsafe {
+            GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, std::ptr::null_mut(), 0)
+        };
+        let mut sets = vec![CpuSet::default(); (bytes / each) as usize];
+        // SAFETY: `sets` holds the bytes passed.
+        let ok = unsafe {
+            GetSystemCpuSetInformation(
+                sets.as_mut_ptr(),
+                sets.len() as u32 * each,
+                &mut bytes,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // (entries of another size would be a system this does not know)
+        if ok == 0 || sets.iter().any(|s| s.size != each || s.kind != 0) {
+            return Vec::new();
+        }
+        sets.iter()
+            .map(|s| {
+                let at = usize::from(s.group) * 64 + usize::from(s.logical_processor);
+                (at, s.efficiency_class)
+            })
+            .collect()
+    }
 }
 
 /// How the passes of a caller get their threads.
@@ -133,7 +255,7 @@ impl Threads {
             Ok("kept") => return Threads::Kept,
             _ => {}
         }
-        let speeds: Vec<u64> = allowed.cpus().into_iter().map(speed).collect();
+        let speeds = speeds(&allowed.cpus());
         match (speeds.iter().min(), speeds.iter().max()) {
             (Some(&slow), Some(&fast)) if fast <= slow + slow / 10 => Threads::Kept,
             _ => Threads::Made,
@@ -473,6 +595,54 @@ mod tests {
             done.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(done.load(Ordering::Relaxed), 7);
+    }
+
+    /// The system names the CPUs of the calling thread and says something of each.
+    #[cfg(windows)]
+    #[test]
+    fn the_system_names_the_cpus_and_their_kinds() {
+        let cpus = Affinity::now().cpus();
+        let speeds = speeds(&cpus);
+        println!("{} CPUs, kinds {speeds:?}", cpus.len());
+        assert!(!cpus.is_empty() && speeds.iter().all(|&s| s > 0));
+    }
+
+    /// The time of a pass with nothing to do, with either kind of threads (run by hand).
+    #[test]
+    #[ignore]
+    fn time_of_an_empty_pass() {
+        for how in [Threads::Made, Threads::Kept] {
+            for parts in [8usize, 48] {
+                let workers = Workers::new(Affinity::now(), parts - 1, how).unwrap();
+                let ran = AtomicUsize::new(0);
+                let job = |_: usize| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                };
+                for (pause, n) in [(0u64, 2000u32), (2, 200)] {
+                    let mut t = std::time::Duration::ZERO;
+                    for _ in 0..n {
+                        std::thread::sleep(std::time::Duration::from_millis(pause));
+                        let t0 = std::time::Instant::now();
+                        if how == Threads::Made {
+                            let job = &job;
+                            std::thread::scope(|s| {
+                                for k in 1..parts {
+                                    s.spawn(move || job(k));
+                                }
+                                job(0);
+                            });
+                        } else {
+                            workers.run(parts, &job);
+                        }
+                        t += t0.elapsed();
+                    }
+                    println!(
+                        "{how:?}, {parts} ranges, {pause} ms between passes: {:.1} us a pass",
+                        t.as_secs_f64() * 1e6 / f64::from(n)
+                    );
+                }
+            }
+        }
     }
 
     /// `run` gives the results in range order with either kind of threads.

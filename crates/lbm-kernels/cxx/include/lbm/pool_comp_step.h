@@ -230,19 +230,19 @@ LBM_HD LBM_INLINE bool comp_ring_cell(const lbm_pool_comp_fields& f, const comp:
 // macroscopic pass gave it, and with the mark of comp::sa_hold, which leaves nu~ as it is: its
 // step reads as far as the entropy step, turbulence.md 9.5). So depth <= 2 whole and depth 3 without the entropy step; in a
 // stale ghost depth 1 without the entropy step and nothing beyond.
-template <int L, class S>
+template <int L, class S, class N>
 LBM_HD LBM_INLINE void comp_collide_at(const lbm_pool_comp_fields& f, const comp::View& v,
                                        const S& st, const lbm_comp_params& prm,
                                        const lbm_comp_params& no_entropy, bool stale, size_t s,
-                                       uint32_t c) {
+                                       uint32_t c, const N& nu) {
     const int d = comp_depth(f, v.nbr, s, c);
     const int reach = stale ? 2 : 4;
     if (d + 1 > reach) return;
     const lbm_comp_params& p = d + 2 <= reach ? prm : no_entropy;
     if constexpr (CompIsInt<S>::value) {
-        comp::ci::collide_cell<L>(v, p, (patch_t)s, c);
+        comp::ci::collide_cell<L>(v, p, (patch_t)s, c, nu);
     } else {
-        comp::collide_cell<L>(v, st, p, (patch_t)s, c);
+        comp::collide_cell<L>(v, st, p, (patch_t)s, c, nu);
     }
 }
 
@@ -279,11 +279,11 @@ LBM_HD LBM_INLINE void comp_flux_at(const lbm_pool_comp_fields& f, const comp::V
 // layout a cell that is not real and lies at depth 4 has no macroscopic pass: its values may
 // lie in a missing patch, and nothing valid reads its M (14.16). A stale ghost
 // (`comp_stale_ghost`) has none beyond depth 2, where its F is not valid (C-D20).
-template <int L, class S>
+template <int L, class S, class N = comp::NuHere>
 LBM_HD LBM_INLINE void comp_pass_at(const lbm_pool_comp_fields& f, const comp::View& v,
                                     const S& st, const lbm_comp_params& prm,
                                     const lbm_comp_params& no_entropy, int pass, int arg,
-                                    int parity, size_t s, uint32_t c) {
+                                    int parity, size_t s, uint32_t c, const N& nu = N{}) {
     // the cells of the wall stages (14.21), as the pass loops of a level skip them
     if (pass != LBM_POOL_COMP_COPY && comp::wall_cell(v, (patch_t)s, c)) return;
     // a patch another buffer computes in this window (load movement, 14.40)
@@ -301,7 +301,9 @@ LBM_HD LBM_INLINE void comp_pass_at(const lbm_pool_comp_fields& f, const comp::V
             comp::macro_cell<L>(v, st, prm, (patch_t)s, c, arg != 0);
         }
         break;
-    case LBM_POOL_COMP_COLLIDE: comp_collide_at<L>(f, v, st, prm, no_entropy, stale, s, c); break;
+    case LBM_POOL_COMP_COLLIDE:
+        comp_collide_at<L>(f, v, st, prm, no_entropy, stale, s, c, nu);
+        break;
     case LBM_POOL_COMP_FLUX: comp_flux_at<L>(f, v, st, prm, parity, s, c); break;
     case LBM_POOL_COMP_ENERGY:
         if (f.slot_role[s] == LBM_POOL_SLOT_REAL ||
@@ -468,6 +470,79 @@ LBM_HD LBM_INLINE void comp_restrict_at(const lbm_pool_comp_fields& f, const S& 
     f.a[ic] = out.a;
     f.r[ic] = out.r;
     if (comp::sa_on(coarse)) f.nt[ic] = out.nt;
+}
+
+// ---- the covered cells above a moved patch (docs/spec/load_queue.md Q-D13): comp_restrict_at in
+// two halves, the arithmetic where the patch was computed and the writes at home. The eight
+// children of a covered cell lie in one patch and the arithmetic reads nothing else.
+
+constexpr int COVER_CELLS = 8;
+constexpr uint32_t COVER_NONE = 0xffffffffu;
+
+// Cell k of the octant `oct` of a covered patch.
+LBM_HD LBM_INLINE uint32_t cover_cell(int oct, int k) {
+    const int x = 2 * (oct & 1) + (k & 1);
+    const int y = 2 * ((oct >> 1) & 1) + ((k >> 1) & 1);
+    const int z = 2 * (oct >> 2) + (k >> 2);
+    return (uint32_t)(x + 4 * y + 16 * z);
+}
+
+// Covered cell k above patch `src` into rows i.
+template <class S>
+LBM_HD LBM_INLINE void comp_cover_make_at(const lbm_pool_comp_fields& f, const S& st,
+                                          const lbm_comp_params& fine,
+                                          const lbm_comp_params& coarse, int fine_parity,
+                                          int64_t src, uint32_t n_child,
+                                          const lbm_pool_cover_rows& rows, size_t i, int k) {
+    int64_t kids[CHILDREN];
+    for (int o = 0; o < CHILDREN; ++o) kids[o] = src;
+    lbm_comp_restrict_in in;
+    lbm_comp_restrict_out out;
+    // the covered patch lies at half the patch coordinates of its child
+    in.x[0] = 0.0;
+    in.x[1] = 0.0;
+    in.x[2] = 0.0;
+    if ((coarse.force.kind & LBM_FORCE_FIELD) != 0 && f.origin != nullptr) {
+        const int32_t* o = f.origin + 3 * (size_t)src;
+        const int32_t up[3] = {o[0] >> 1, o[1] >> 1, o[2] >> 1};
+        const int oct = (int)((o[0] & 1) + 2 * (o[1] & 1) + 4 * (o[2] & 1));
+        force::centre(coarse.force, up, cover_cell(oct, k), in.x);
+    }
+    const bool ok = comp_gather_children(f, st, fine_parity, kids, n_child, cover_cell(0, k), in) &&
+                    comp::comp_restrict_cell(fine, coarse, in, out);
+    const size_t at = i * COVER_CELLS + (size_t)k;
+    for (int q = 0; q < Q; ++q) {
+        st.store(rows.f, (i * Q + (size_t)q) * COVER_CELLS + (size_t)k, ok ? out.f[q] : 0.0);
+    }
+    rows.e[at] = ok ? out.e : comp::ENERGY_NONE;
+    rows.a[at] = ok ? out.a : 0.0;
+    rows.r[at] = ok ? out.r : COVER_NONE;
+    if (rows.nt) rows.nt[at] = ok ? out.nt : 0.0;
+}
+
+// Cell k of rows i into octant `oct` of covered slot `dst`, as comp_restrict_at writes it.
+template <class S>
+LBM_HD LBM_INLINE void comp_cover_put_at(const lbm_pool_comp_fields& f, const S& st,
+                                         const lbm_comp_params& coarse, int coarse_parity,
+                                         int64_t dst, int oct, const lbm_pool_cover_rows& rows,
+                                         size_t i, int k) {
+    const uint32_t c = cover_cell(oct, k);
+    const size_t ic = (size_t)dst * PATCH_CELLS + c;
+    const size_t from = i * COVER_CELLS + (size_t)k;
+    if (f.flags[ic] != FLAG_FLUID || rows.r[from] == COVER_NONE) return;
+    void* to = comp_buf(f, coarse_parity);
+    const uint64_t* words = static_cast<const uint64_t*>(rows.f);
+    for (int q = 0; q < Q; ++q) {
+        size_t at;
+        if (comp_state_elem(f, f.nbr, (size_t)dst, c, q, coarse_parity, at)) {
+            static_cast<uint64_t*>(to)[at] = words[(i * Q + (size_t)q) * COVER_CELLS + (size_t)k];
+            comp_written(f, st, to, at, q);
+        }
+    }
+    f.e[ic] = rows.e[from];
+    f.a[ic] = rows.a[from];
+    f.r[ic] = rows.r[from];
+    if (comp::sa_on(coarse)) f.nt[ic] = rows.nt[from];
 }
 
 LBM_HD LBM_INLINE bool comp_restrict_ok(const lbm_pool_comp_fields& f, int64_t dst,

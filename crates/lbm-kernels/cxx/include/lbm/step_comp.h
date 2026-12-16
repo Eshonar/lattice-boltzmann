@@ -318,12 +318,65 @@ LBM_HD LBM_INLINE Stencil1 axis_stencil(double d) {
     return s;
 }
 
+// The molecular viscosity of a cell and of the cells beside it, as the collision pass asks
+// for it: computed where it is used.
+struct NuHere {
+    LBM_HD LBM_INLINE double self(const lbm_comp_params& prm, uint32_t, double rho,
+                                  double theta) const {
+        return kinematic_viscosity(prm, rho, theta);
+    }
+    LBM_HD LBM_INLINE double beside(const lbm_comp_params& prm, uint32_t, int, int, double rho,
+                                    double theta) const {
+        return kinematic_viscosity(prm, rho, theta);
+    }
+};
+
+// The same values computed once for all cells of a patch: on a GPU seven evaluations a cell
+// become two and a half (docs/spec/load_queue.md Q-D20). Cells 0 .. 63 of the patch, then the
+// 6 x 16 cells beside its faces.
+struct NuOfPatch {
+    static constexpr int SHELL = 6 * 16;
+    static constexpr int CELLS = PATCH_CELLS + SHELL;
+    const double* nu; // [CELLS]
+
+    // The place of the cell beside cell c along `axis` (dir = -1 or 1).
+    static LBM_HD LBM_INLINE int place(uint32_t c, int axis, int dir) {
+        const int x[3] = {(int)(c & 3u), (int)((c >> 2) & 3u), (int)(c >> 4)};
+        const int at = x[axis] + dir;
+        if (at >= 0 && at < 4) return (int)c + dir * (1 << (2 * axis));
+        const int i = axis == 0 ? x[1] : x[0];
+        const int j = axis == 2 ? x[1] : x[2];
+        return PATCH_CELLS + 16 * (2 * axis + (dir > 0 ? 1 : 0)) + i + 4 * j;
+    }
+    // The cell of patch p beside which shell cell k lies, and the direction to it.
+    static LBM_HD LBM_INLINE uint32_t under(int k, int& axis, int& dir) {
+        axis = k >> 5;
+        dir = (k >> 4) & 1 ? 1 : -1;
+        const uint32_t end = dir > 0 ? 3u : 0u, i = k & 3, j = (k >> 2) & 3;
+        if (axis == 0) return end + 4 * i + 16 * j;
+        if (axis == 1) return i + 4 * end + 16 * j;
+        return i + 4 * j + 16 * end;
+    }
+    static LBM_HD LBM_INLINE double of(const View& v, const lbm_comp_params& prm, CellRef r) {
+        return kinematic_viscosity(prm, 1.0 + mval(v, r, MC_DRHO), mval(v, r, MC_THETA));
+    }
+    LBM_HD LBM_INLINE double self(const lbm_comp_params&, uint32_t c, double, double) const {
+        return nu[c];
+    }
+    LBM_HD LBM_INLINE double beside(const lbm_comp_params&, uint32_t c, int axis, int dir, double,
+                                    double) const {
+        return nu[place(c, axis, dir)];
+    }
+};
+
 // The new entropy variable of a cell (lbm_comp::CompSim::entropy_step): semi-Lagrangian
 // advection, clipped to the cells around the departure point, plus conduction and
 // dissipation.
+template <class N = NuHere>
 LBM_HD LBM_INLINE double entropy_step(const View& v, CellRef r, const Mac& m, const double* G,
                                       bool has_grad, const lbm_comp_extras& ex,
-                                      const lbm_comp_collision& col, const lbm_comp_params& prm) {
+                                      const lbm_comp_collision& col, const lbm_comp_params& prm,
+                                      const N& nu = N{}) {
     const double a0 = m.a;
     double d[3] = {-m.u[0], -m.u[1], -m.u[2]};
     if (has(prm, LBM_COMP_SECOND_ORDER) && has_grad) {
@@ -371,7 +424,7 @@ LBM_HD LBM_INLINE double entropy_step(const View& v, CellRef r, const Mac& m, co
                 const CellRef n = along(v, r, axis, dir);
                 const double rj = 1.0 + mval(v, n, MC_DRHO);
                 const double tj = mval(v, n, MC_THETA);
-                const double kj = rj * kinematic_viscosity(prm, rj, tj) / prm.prandtl + kappa_t;
+                const double kj = rj * nu.beside(prm, r.c, axis, dir, rj, tj) / prm.prandtl + kappa_t;
                 cond += 0.5 * (kappa_c + kj) * (tj - theta);
             }
         }
@@ -394,9 +447,10 @@ LBM_HD LBM_INLINE double entropy_step(const View& v, CellRef r, const Mac& m, co
 // The fp64 inputs of the collision of a cell besides its populations: the gradients (zero
 // without has_grad), and the temperature, viscosity, defect source, sensor viscosity and blend
 // factor in `ex`.
+template <class N = NuHere>
 LBM_HD LBM_INLINE void cell_inputs(const View& v, CellRef self, const Mac& m,
                                    const lbm_comp_params& prm, bool has_grad, double* G,
-                                   double* grho, lbm_comp_extras& ex) {
+                                   double* grho, lbm_comp_extras& ex, const N& nu = N{}) {
     const double rho = 1.0 + m.drho;
     const double theta = m.theta;
     for (int i = 0; i < 9; ++i) G[i] = 0.0;
@@ -413,7 +467,7 @@ LBM_HD LBM_INLINE void cell_inputs(const View& v, CellRef self, const Mac& m,
     }
     if (psi > 0.0) sigma -= (sigma - prm.sigma_shock) * psi;
     ex.theta = theta;
-    ex.nu = kinematic_viscosity(prm, rho, theta);
+    ex.nu = nu.self(prm, self.c, rho, theta);
     ex.source[0] = 0.0;
     ex.source[1] = 0.0;
     ex.source[2] = 0.0;
@@ -571,15 +625,15 @@ LBM_HD LBM_INLINE void sa_store(const View& v, const lbm_comp_params& prm, CellR
 // Collision pass for one cell (lbm_comp::CompSim::update_cell, then the push). With the
 // Spalart-Allmaras model the cell is one of class cubic without a wall function: every cell
 // that sees a wall or has a cell that is not full within two cells is the wall stage's.
-template <int L, class S>
+template <int L, class S, class N = NuHere>
 LBM_HD LBM_INLINE void collide_cell(const View& v, const S& st, const lbm_comp_params& prm,
-                                    patch_t p, uint32_t c) {
+                                    patch_t p, uint32_t c, const N& nu = N{}) {
     const CellRef self{p, c};
     const Mac m = load_mac(v, self);
     const bool has_grad = has(prm, LBM_COMP_USE_GRAD);
     double G[9], grho[3];
     lbm_comp_extras ex;
-    cell_inputs(v, self, m, prm, has_grad, G, grho, ex);
+    cell_inputs(v, self, m, prm, has_grad, G, grho, ex, nu);
 
     double f[Q], out[Q], x[3];
     load_f<L>(v, st, self, f);
@@ -599,7 +653,7 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const S& st, const lbm_comp_p
     }
 
     const double a_new = (has(prm, LBM_COMP_ENTROPY) && prm.gamma != 1.0)
-                             ? entropy_step(v, self, m, G, has_grad, ex, col, prm)
+                             ? entropy_step(v, self, m, G, has_grad, ex, col, prm, nu)
                              : m.a;
 
     // in the AA pattern the cell writes exactly the elements it read: no other cell of the

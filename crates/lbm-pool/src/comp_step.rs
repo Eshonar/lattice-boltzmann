@@ -181,6 +181,11 @@ impl<W> Windows<W> {
         }
     }
 
+    /// The windows of `level`, open or not.
+    pub(crate) fn of(&self, level: usize) -> Option<&W> {
+        self.by_level.get(level)?.as_ref()
+    }
+
     /// The window that is open.
     pub(crate) fn open(&mut self) -> Option<&mut W> {
         self.by_level.get_mut(self.open?)?.as_mut()
@@ -194,6 +199,11 @@ impl<W> Windows<W> {
             lbm_kernels::pool_step_ffi::LBM_POOL_REFLUX_COARSE => pair,
             _ => return None,
         };
+        self.ran(level)
+    }
+
+    /// The windows of `level`, when the buffer ran them since the step began.
+    pub(crate) fn ran(&self, level: usize) -> Option<&W> {
         if self.sums >> level & 1 == 0 {
             return None;
         }
@@ -232,6 +242,29 @@ pub(crate) struct HostWindow {
     /// home, in ascending order (`docs/spec/load_queue.md` Q-D2, Q-D7); None: all of them.
     pub(crate) fine: Option<Vec<u64>>,
     pub(crate) coarse: Option<Vec<u64>>,
+    /// What the restriction of the level above still does (Q-D13); None: all of it.
+    pub(crate) covered: Option<CoveredKept>,
+    /// The ghosts of the level in the order the window wants them (Q-D22); None: all at once.
+    pub(crate) fill: Option<crate::transit::GhostFill>,
+}
+
+/// The covered patches of a level without the children a transit buffer restricts.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CoveredKept {
+    /// The rows of the covered table this was made from, `(first, number)`: those of the whole
+    /// restriction of the level.
+    pub(crate) table: (u64, u64),
+    pub(crate) slots: Vec<u64>,
+    /// The children, `[n][8]`: -1 where the buffer restricts the octant or there is none.
+    pub(crate) kids: Vec<i64>,
+}
+
+impl Windows<HostWindow> {
+    /// What is left of the restriction of the covered table's rows `(first, number)`, when the
+    /// buffer made a part of it in windows of this step.
+    pub(crate) fn covered_of(&self, table: (u64, u64)) -> Option<&CoveredKept> {
+        (0..self.by_level.len()).filter_map(|l| self.ran(l)?.covered.as_ref()).find(|c| c.table == table)
+    }
 }
 
 /// [`HostWindow`] on a device; the interface patches with their number.
@@ -239,6 +272,15 @@ pub(crate) struct DevWindow {
     pub(crate) role: DeviceBuf,
     pub(crate) fine: Option<(DeviceBuf, u64)>,
     pub(crate) coarse: Option<(DeviceBuf, u64)>,
+}
+
+/// What the filling of the ghosts of a level takes besides the fields, as it was at the pass of
+/// the schedule ([`StepOp::Prolong`]): the level above flips before the last part is filled.
+#[derive(Clone, Copy, Debug)]
+pub struct FillWith {
+    pub parity: u8,
+    pub fine: CompParams,
+    pub coarse: CompParams,
 }
 
 /// A point in the windows of a step ([`CompStepExec::comp_window`]).
@@ -940,6 +982,34 @@ pub trait CompStepExec: CompMoveExec {
     /// in ascending order. Nothing uses them until the next derive: the rows of a window of
     /// load movement wait there (14.40.7).
     fn comp_free_slots(&mut self, f: &mut Self::CompStepFields) -> Result<Vec<u64>, KernelError>;
+    /// Whether a transit buffer may make a part of the restriction of these fields
+    /// ([`CompStepExec::comp_cover_access`], `docs/spec/load_queue.md` Q-D13).
+    const COVERS: bool = false;
+    /// [`CompStepExec::comp_prolong`] on a part of the ghosts of `level`, whose windows have
+    /// roles ([`CompStepExec::comp_window_roles`], `docs/spec/load_queue.md` Q-D22): without
+    /// `done` those the home's passes read, with it all others in the order the chunks of the
+    /// buffer load them, and `done(k)` once for every chunk `k`, in order, as soon as the ghosts
+    /// it loads are filled. Both together are the whole pass. False, and nothing done: the
+    /// filling of this level has no parts.
+    fn comp_prolong_part(
+        &mut self,
+        _f: &mut Self::CompStepFields,
+        _level: usize,
+        _with: &FillWith,
+        _done: Option<&mut (dyn FnMut(usize) + Send)>,
+    ) -> Result<bool, KernelError> {
+        Ok(false)
+    }
+    /// After the queued passes: the fields for the covered cells a transit buffer restricts in
+    /// the windows of `level`; None: every restriction is the home's ([`CompStepExec::COVERS`]).
+    fn comp_cover_access(
+        &mut self,
+        _f: &mut Self::CompStepFields,
+        _parity: u8,
+        _prm: &CompParams,
+    ) -> Result<Option<crate::transit::CoverAccess>, KernelError> {
+        Ok(None)
+    }
     /// After the queued passes: `bits` OR-ed into the range record (what the patches computed
     /// elsewhere recorded).
     fn comp_range_or(&mut self, f: &mut Self::CompStepFields, bits: u32) -> Result<(), KernelError>;
@@ -1189,6 +1259,29 @@ impl CompMultiStep {
     }
     // ==================== load movement: end
 
+    /// The covered patches of level `l` this device restricts: their range `(begin, number)` in
+    /// the patch list and the first of their rows in the covered table.
+    pub(crate) fn covered_span(&self, l: usize) -> Option<(u64, u64, u64)> {
+        let [b, e] = self.own.get(l)?[2];
+        (e > b).then(|| (b, e - b, self.derived.cov_off[l] + (b - self.derived.ranges[l][2])))
+    }
+
+    /// The ghosts of level `l` this device fills, as [`CompMultiStep::covered_span`]: their rows
+    /// are those of the ghost table.
+    pub(crate) fn ghost_span(&self, l: usize) -> Option<(u64, u64, u64)> {
+        let [b, e] = self.own.get(l)?[1];
+        (e > b).then(|| (b, e - b, self.derived.ghost_off[l] + (b - self.derived.ranges[l][1])))
+    }
+
+    /// What the filling of the ghosts of level `l > 0` takes now.
+    pub(crate) fn fill_with(&self, l: usize) -> FillWith {
+        FillWith {
+            parity: self.parity[l],
+            fine: *self.params(l),
+            coarse: *self.params(l - 1),
+        }
+    }
+
     /// The patches this device owns, per level `[[begin, end); 3]` in the patch list (real,
     /// ghost, covered), of the last prepare.
     pub fn own_ranges(&self) -> &[[[u64; 2]; 3]] {
@@ -1285,12 +1378,9 @@ impl CompMultiStep {
                 }
             }
             StepOp::Prolong(l) => {
-                let rf = self.derived.ranges[l];
-                let [b, e] = self.own[l][1];
-                if e > b {
-                    let table = self.derived.ghost_off[l] + (b - rf[1]);
-                    let (prm, coarse) = (*self.params(l), *self.params(l - 1));
-                    ex.comp_prolong(f, b, e - b, table, self.parity[l], &prm, &coarse)?;
+                if let Some((b, n, table)) = self.ghost_span(l) {
+                    let w = self.fill_with(l);
+                    ex.comp_prolong(f, b, n, table, w.parity, &w.fine, &w.coarse)?;
                 }
             }
             StepOp::Flip(l) => {
@@ -1326,13 +1416,10 @@ impl CompMultiStep {
 
     /// Queues the covered patches of level `l` from their children.
     pub fn restrict_level<E: CompStepExec>(&mut self, ex: &mut E, f: &mut E::CompStepFields, l: usize) -> Result<(), KernelError> {
-        let r = self.derived.ranges[l];
-        let [b, e] = self.own[l][2];
-        if e > b {
+        if let Some((b, n, table)) = self.covered_span(l) {
             let (cp, fp) = (self.parity[l], self.parity[l + 1]);
-            let table = self.derived.cov_off[l] + (b - r[2]);
             let (pf, pc) = (*self.params(l + 1), *self.params(l));
-            ex.comp_restrict(f, b, e - b, table, fp, cp, &pf, &pc, self.subunits(l + 1))?;
+            ex.comp_restrict(f, b, n, table, fp, cp, &pf, &pc, self.subunits(l + 1))?;
         }
         Ok(())
     }

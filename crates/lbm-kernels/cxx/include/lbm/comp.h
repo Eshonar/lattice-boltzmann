@@ -283,12 +283,42 @@ LBM_HD LBM_INLINE double kinematic_viscosity(const lbm_comp_params& prm, double 
     return prm.nu * t * sqrt(t) * (1.0 + prm.suth_s) / (t + prm.suth_s) / rho;
 }
 
+// to_fix(x, 60) from the bits of x: integer operations alone. `bits` are those of x.
+LBM_HD LBM_INLINE bool energy_to_fix_bits(uint64_t bits, int64_t& out) {
+    // |x| = m 2^(e - 1075) with 2^52 <= m < 2^53 (e = 0: below 2^-1021, which rounds to 0)
+    const int e = (int)(bits >> 52) & 0x7ff;
+    if (e >= 1023 + 3) return false; // |x| >= 2^3, infinite or not a number
+    const uint64_t m = (bits & 0xfffffffffffffull) | 0x10000000000000ull;
+    const int right = 1075 - 60 - e;
+    uint64_t v;
+    if (right <= 0) {
+        v = m << -right;
+    } else if (right >= 54) {
+        v = 0; // below 2^-61
+    } else {
+        // half a unit less one carries what lies above the tie; the last bit kept, the tie
+        v = (m + (((uint64_t)1 << (right - 1)) - 1) + ((m >> right) & 1)) >> right;
+    }
+    out = (bits >> 63) != 0 ? (int64_t)(0 - v) : (int64_t)v;
+    return true;
+}
+
 // to_fix(x, 60), ties to even; false outside the range or for a value that is not finite.
 LBM_HD LBM_INLINE bool energy_to_fix(double x, int64_t& out) {
     const double scaled = x * ENERGY_SCALE;
     if (!(fabs(scaled) < TWO_63)) return false;
     out = round_to_i64(scaled);
     return true;
+}
+
+// energy_to_fix where a pass converts so many values that they fill the few fp64 units of a
+// GPU: the integer form there, with the same result (docs/spec/load_queue.md Q-D17).
+LBM_HD LBM_INLINE bool energy_to_fix_many(double x, int64_t& out) {
+#if LBM_ON_DEVICE
+    return energy_to_fix_bits((uint64_t)__double_as_longlong(x), out);
+#else
+    return energy_to_fix(x, out);
+#endif
 }
 
 LBM_HD LBM_INLINE double energy_to_f64(int64_t v) { return (double)v * ENERGY_ULP; }

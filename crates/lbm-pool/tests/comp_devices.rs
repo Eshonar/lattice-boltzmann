@@ -14,24 +14,27 @@
 use std::collections::{HashMap, HashSet};
 
 use lbm_kernels::comp::{self, CompCellState, CompParams, ENERGY_NONE, level};
+use lbm_kernels::force::{Force, ForceStep};
 use lbm_kernels::pool_step_ffi::{LBM_POOL_SLOT_COVERED_RING, LBM_POOL_SLOT_GHOST, LBM_POOL_SLOT_REAL, LBM_POOL_SLOT_RING};
 use lbm_kernels::{Storage, cell};
 use lbm_mesh::{AdaptOptions, Domain, PatchKey, Topology, adapt};
 use lbm_pool::comp_devices::{self, CompDevice, CompLinks, CompStepDevice, Lane, NoHook};
-use lbm_pool::comp_step::{CompMultiStep, CompRows, CompStepFields, GpuCompStepFields, M_ROWS, comp_level_params};
+use lbm_pool::comp_step::{CompMultiStep, CompRows, CompStepExec, CompStepFields, GpuCompStepFields, M_ROWS, comp_level_params};
 use lbm_pool::data_move::{MoveExec, Moved};
 use lbm_pool::multi::{self, Cuts, NEED_OWN, Placement};
 use lbm_pool::step::{Exchange, Reflux, StepOp};
-use lbm_pool::transit::{CpuTransit, GpuTransit, SIDE, SideRows, TransitExec, TransitPlan, TransitRows};
+use lbm_pool::transit::{Chunk, ChunkWork, CpuTransit, GpuTransit, Pieces, RunTimes, SIDE, SideRows, TransitExec, TransitPlan, TransitRows, WindowSteps};
 use lbm_pool::tree::{
-    self, DecideOptions, Derived, Forest, Pool, Snapshot, TreeBox, TreeExec, decide, derive, finish, load, restructure,
-    snapshot,
+    self, DecideOptions, Derived, Forest, List, Pool, Snapshot, Table, TreeBox, TreeExec, decide, derive, finish, load,
+    restructure, snapshot,
 };
 use lbm_pool::{CpuTree, GpuTree, Split};
 
 const CELLS: usize = 64;
 const Q: usize = 27;
 const STEPS: usize = 3;
+/// Whether the buffer restricts covered cells for a home in host memory (Q-D13).
+const COVERS: bool = <CpuTree as CompStepExec>::COVERS;
 /// What a copy holds before an exchange writes it: a NaN that no pass makes (F, M, A), and
 /// garbage that no pass makes (E, r, fluxes).
 const POISON: u64 = 0x7ff8_dead_beef_0001;
@@ -492,6 +495,8 @@ struct Setup {
     int: bool,
     /// The Spalart-Allmaras model (turbulence.md 9.8), with the viscosity [`SA_NU`].
     sa: bool,
+    /// A body force of a turning frame, which depends on the position (force.md 2.4).
+    field: bool,
 }
 
 impl Setup {
@@ -502,6 +507,10 @@ impl Setup {
             p.sa = comp::SA_RANS;
             p.sa_scale = 1.0;
             p.sa_far = 3.0 * SA_NU;
+        }
+        if self.field {
+            let turning = |s: f64| Force::frame([2e-5 * s, -1e-5, 3e-5], [3e-4, -2e-4 * s, 1e-3], [1e-6, 0.0, -2e-6], [2.0, 1.5, 3.0]);
+            p.force = ForceStep::new(&turning(1.0), &turning(0.9), 0).unwrap();
         }
         let p0 = if self.int { p.with_int_arithmetic() } else { p };
         (0..=self.finest).map(|l| comp_level_params(&p0, l).unwrap()).collect()
@@ -752,6 +761,7 @@ fn comp_devices_step_like_one() {
                     aa: false,
                     int: false,
                     sa: false,
+                    field: false,
                 })
                 .to_vec(),
             1 => [Storage::Fp64, fx]
@@ -762,6 +772,7 @@ fn comp_devices_step_like_one() {
                     aa: false,
                     int: false,
                     sa: false,
+                    field: false,
                 })
                 .to_vec(),
             _ => vec![Setup {
@@ -771,6 +782,7 @@ fn comp_devices_step_like_one() {
                 aa: false,
                 int: false,
                 sa: false,
+                field: false,
             }],
         };
         for setup in &setups {
@@ -811,6 +823,7 @@ fn comp_devices_every_exchange_is_needed() {
         aa: false,
         int: false,
         sa: false,
+        field: false,
     };
     let n_dev = 3;
     let mut rng = Rng(101 + 7 + n_dev as u64);
@@ -988,6 +1001,7 @@ fn comp_devices_regrid_chain_like_one() {
             aa: false,
             int: false,
             sa: false,
+            field: false,
         };
         for (n_dev, with_gpu) in [(2usize, gpu), (3, false)] {
             let mut rng = Rng(907 + 13 * ci as u64 + n_dev as u64);
@@ -1042,6 +1056,7 @@ fn comp_devices_aa_like_one() {
             aa: true,
             int: false,
             sa: false,
+            field: false,
         };
         for (n_dev, with_gpu) in [(2usize, false), (3, gpu)] {
             let mut rng = Rng(101 + 7 * ci as u64 + n_dev as u64);
@@ -1066,6 +1081,7 @@ fn comp_devices_aa_like_one() {
             aa: true,
             int: false,
             sa: false,
+            field: false,
         };
         for (n_dev, with_gpu) in [(2usize, gpu), (3, false)] {
             let mut rng = Rng(1907 + 13 * ci as u64 + n_dev as u64);
@@ -1111,6 +1127,7 @@ fn comp_devices_int_like_one() {
             aa: false,
             int: true,
             sa: false,
+            field: false,
         };
         for (n_dev, with_gpu) in [(2usize, false), (3, gpu)] {
             let mut rng = Rng(301 + 7 * ci as u64 + n_dev as u64);
@@ -1135,6 +1152,7 @@ fn comp_devices_int_like_one() {
             aa: true,
             int: true,
             sa: false,
+            field: false,
         };
         let n_dev = 2;
         let mut rng = Rng(2907 + 13 * ci as u64);
@@ -1193,11 +1211,37 @@ fn make_lane(home: usize, buffer: Buffer, capacity: u64) -> Lane {
 
 /// [`make_lane`] with a buffer for the rows `rows` (those of the run).
 fn make_lane_rows(home: usize, buffer: Buffer, capacity: u64, rows: TransitRows) -> Lane {
-    let exec: Box<dyn TransitExec> = match buffer {
+    Lane::new(home, make_exec(buffer, capacity, rows), 3)
+}
+
+fn make_exec(buffer: Buffer, capacity: u64, rows: TransitRows) -> Box<dyn TransitExec> {
+    match buffer {
         Buffer::Cpu => Box::new(CpuTransit::new_rows(capacity, Split { threads: 3, grain: 1 }, rows)),
         Buffer::Gpu => Box::new(GpuTransit::new_rows(0, capacity, rows).unwrap()),
-    };
-    Lane::new(home, exec, 3)
+    }
+}
+
+/// A buffer that waits before it asks for a chunk, so that the others take more of them.
+struct Late(Box<dyn TransitExec>, std::time::Duration);
+
+impl TransitExec for Late {
+    fn capacity(&self) -> u64 {
+        self.0.capacity()
+    }
+    fn rows(&self) -> TransitRows {
+        self.0.rows()
+    }
+    fn sides(&self) -> usize {
+        self.0.sides()
+    }
+    fn run(&mut self, chunks: &[Chunk], win: &WindowSteps, work: ChunkWork<'_>) -> Result<RunTimes, lbm_kernels::KernelError> {
+        let (ChunkWork { take, pack, put }, wait) = (work, self.1);
+        let mut late = || {
+            std::thread::sleep(wait);
+            take()
+        };
+        self.0.run(chunks, win, ChunkWork { take: &mut late, pack, put })
+    }
 }
 
 /// What the plans of the lanes hold together.
@@ -1230,6 +1274,14 @@ struct Planned {
     /// interface patches whose coarse refluxing pass the buffers run.
     back: u64,
     coarse: u64,
+    /// Octants of covered patches the buffers restrict (Q-D13).
+    covers: u64,
+    /// Ghosts a chunk waits for (Q-D22).
+    fills: u64,
+    /// Plans whose home restricts before the window ends (Q-D21).
+    open: u64,
+    /// Chunks that may run in any order (Q-D26).
+    any: u64,
 }
 
 impl Planned {
@@ -1251,6 +1303,10 @@ impl Planned {
         self.idle += o.idle;
         self.back += o.back;
         self.coarse += o.coarse;
+        self.covers += o.covers;
+        self.fills += o.fills;
+        self.open += o.open;
+        self.any += o.any;
     }
 }
 
@@ -1268,7 +1324,7 @@ fn plan_lanes_side(run: &mut Run, lanes: &mut [Lane], max_moved: u64, side_bytes
         comp_devices::plan_lane(&mut dyns(&mut run.devs), &run.links, lane, max_moved, side_bytes).unwrap();
         let p = lane.plan();
         assert_eq!(lane.side_bytes(), p.side_bytes(), "{what}: the lane's memory for its side rows");
-        sum.add(&check_plan(p, lane.exec.capacity(), max_moved, side_bytes, what));
+        sum.add(&check_plan(p, lane.capacity(), max_moved, side_bytes, what));
         run.stale_flux[lane.home].extend(p.ring.iter().chain(&p.away).map(|&s| s as usize));
     }
     sum
@@ -1292,7 +1348,7 @@ fn plan_levels(run: &mut Run, lanes: &mut [Lane], max_moved: &[u64], side_bytes:
                 continue;
             }
             assert_eq!((p.level, p.steps), (l, if l + 1 == nl && l > 0 { 2 } else { 1 }), "{what}: windows");
-            sums[l].add(&check_plan(p, lane.exec.capacity(), max_moved[l], side_bytes, &format!("{what}, level {l}")));
+            sums[l].add(&check_plan(p, lane.capacity(), max_moved[l], side_bytes, &format!("{what}, level {l}")));
             run.stale_flux[lane.home].extend(p.ring.iter().chain(&p.away).map(|&s| s as usize));
         }
     }
@@ -1305,6 +1361,7 @@ fn check_plan(p: &TransitPlan, cap: u64, max_moved: u64, side_bytes: u64, what: 
         let mut owned = HashSet::new();
         let mut coarse = Vec::new();
         let mut sums = Vec::new();
+        let mut covers = HashSet::new();
         let mut edge = 0;
         for (c, ch) in p.chunks.iter().enumerate() {
             assert!(ch.n() as u64 <= cap, "{what}: chunk {c} of {} patches in a buffer of {cap}", ch.n());
@@ -1336,6 +1393,13 @@ fn check_plan(p: &TransitPlan, cap: u64, max_moved: u64, side_bytes: u64, what: 
                 assert!(row % 2 == 0 && (at as usize) < ch.n_owned && ch.roles[at as usize] == LBM_POOL_SLOT_REAL, "{what}: chunk {c}: the coarse pass of slot {at}");
                 coarse.push(row / 2);
             }
+            // the octants the buffer restricts: each once, of a moved patch that the coarse
+            // refluxing does not change after its window
+            for v in &ch.covers {
+                let at = v.from as usize;
+                assert!(at < ch.n_owned && ch.roles[at] == LBM_POOL_SLOT_REAL && !ch.coarse.contains(&v.from), "{what}: chunk {c}: the octant above slot {at}");
+                assert!((0..8).contains(&v.octant) && covers.insert((v.to, v.octant)), "{what}: chunk {c}: octant {} of slot {} twice", v.octant, v.to);
+            }
             // the interface patches: their ghost children are ghosts, and the real patches next
             // to these are computed
             assert_eq!(ch.ifaces.len(), ch.acc_rows.len(), "{what}: chunk {c}: places for the sums");
@@ -1358,7 +1422,26 @@ fn check_plan(p: &TransitPlan, cap: u64, max_moved: u64, side_bytes: u64, what: 
         assert_eq!(sums, p.ifaces, "{what}: interface patches");
         coarse.sort_unstable();
         assert_eq!(coarse, p.coarse, "{what}: interface patches of the coarse pass");
+        assert_eq!(covers.len(), p.covers.len(), "{what}: octants the buffer restricts");
         assert!(p.steps == 1 || (p.coarse.is_empty() && p.back() == 0), "{what}: two steps");
+        assert_eq!(p.restricts_open(), p.steps == 2 && !covers.is_empty(), "{what}: the end of the window");
+        // the ghosts filled while the window is open: those no pass of the home reads and whose
+        // rows are not kept, each with the first chunk that loads it
+        let idle: HashSet<u64> = p.ghosts.iter().copied().collect();
+        let kept: HashSet<u64> = p.snapshot.iter().copied().collect();
+        let mut filled = HashSet::new();
+        assert_eq!(p.fills.len(), p.chunks.len(), "{what}: ghosts by chunk");
+        for (c, (ch, f)) in p.chunks.iter().zip(&p.fills).enumerate() {
+            let here: HashSet<u64> = f.iter().copied().collect();
+            assert!(here.len() == f.len() && f.iter().all(|s| idle.contains(s) && !kept.contains(s)), "{what}: chunk {c}: ghosts to fill");
+            let mut loaded = 0;
+            for (s, _) in ch.slots.iter().zip(&ch.roles).filter(|&(s, &r)| r == LBM_POOL_SLOT_GHOST && idle.contains(s)) {
+                loaded += here.contains(s) as usize;
+                assert!(here.contains(s) || filled.contains(s), "{what}: chunk {c} loads ghost {s} before it is filled");
+            }
+            assert_eq!(loaded, f.len(), "{what}: chunk {c} waits for a ghost it does not load");
+            assert!(f.iter().all(|&s| filled.insert(s)), "{what}: chunk {c}: a ghost filled twice");
+        }
         assert!(p.moved() <= max_moved && p.moved() <= p.eligible && p.eligible <= p.candidates, "{what}: {} moved of {} eligible", p.moved(), p.eligible);
         assert_eq!(p.ring.len() + p.away.len(), p.moved() as usize, "{what}: window roles");
         // the rows that wait: one free slot or one side row each, none of them a slot of the
@@ -1393,6 +1476,22 @@ fn check_plan(p: &TransitPlan, cap: u64, max_moved: u64, side_bytes: u64, what: 
             assert!(ch.dst[ch.n_direct..].iter().all(|s| places.contains(s)), "{what}: chunk {c}: held results");
             assert!(ch.src.iter().zip(&ch.slots).all(|(a, b)| a == b || places.contains(a)), "{what}: chunk {c}: sources");
         }
+        // a chunk that runs in its turn writes no row that a later chunk reads, one that runs at
+        // any time none that another one reads
+        assert_eq!(p.held_ends.len(), p.chunks.len(), "{what}: held results by chunk");
+        assert_eq!(p.held_ends.last().copied().unwrap_or(0), p.held.len(), "{what}: held results by chunk");
+        let mut read: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (c, ch) in p.chunks.iter().enumerate() {
+            let begin = if c == 0 { 0 } else { p.held_ends[c - 1] };
+            assert_eq!(&ch.dst[ch.n_direct..], &p.held_at[begin..p.held_ends[c]], "{what}: chunk {c}: places of the held results");
+            ch.src.iter().for_each(|&s| read.entry(s).or_default().push(c));
+        }
+        for (c, ch) in p.chunks.iter().enumerate() {
+            for s in &ch.dst[..ch.n_direct] {
+                let bad = read.get(s).into_iter().flatten().find(|&&r| r > c || (r < c && p.any_order));
+                assert!(bad.is_none(), "{what}: chunk {c} of {} (any order {}) writes slot {s}, which chunk {bad:?} reads", p.chunks.len(), p.any_order);
+            }
+        }
         Planned {
             candidates: p.candidates,
             eligible: p.eligible,
@@ -1411,8 +1510,29 @@ fn check_plan(p: &TransitPlan, cap: u64, max_moved: u64, side_bytes: u64, what: 
             idle: p.ghosts.len() as u64,
             back: p.back(),
             coarse: p.coarse.len() as u64,
+            covers: p.covers.len() as u64,
+            fills: filled.len() as u64,
+            open: p.restricts_open() as u64,
+            any: if p.any_order { p.chunks.len() as u64 } else { 0 },
         }
     }
+}
+
+/// The real patches of level `l > 0` under a covered patch with a slot (those far from every
+/// coarser patch have none) and next to no covered patch of their own level.
+fn under_covered(run: &mut Run, l: usize) -> u64 {
+    let d = run.reference.ms.derived().clone();
+    let ex = &mut run.reference.ex;
+    let (up, r) = (d.ranges[l - 1], d.ranges[l]);
+    let real: HashSet<u64> = ex.get_list(List::PatchSlots, r[0], r[1] - r[0]).unwrap().into_iter().collect();
+    let covered: HashSet<u64> = ex.get_list(List::PatchSlots, r[2], r[3] - r[2]).unwrap().into_iter().collect();
+    let kids = ex.get_table(Table::Covered, d.cov_off[l - 1] * 8, (up[3] - up[2]) * 8).unwrap();
+    let mut n = 0;
+    for k in kids.into_iter().filter(|&k| k >= 0).map(|k| k as u64).filter(|k| real.contains(k)) {
+        let row = ex.get_table(Table::Nbr, k * Q as u64, Q as u64).unwrap();
+        n += row.iter().all(|&x| x < 0 || !covered.contains(&(x as u64))) as u64;
+    }
+    n
 }
 
 fn step_transit_all(run: &mut Run, lanes: &mut [Lane]) {
@@ -1429,6 +1549,7 @@ fn transit_setup(case: &Case, int: bool) -> Setup {
         aa: true,
         int,
         sa: false,
+        field: false,
     }
 }
 
@@ -1613,6 +1734,7 @@ fn comp_transit_regrid_chain_like_one() {
             aa: true,
             int: true,
             sa: false,
+            field: false,
         };
         let mut rng = Rng(5907 + n_dev as u64);
         let cuts = random_cuts(&case.topo, n_dev, &mut rng);
@@ -1812,6 +1934,11 @@ fn comp_transit_levels_like_one() {
                         if capacity == 4096 {
                             assert_eq!((p.chunks, p.twice, p.held), ((n > 0) as u64, 0, 0), "{what}, level {l}: {p:?}");
                         }
+                        // the buffer restricts every patch that moves, lies under a covered one
+                        // and that no refluxing changes after its window, when the home is in
+                        // host memory (Q-D13)
+                        let restricts = COVERS && l > 0 && matches!(home, Kind::Cpu(_));
+                        assert_eq!(p.covers, if restricts { under_covered(&mut run, l) } else { 0 }, "{what}, level {l}: {p:?}");
                     }
                     for k in 0..STEPS {
                         step_transit_all(&mut run, &mut lanes);
@@ -1826,12 +1953,103 @@ fn comp_transit_levels_like_one() {
             }
         }
     }
+    // a force that depends on the position: the buffer takes the centres of the covered cells from
+    // the origins of their children (Q-D13)
+    for case in &transit_cases()[..2] {
+        for &(home, buffer) in places {
+            for int in [true, false] {
+                let setup = Setup {
+                    field: true,
+                    ..transit_setup(case, int)
+                };
+                let mut rng = Rng(11);
+                let cuts = random_cuts(&case.topo, 1, &mut rng);
+                let mut run = start(case, &[home], &cuts, &setup);
+                let mut lanes = vec![make_lane(0, buffer, 400)];
+                let what = format!("{}, int {int}, a field of forces, home {home:?}, {buffer:?} buffer of 400", case.name);
+                let p = plan_levels(&mut run, &mut lanes, &vec![u64::MAX; case.topo.num_levels()], 0, &what);
+                for k in 0..STEPS {
+                    step_transit_all(&mut run, &mut lanes);
+                    check(&mut run, &format!("{what}, step {}", k + 1), true);
+                }
+                println!("{what}: {p:?}: bits of one device");
+                runs += 1;
+            }
+        }
+    }
     println!("{runs} runs, by level {all:?}");
     assert!(runs >= 40, "only {runs} runs");
     for (l, a) in all.iter().enumerate() {
         assert!(a.moved > 0 && a.twice > 0 && a.border > 0 && a.held > a.border && a.kept > 0 && a.edge > 0 && a.idle > 0, "the plans of level {l} miss a case: {a:?}");
-        assert_eq!((a.ifaces > 0, a.coarse > 0, a.back > 0), (l > 0, l < 2, l < 2), "level {l}: {a:?}");
+        assert_eq!((a.ifaces > 0, a.coarse > 0, a.back > 0, a.covers > 0), (l > 0, l < 2, l < 2, COVERS && l > 0), "level {l}: {a:?}");
+        assert_eq!((a.fills > 0, a.open > 0), (l > 0, COVERS && l > 0), "level {l}: {a:?}");
     }
+}
+
+/// T8 (load_queue.md Q-D26): the chunks of a window in one queue for one buffer and for several,
+/// on one device and on two, with buffers that come late, so that each of them takes chunks: the
+/// bits of one device, whichever buffer takes which.
+#[test]
+fn comp_transit_queue_like_one() {
+    let gpu = gpu_ok();
+    let late = std::time::Duration::from_millis(3);
+    let cpu = Kind::Cpu(Split { threads: 5, grain: 1 });
+    let fast = if gpu { Buffer::Gpu } else { Buffer::Cpu };
+    // the buffers of a lane and whether each comes late
+    let lists: [&[(Buffer, bool)]; 4] = [
+        &[(fast, true)],
+        &[(Buffer::Cpu, false), (fast, false)],
+        &[(fast, true), (Buffer::Cpu, false)],
+        &[(fast, false), (Buffer::Cpu, true), (Buffer::Cpu, false)],
+    ];
+    comp_devices::take_times();
+    let (mut sum, mut runs) = (Planned::default(), 0);
+    for (ci, case) in level_cases().iter().enumerate() {
+        let nl = case.topo.num_levels();
+        for (ti, &buffers) in lists.iter().enumerate() {
+            for n_dev in [1usize, 2] {
+                let int = (ci + ti + n_dev) % 4 != 0;
+                let sa = int && (ci + ti) % 3 == 0;
+                let reflux = [Reflux::MassMomentum, Reflux::Mass, Reflux::Off][if int && !sa { (ci + ti) % 3 } else { 0 }];
+                let setup = Setup {
+                    reflux,
+                    sa,
+                    ..transit_setup(case, int)
+                };
+                let rows = TransitRows { sa };
+                let mut rng = Rng(8101 + 13 * ci as u64 + ti as u64);
+                let cuts = random_cuts(&case.topo, n_dev, &mut rng);
+                let ks = vec![cpu; n_dev];
+                let mut run = start(case, &ks, &cuts, &setup);
+                let capacity = [400, 200, 4096][(ci + ti) % 3];
+                let exec = |b: Buffer, is_late: bool| -> Box<dyn TransitExec> {
+                    let mut e = make_exec(b, capacity, rows);
+                    // pieces of any size give the same bits
+                    e.set_pieces(Pieces { slots: 37, bytes: 100_000 });
+                    if is_late { Box::new(Late(e, late)) } else { e }
+                };
+                let mut lanes: Vec<Lane> = (0..n_dev)
+                    .map(|d| {
+                        let mut lane = Lane::new(d, exec(buffers[0].0, buffers[0].1), 3);
+                        lane.execs.extend(buffers[1..].iter().map(|&(b, l)| exec(b, l)));
+                        lane
+                    })
+                    .collect();
+                let what = format!("{}, int {int}, model {sa}, {reflux:?}, {n_dev} devices, buffers {buffers:?} of {capacity}", case.name);
+                let p = plan_levels(&mut run, &mut lanes, &vec![u64::MAX; nl], 0, &what);
+                for k in 0..STEPS {
+                    step_transit_all(&mut run, &mut lanes);
+                    check(&mut run, &format!("{what}, step {}", k + 1), true);
+                }
+                let t = comp_devices::take_times().transit;
+                println!("{what}: {p:?}: bits of one device ({} patches in the buffers)", t.moved);
+                p.iter().for_each(|p| sum.add(p));
+                runs += 1;
+            }
+        }
+    }
+    println!("{runs} runs: {sum:?}");
+    assert!(sum.any > 0 && sum.any < sum.chunks && sum.back > 0 && sum.ifaces > 0, "the queues miss a case: {sum:?}");
 }
 
 /// T7 on several devices: random cuts on every level, so parents and children, ghosts and covered
@@ -1918,6 +2136,7 @@ fn comp_transit_levels_devices_like_one() {
             aa: true,
             int: true,
             sa,
+            field: false,
         };
         let mut rng = Rng(5907 + n_dev as u64);
         let cuts = random_cuts(&case.topo, n_dev, &mut rng);
@@ -2017,6 +2236,7 @@ fn comp_devices_sa_like_one() {
                 aa,
                 int,
                 sa: true,
+                field: false,
             };
             for (n_dev, with_gpu) in [(2usize, false), (3, gpu)] {
                 let mut rng = Rng(301 + 7 * ci as u64 + n_dev as u64);
@@ -2050,6 +2270,7 @@ fn comp_devices_sa_like_one() {
             aa: true,
             int: true,
             sa: true,
+            field: false,
         };
         for (n_dev, with_gpu) in [(2usize, gpu), (3, false)] {
             let mut rng = Rng(2907 + 13 * ci as u64 + n_dev as u64);
@@ -2209,6 +2430,7 @@ fn comp_transit_sa_like_one() {
                 aa: true,
                 int: true,
                 sa: true,
+                field: false,
             };
             let mut rng = Rng(5907 + n_dev as u64);
             let cuts = random_cuts(&case.topo, n_dev, &mut rng);

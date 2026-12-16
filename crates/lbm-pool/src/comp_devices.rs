@@ -40,7 +40,7 @@
 
 use lbm_kernels::KernelError;
 
-use crate::comp_step::{CompMultiStep, CompRows, CompStepExec, WindowAt};
+use crate::comp_step::{CompMultiStep, CompRows, CompStepExec, FillWith, WindowAt};
 use crate::devices::{Link, peer_slots};
 use crate::multi::{NEED_CKID, NEED_GSRC, NEED_HALO, NEED_MSRC, NEED_RFX};
 use crate::step::{Exchange, StepOp};
@@ -186,6 +186,13 @@ pub trait CompStepDevice: Send {
     fn aa(&self) -> bool;
     /// Queues one pass of the schedule on the patches this device owns.
     fn run(&mut self, op: StepOp) -> Result<(), KernelError>;
+    /// The part of [`StepOp::Prolong`] of level `l` that the home's passes read, and what the
+    /// other parts take ([`CompStepExec::comp_prolong_part`]); None, and nothing done: this
+    /// device fills all ghosts of the level at once.
+    fn fill_home(&mut self, l: usize) -> Result<Option<FillWith>, KernelError>;
+    /// The other ghosts of level `l`, in the order the chunks of a window load them; `done(k)`
+    /// when those of chunk `k` are filled.
+    fn fill_rest(&mut self, l: usize, with: &FillWith, done: &mut (dyn FnMut(usize) + Send)) -> Result<(), KernelError>;
     /// Ends a level-0 step (waits, counts the step).
     fn end_step(&mut self) -> Result<(), KernelError>;
     /// Queues the owned covered patches of level `l`.
@@ -232,6 +239,9 @@ pub trait CompStepDevice: Send {
     /// The accumulators of the refluxing passes of pair `pair` for the transit thread,
     /// after the queued passes ([`CompStepExec::comp_iface_access`]).
     fn iface_access(&mut self, pair: usize) -> Result<crate::transit::RowsAccess, KernelError>;
+    /// The fields for the covered cells of level `l` the buffer restricts in the windows of the
+    /// level below, after the queued passes ([`CompStepExec::comp_cover_access`]).
+    fn cover_access(&mut self, l: usize) -> Result<Option<crate::transit::CoverAccess>, KernelError>;
     /// `more` more data slots and the fields raised to them, when the pool is one that grows
     /// (the new slots hold no patch). Returns whether it grew.
     fn grow_slots(&mut self, more: u64) -> Result<bool, KernelError>;
@@ -463,6 +473,18 @@ where
         self.ms.run(&mut self.ex, &mut self.f, op)
     }
 
+    fn fill_home(&mut self, l: usize) -> Result<Option<FillWith>, KernelError> {
+        let with = self.ms.fill_with(l);
+        Ok(self.ex.comp_prolong_part(&mut self.f, l, &with, None)?.then_some(with))
+    }
+
+    fn fill_rest(&mut self, l: usize, with: &FillWith, done: &mut (dyn FnMut(usize) + Send)) -> Result<(), KernelError> {
+        if self.ex.comp_prolong_part(&mut self.f, l, with, Some(done))? {
+            return Ok(());
+        }
+        Err(KernelError::invalid(format!("comp_devices: the ghosts of level {l} have no parts any more")))
+    }
+
     fn end_step(&mut self) -> Result<(), KernelError> {
         self.ms.end_step(&mut self.ex, &mut self.f)
     }
@@ -545,6 +567,11 @@ where
 
     fn iface_access(&mut self, pair: usize) -> Result<crate::transit::RowsAccess, KernelError> {
         self.ex.comp_iface_access(&mut self.f, pair)
+    }
+
+    fn cover_access(&mut self, l: usize) -> Result<Option<crate::transit::CoverAccess>, KernelError> {
+        let (parity, prm) = (self.ms.parity(l), *self.ms.params(l));
+        self.ex.comp_cover_access(&mut self.f, parity, &prm)
     }
 
     fn grow_slots(&mut self, more: u64) -> Result<bool, KernelError> {
@@ -795,13 +822,14 @@ pub fn step(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks) -> Result<(
 pub struct Lane {
     /// The device whose patches move.
     pub home: usize,
-    /// The buffer.
-    pub exec: Box<dyn crate::transit::TransitExec>,
+    /// The buffers: each takes the next chunk of a window when it has room for one
+    /// (docs/spec/load_queue.md Q-D26). One at least.
+    pub execs: Vec<Box<dyn crate::transit::TransitExec>>,
     /// Threads of the row copies of the home's thread (before and after its passes).
     pub threads: usize,
     // ==================== async load movement: begin (amr_pool.md 14.42, C-D69)
-    /// Threads of the row copies of the buffer's thread, which run beside the passes of the
-    /// devices: `threads` unless set otherwise.
+    /// Threads of the row copies of the buffers' threads, all together, which run beside the
+    /// passes of the devices: `threads` unless set otherwise.
     pub buffer_threads: usize,
     // ==================== async load movement: end
     /// The plan of the windows of every level (one empty plan while there is none): never empty.
@@ -821,13 +849,23 @@ impl Lane {
     pub fn new(home: usize, exec: Box<dyn crate::transit::TransitExec>, threads: usize) -> Self {
         Lane {
             home,
-            exec,
+            execs: vec![exec],
             threads,
             buffer_threads: threads,
             plans: vec![Default::default()],
             side: None,
             side_refused: 0,
         }
+    }
+
+    /// Slots of the smallest of the buffers: the most patches a chunk loads.
+    pub fn capacity(&self) -> u64 {
+        self.execs.iter().map(|e| e.capacity()).min().unwrap_or(0)
+    }
+
+    /// The rows the buffers carry.
+    pub fn rows(&self) -> crate::transit::TransitRows {
+        self.execs.first().map_or_else(Default::default, |e| e.rows())
     }
 
     /// The plan of the finest level of the current patch list.
@@ -901,15 +939,14 @@ pub fn plan_lane_levels(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks,
     // with the Spalart-Allmaras model nu~ and the wall distance move with the patches
     // (turbulence.md 9.6): the buffer is made for the rows of the run
     let rows = crate::transit::TransitRows { sa: dev.state().sa() };
-    if lane.exec.rows() != rows {
-        return Err(KernelError::invalid(format!(
-            "{who}: the buffer carries the rows {:?}, the home steps with {rows:?}",
-            lane.exec.rows()
-        )));
+    if let Some(e) = lane.execs.iter().find(|e| e.rows() != rows) {
+        return Err(KernelError::invalid(format!("{who}: a buffer carries the rows {:?}, the home steps with {rows:?}", e.rows())));
     }
     // side rows are host memory beside rows in host memory (14.50)
-    let side_bytes = if dev.rows_access(rows.down_rows())?.in_host() { side_bytes } else { 0 };
-    let (me, cap) = (lane.home as u32, lane.exec.capacity());
+    let in_host = dev.rows_access(rows.down_rows())?.in_host();
+    let side_bytes = if in_host { side_bytes } else { 0 };
+    let (me, cap) = (lane.home as u32, lane.capacity());
+    let buffers = lane.execs.len();
     let mut plans: Vec<crate::transit::TransitPlan> = vec![Default::default(); nl];
     // the rows the side memory has for the plans so far: in all, and held results
     let need = |plans: &[crate::transit::TransitPlan]| {
@@ -918,11 +955,11 @@ pub fn plan_lane_levels(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks,
     };
     // the finest level first: it has the most windows
     for l in (0..nl).rev().filter(|&l| max_moved[l] > 0) {
-        plans[l] = plan_level(dev, links, me, l, cap, max_moved[l], side_bytes)?;
+        plans[l] = plan_level(dev, links, me, l, cap, max_moved[l], side_bytes, buffers)?;
         let (kept, held) = need(&plans);
         if crate::transit::SideRows::bytes_of(rows, kept, held) > side_bytes {
             // the memory for the rows of both plans is more than either asks for
-            plans[l] = plan_level(dev, links, me, l, cap, max_moved[l], 0)?;
+            plans[l] = plan_level(dev, links, me, l, cap, max_moved[l], 0, buffers)?;
         }
     }
     // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
@@ -934,7 +971,7 @@ pub fn plan_lane_levels(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks,
                 // the host does not give the memory: the plans the free slots alone allow
                 lane.side_refused = crate::transit::SideRows::bytes_of(rows, kept, held);
                 for l in (0..nl).filter(|&l| plans[l].side_rows() > 0).collect::<Vec<_>>() {
-                    plans[l] = plan_level(dev, links, me, l, cap, max_moved[l], 0)?;
+                    plans[l] = plan_level(dev, links, me, l, cap, max_moved[l], 0, buffers)?;
                 }
             }
         }
@@ -949,6 +986,7 @@ pub fn plan_lane_levels(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks,
 
 /// The plan of the windows of level `l` of device `me` ([`crate::transit::plan`]). A pool that
 /// grows does so for the rows that wait as it does for a regrid.
+#[allow(clippy::too_many_arguments)]
 fn plan_level(
     dev: &mut dyn CompStepDevice,
     links: &CompLinks,
@@ -957,13 +995,23 @@ fn plan_level(
     capacity: u64,
     max_moved: u64,
     side_bytes: u64,
+    buffers: usize,
 ) -> Result<crate::transit::TransitPlan, KernelError> {
     let inp = dev.transit_inputs(l)?;
-    // the slots of the home in the exchanges inside a window: that of the refluxing lies in
-    // the windows of two steps alone (load_queue.md Q-D7)
+    // the slots of the home in the exchanges inside a window: that of the refluxing lies in the
+    // windows of two steps alone (load_queue.md Q-D7), that of the children too when the home
+    // restricts before the window ends (Q-D21)
     let mut barred = Vec::new();
-    for x in [Exchange::Macro(l), Exchange::Push(l), Exchange::Post(l), Exchange::Faces(l), Exchange::Reflux(l)] {
-        if inp.steps != 2 && matches!(x, Exchange::Reflux(_)) {
+    let all = [
+        Exchange::Macro(l),
+        Exchange::Push(l),
+        Exchange::Post(l),
+        Exchange::Faces(l),
+        Exchange::Reflux(l),
+        Exchange::Children(l),
+    ];
+    for x in all {
+        if matches!(x, Exchange::Reflux(_)) && inp.steps != 2 || matches!(x, Exchange::Children(_)) && (inp.steps != 2 || inp.covers.is_empty()) {
             continue;
         }
         for k in links.of(x) {
@@ -975,10 +1023,10 @@ fn plan_level(
             }
         }
     }
-    let plan = crate::transit::plan(l, &inp, &barred, capacity, max_moved, side_bytes)?;
+    let plan = crate::transit::plan(l, &inp, &barred, capacity, max_moved, side_bytes, buffers)?;
     if plan.short && dev.grow_slots(plan.wanted - plan.free)? {
         let inp = dev.transit_inputs(l)?;
-        return crate::transit::plan(l, &inp, &barred, capacity, max_moved, side_bytes);
+        return crate::transit::plan(l, &inp, &barred, capacity, max_moved, side_bytes, buffers);
     }
     Ok(plan)
 }
@@ -990,13 +1038,23 @@ struct HomeEnd<'a> {
     /// The side rows of the plans (14.50).
     side: Option<&'a crate::transit::SideRows>,
     threads: usize,
-    /// The jobs: the level of the window and its rows.
-    tx: Sender<(usize, crate::transit::WindowJob)>,
-    rx: Receiver<Result<WindowDone, KernelError>>,
-    /// The level whose window is open.
-    open: Option<usize>,
+    /// One end a buffer: the jobs, the level of the window and its rows, and the answers.
+    buffers: Vec<BufferEnd>,
+    /// The level whose window is open, and its job: a home that stops takes the buffers with it.
+    open: Option<(usize, crate::transit::Holder)>,
     /// When the open window began.
     since: Instant,
+    /// The level whose ghosts are filled for the home alone, until its window opens (Q-D22).
+    fill: Option<(usize, FillWith)>,
+    /// The passes of the open window are done; the window ends after the restriction of the
+    /// level above (Q-D21).
+    stepped: bool,
+}
+
+/// The home's ends of the channels of one buffer.
+struct BufferEnd {
+    tx: Sender<(usize, std::sync::Arc<crate::transit::WindowJob>)>,
+    rx: Receiver<Result<WindowDone, KernelError>>,
 }
 
 /// What the buffer's thread hands back at the end of a window.
@@ -1004,23 +1062,28 @@ struct WindowDone {
     range: u32,
 }
 
-/// The buffer's thread of a lane: one window after the other until the home's thread ends.
+/// The thread of a buffer of a lane: one window after the other until the home's thread ends.
 fn transit_thread(
     exec: &mut dyn crate::transit::TransitExec,
     plans: &[crate::transit::TransitPlan],
     threads: usize,
-    rx: Receiver<(usize, crate::transit::WindowJob)>,
+    rx: Receiver<(usize, std::sync::Arc<crate::transit::WindowJob>)>,
     tx: Sender<Result<WindowDone, KernelError>>,
 ) {
-    while let Ok((l, mut job)) = rx.recv() {
+    while let Ok((l, job)) = rx.recv() {
+        // (the home does not wait for a buffer that failed)
+        let hold = crate::transit::Holder(job.clone());
         let mut tt = crate::transit::TransitTimes::default();
         // SAFETY: until it has this thread's answer, the home's thread runs only the passes
         // and exchanges of the window with the plan's roles (window_begin, window_end).
-        let r = unsafe { crate::transit::window_work(exec, &plans[l], &mut job, threads, &mut tt) };
+        let r = unsafe { crate::transit::window_work(exec, &plans[l], &job, threads, &mut tt) };
         if let Ok(mut t) = TIMES.lock() {
             t.transit.add(&tt);
         }
         let failed = r.is_err();
+        if !failed {
+            hold.done();
+        }
         let out = r.map(|range| WindowDone { range });
         if tx.send(out).is_err() || failed {
             break;
@@ -1029,8 +1092,9 @@ fn transit_thread(
 }
 
 /// The start of a window of level `l` on the home's thread: the rows the home's passes will
-/// change are kept, the buffer's thread starts, the home's passes take the window's roles.
-fn window_begin(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize, l: usize) -> Result<(), KernelError> {
+/// change are kept, the buffer's thread starts, the home's passes take the window's roles. Then
+/// the ghosts that wait for the window are filled, chunk after chunk (Q-D22); the seconds of that.
+fn window_begin(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize, l: usize) -> Result<f64, KernelError> {
     let who = "comp_devices::step_transit";
     let plan = &h.plans[l];
     let parity = dev.state().parity(l);
@@ -1050,45 +1114,110 @@ fn window_begin(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize, l: usi
         || unsafe { crate::transit::snapshot(&access, plan, h.threads) },
         |t, s| t.transit.snapshot += s,
     )?;
+    // the level above is past its step: what its restriction takes is final (Q-D13)
+    let ms = dev.state();
     let win = crate::transit::WindowSteps {
         parity,
         n: plan.steps,
-        prm: dev.state().window_params(l)?,
+        prm: ms.window_params(l)?,
+        above: if plan.covers.is_empty() { None } else { Some((*ms.params(l - 1), ms.subunits(l))) },
     };
+    let covers = if plan.covers.is_empty() { None } else { dev.cover_access(l - 1)? };
     let fine = if plan.ifaces.is_empty() { None } else { Some(dev.iface_access(l - 1)?) };
     let coarse = if plan.coarse.is_empty() { None } else { Some(dev.iface_access(l)?) };
-    let job = crate::transit::WindowJob { access, fine, coarse, win };
-    h.tx.send((l, job)).map_err(|_| KernelError::invalid(format!("{who}: the transit thread of device {me} stopped {PEER_STOPPED}")))?;
-    h.open = Some(l);
-    Ok(())
+    let fill = h.fill.take().filter(|(of, _)| *of == l);
+    let job = std::sync::Arc::new(crate::transit::WindowJob {
+        access,
+        fine,
+        coarse,
+        covers,
+        win,
+        queue: crate::transit::ChunkQueue::new(plan, fill.is_none()),
+    });
+    h.open = Some((l, crate::transit::Holder(job.clone())));
+    for b in &h.buffers {
+        b.tx.send((l, job.clone()))
+            .map_err(|_| KernelError::invalid(format!("{who}: the transit thread of device {me} stopped {PEER_STOPPED}")))?;
+    }
+    h.stepped = false;
+    let t0 = Instant::now();
+    if let Some((_, with)) = fill {
+        let mut done = |_| job.queue.fill();
+        timed(
+            || dev.fill_rest(l, &with, &mut done),
+            |t, s| {
+                *StepTimes::at(&mut t.run, me) += s;
+                t.transit.ghosts += s;
+            },
+        )?;
+    }
+    Ok(t0.elapsed().as_secs_f64())
 }
 
 /// Whether the window of level `l` ends before `op`. One of two steps (the finest level) ends
-/// at the exchange of the children; one of a single step after the last pass of the step that
-/// reads the patches' neighbours: the ghosts of the level below are filled from the results
-/// (docs/spec/load_queue.md Q-D7).
-fn window_ends(op: StepOp, l: usize, steps: usize) -> bool {
-    if steps == 2 { op == StepOp::Exchange(Exchange::Children(l)) } else { op == StepOp::Prolong(l + 1) || op == StepOp::Flip(l) }
+/// at the exchange of the children, or after the restriction of the level above when the home's
+/// part of it needs nothing of the buffer (Q-D21); one of a single step after the last pass of the
+/// step that reads the patches' neighbours: the ghosts of the level below are filled from the
+/// results (docs/spec/load_queue.md Q-D7).
+fn window_ends(op: StepOp, l: usize, plan: &crate::transit::TransitPlan, stepped: &mut bool) -> bool {
+    if plan.steps != 2 {
+        return op == StepOp::Prolong(l + 1) || op == StepOp::Flip(l);
+    }
+    if op == StepOp::Exchange(Exchange::Children(l)) {
+        *stepped = true;
+        return !plan.restricts_open();
+    }
+    *stepped && op != StepOp::Restrict(l - 1)
 }
 
-/// The end of the window of level `l` on the home's thread: waits for the buffer's thread,
-/// then puts back the results that waited for the home's passes.
+/// The end of the window of level `l` on the home's thread, whose passes are done: it waits for
+/// the buffers, and meanwhile puts back the results that waited for its passes.
 fn window_end(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize, l: usize) -> Result<(), KernelError> {
     let who = "comp_devices::step_transit";
     let plan = &h.plans[l];
+    let stopped = || KernelError::invalid(format!("{who}: the transit thread of device {me} stopped {PEER_STOPPED}"));
+    let Some((_, hold)) = h.open.take() else {
+        return Err(KernelError::invalid(format!("{who}: device {me} ends a window that is not open")));
+    };
     // the home's own passes of the window are queued: they are done when the rows are asked
     // for, which the time of the open window counts
     let access = dev.rows_access(plan.rows.down_rows())?.with_side(h.side, plan.side_kept, plan.side_held)?;
     let open = h.since.elapsed().as_secs_f64();
+    let mut range = 0;
+    let mut failed: Option<KernelError> = None;
+    let (mut wait, mut commit, mut seen) = (0.0, 0.0, 0);
+    loop {
+        let t0 = Instant::now();
+        let mut chunks = hold.0.queue.arrivals(seen);
+        let t1 = Instant::now();
+        wait += (t1 - t0).as_secs_f64();
+        if chunks.is_empty() {
+            break;
+        }
+        seen += chunks.len();
+        // SAFETY: the fields of this device, whose passes are done; every chunk has read its
+        // rows, and the results of these chunks are home.
+        unsafe { crate::transit::commit(&access, plan, &mut chunks, h.threads) }?;
+        commit += t1.elapsed().as_secs_f64();
+    }
     let t0 = Instant::now();
-    let done = h
-        .rx
-        .recv()
-        .map_err(|_| KernelError::invalid(format!("{who}: the transit thread of device {me} stopped {PEER_STOPPED}")))??;
-    let wait = t0.elapsed().as_secs_f64();
+    for b in &h.buffers {
+        match b.rx.recv().map_err(|_| stopped()).and_then(|r| r) {
+            Ok(done) => range |= done.range,
+            // the error of the buffer that failed, not of those that stopped after it
+            Err(e) if failed.as_ref().is_none_or(|f| f.message.contains(PEER_STOPPED)) => failed = Some(e),
+            Err(_) => {}
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    wait += t0.elapsed().as_secs_f64();
+    drop(hold);
     if let Ok(mut t) = TIMES.lock() {
         t.transit.open += open;
         t.transit.wait += wait;
+        t.transit.commit += commit;
         t.transit.level(l, &crate::transit::LevelTimes {
             windows: 1,
             moved: plan.moved(),
@@ -1098,13 +1227,8 @@ fn window_end(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize, l: usize
         });
     }
     dev.window(WindowAt::Shut)?;
-    // SAFETY: the fields of this device; the buffer's thread is done with them, the passes too.
-    timed(
-        || unsafe { crate::transit::commit(&access, plan, h.threads) },
-        |t, s| t.transit.commit += s,
-    )?;
-    dev.range_or(done.range)?;
-    h.open = None;
+    dev.range_or(range)?;
+    h.stepped = false;
     Ok(())
 }
 
@@ -1144,27 +1268,35 @@ pub fn step_transit(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lan
                 devs.len()
             )));
         }
-        let (job_tx, job_rx) = channel();
-        let (done_tx, done_rx) = channel();
         let Lane {
             home,
-            exec,
+            execs,
             threads,
             buffer_threads,
             plans,
             side,
             ..
         } = lane;
+        let plans = &**plans;
+        // (the buffers share the threads of the copies)
+        let each = (*buffer_threads / execs.len().max(1)).max(1);
+        let mut buffers = Vec::new();
+        for exec in execs.iter_mut() {
+            let (tx, job_rx) = channel();
+            let (done_tx, rx) = channel();
+            buffers.push(BufferEnd { tx, rx });
+            workers.push((&mut **exec, plans, each, job_rx, done_tx));
+        }
         ends[*home] = Some(HomeEnd {
-            plans: &*plans,
+            plans,
             side: side.as_ref(),
             threads: *threads,
-            tx: job_tx,
-            rx: done_rx,
+            buffers,
             open: None,
             since: Instant::now(),
+            fill: None,
+            stepped: false,
         });
-        workers.push((&mut **exec, &**plans, *buffer_threads, job_rx, done_tx));
     }
     let results: Vec<Result<(), KernelError>> = if devs.len() == 1 && workers.is_empty() {
         // on the calling thread, bound to the device's node for the step and given back after
@@ -1257,7 +1389,7 @@ struct Wire {
 }
 
 /// The mark of the error of a device whose peer stopped first.
-const PEER_STOPPED: &str = "(the peer stopped first)";
+pub(crate) const PEER_STOPPED: &str = "(the peer stopped first)";
 
 /// The least wait [`Wire::recv`] reports (`LBM_STEP_WAITS`, seconds), if any.
 static WAIT_TRACE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
@@ -1439,14 +1571,43 @@ fn device_step(
     let me = wire.me;
     let by_op = std::env::var_os(OP_TIMES).is_some();
     for &op in ops {
-        let t0 = Instant::now();
+        let mut t0 = Instant::now();
+        let mut divided = false;
         // a window of load movement (14.40): from the macroscopic pass of a level with a plan to
         // its end (`window_ends`); windows of two levels do not overlap
         if let Some(h) = home.as_deref_mut() {
-            match (h.open, op) {
-                (None, StepOp::Macro(l)) if !h.plans[l].is_empty() => window_begin(dev, h, me, l)?,
-                (Some(l), _) if window_ends(op, l, h.plans[l].steps) => window_end(dev, h, me, l)?,
-                _ => {}
+            if let Some(l) = h.open.as_ref().map(|o| o.0)
+                && window_ends(op, l, &h.plans[l], &mut h.stepped)
+            {
+                window_end(dev, h, me, l)?;
+            }
+            // (without refluxing the pass that ends the window of the finest level is the first
+            // of the level above, whose window begins with it)
+            if let (None, StepOp::Macro(l)) = (&h.open, op)
+                && !h.plans[l].is_empty()
+            {
+                let s = window_begin(dev, h, me, l)?;
+                if by_op {
+                    if let Ok(mut t) = TIMES.lock() {
+                        t.op((me, l, op_kind(StepOp::Prolong(l))), s);
+                    }
+                    t0 += std::time::Duration::from_secs_f64(s);
+                }
+            }
+            // the ghosts of a level with a window next: those of the home's passes now, the
+            // others while the buffer starts (Q-D22)
+            if let StepOp::Prolong(l) = op
+                && !h.plans[l].is_empty()
+            {
+                let fill = timed(
+                    || dev.fill_home(l),
+                    |t, s| {
+                        *StepTimes::at(&mut t.run, me) += s;
+                        t.transit.ghosts_before += s;
+                    },
+                )?;
+                h.fill = fill.map(|with| (l, with));
+                divided = h.fill.is_some();
             }
         }
         match op {
@@ -1455,7 +1616,9 @@ fn device_step(
                 hooks_thread(dev, links, HookPoint::Exchanged(x), wire)?;
             }
             _ => {
-                timed(|| dev.run(op), |t, s| *StepTimes::at(&mut t.run, me) += s)?;
+                if !divided {
+                    timed(|| dev.run(op), |t, s| *StepTimes::at(&mut t.run, me) += s)?;
+                }
                 hooks_thread(dev, links, HookPoint::Pass(op), wire)?;
             }
         }
@@ -1472,7 +1635,11 @@ fn device_step(
         }
     }
     if let Some(h) = home {
-        if let Some(l) = h.open {
+        // (a schedule without refluxing has no pass after the last restriction)
+        if let (Some(l), true) = (h.open.as_ref().map(|o| o.0), h.stepped) {
+            window_end(dev, h, me, l)?;
+        }
+        if let Some((l, _)) = h.open {
             return Err(KernelError::invalid(format!("comp_devices::step: device {me}: a window of level {l} was left open")));
         }
         dev.window(WindowAt::Done)?;

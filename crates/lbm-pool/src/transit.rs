@@ -29,6 +29,7 @@ use std::time::Instant;
 
 use lbm_kernels::comp::CompParams;
 use lbm_kernels::pool_comp_step_ffi as cffi;
+pub use lbm_kernels::pool_comp_step_ffi::LbmPoolCoverPlace as CoverPlace;
 pub use lbm_kernels::pool_comp_step_ffi::LbmPoolMovedIface as MovedIface;
 use lbm_kernels::pool_step_ffi::{
     LBM_POOL_SLOT_AWAY, LBM_POOL_SLOT_COVERED, LBM_POOL_SLOT_COVERED_RING, LBM_POOL_SLOT_GHOST, LBM_POOL_SLOT_REAL, LBM_POOL_SLOT_RING,
@@ -149,6 +150,10 @@ pub struct TransitTimes {
     pub snapshot: f64,
     pub wait: f64,
     pub commit: f64,
+    /// The home's thread (Q-D22): the ghosts it fills while a window is open, and those it fills
+    /// before for its own passes. Not of the homes that fill all of them at once.
+    pub ghosts: f64,
+    pub ghosts_before: f64,
     /// The home's thread: from the start of a window to the end of its own passes (the
     /// snapshot included, the wait and the rows put back not).
     pub open: f64,
@@ -159,6 +164,14 @@ pub struct TransitTimes {
     pub load: f64,
     pub compute: f64,
     pub back: f64,
+    /// The seconds of the chunks from the first to the last: less than the four above together
+    /// when two threads share the work ([`TransitExec::sides`]).
+    pub wall: f64,
+    /// The part of it until the first chunk of every window is home, and the patches of these
+    /// chunks: the chunks after them come at the pace of a buffer whose sets are all at work
+    /// (`docs/spec/load_queue.md` Q-D25).
+    pub first: f64,
+    pub first_moved: u64,
     /// The windows of every level.
     pub levels: Vec<LevelTimes>,
 }
@@ -185,11 +198,16 @@ impl TransitTimes {
         snapshot: 0.0,
         wait: 0.0,
         commit: 0.0,
+        ghosts: 0.0,
+        ghosts_before: 0.0,
         open: 0.0,
         fill: 0.0,
         load: 0.0,
         compute: 0.0,
         back: 0.0,
+        wall: 0.0,
+        first: 0.0,
+        first_moved: 0,
         levels: Vec::new(),
     };
 
@@ -219,6 +237,9 @@ impl TransitTimes {
         self.load += o.load;
         self.compute += o.compute;
         self.back += o.back;
+        self.wall += o.wall;
+        self.first += o.first;
+        self.first_moved += o.first_moved;
         for (l, t) in o.levels.iter().enumerate() {
             self.level(l, t);
         }
@@ -245,9 +266,69 @@ pub struct WindowRoles<'a> {
     /// Those of the pair `level` and `level + 1` whose coarse refluxing pass the buffer runs
     /// (`docs/spec/load_queue.md` Q-D7).
     pub coarse: &'a [u64],
+    /// The octants of covered patches of the level above that the buffer restricts (Q-D13): the
+    /// home's slots of the covered patches (`to`) and the octants; `from` means nothing here.
+    pub covers: &'a [CoverPlace],
+    /// The covered patches of that level the home restricts ([`TransitInputs::covered`]).
+    pub covered: (u64, u64, u64),
+    /// Chunk after chunk, the ghosts of `idle` the chunk is the first to load (Q-D22), and the
+    /// ghosts of the level the home fills ([`TransitInputs::ghost`]).
+    pub fills: &'a [Vec<u64>],
+    pub ghost: (u64, u64, u64),
+}
+
+/// The ghosts of a level the home fills, in the order a window wants them
+/// (`docs/spec/load_queue.md` Q-D22): those its own passes read, then those each chunk of the
+/// buffer is the first to load, then the rest. `slots`, `nodes` and `src` are the entries of the
+/// ghost filling of the level, each once.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GhostFill {
+    pub(crate) slots: Vec<u64>,
+    pub(crate) nodes: Vec<u64>,
+    pub(crate) src: Vec<i64>,
+    /// The end of each part: part 0 is the home's, part `k + 1` that of chunk `k`.
+    pub(crate) ends: Vec<u64>,
 }
 
 impl WindowRoles<'_> {
+    /// [`GhostFill`] of the entries `slots`, `nodes`, `src` of the level's ghost filling; None
+    /// when no chunk loads a ghost the home's passes skip.
+    pub(crate) fn ghost_fill(&self, slots: &[u64], nodes: &[u64], src: &[i64], who: &str) -> Result<Option<GhostFill>, KernelError> {
+        if self.fills.iter().all(|f| f.is_empty()) {
+            return Ok(None);
+        }
+        if nodes.len() != slots.len() || src.len() != slots.len() {
+            return Err(KernelError::invalid(format!("{who}: {} ghosts, {} nodes, {} sources", slots.len(), nodes.len(), src.len())));
+        }
+        let n = self.fills.len();
+        let mut part: std::collections::HashMap<u64, usize> = self.idle.iter().map(|&s| (s, n)).collect();
+        for (k, f) in self.fills.iter().enumerate() {
+            for &s in f {
+                match part.insert(s, k + 1) {
+                    Some(p) if p == n => {}
+                    _ => return Err(KernelError::invalid(format!("{who}: ghost {s} is not idle in the window, or two chunks fill it"))),
+                }
+            }
+        }
+        let mut lists: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (i, s) in slots.iter().enumerate() {
+            lists[part.get(s).copied().unwrap_or(0)].push(i);
+        }
+        let mut f = GhostFill {
+            slots: Vec::with_capacity(slots.len()),
+            nodes: Vec::with_capacity(slots.len()),
+            src: Vec::with_capacity(slots.len()),
+            ends: Vec::with_capacity(n + 1),
+        };
+        for i in lists.iter() {
+            f.slots.extend(i.iter().map(|&i| slots[i]));
+            f.nodes.extend(i.iter().map(|&i| nodes[i]));
+            f.src.extend(i.iter().map(|&i| src[i]));
+            f.ends.push(f.slots.len() as u64);
+        }
+        Ok(Some(f))
+    }
+
     /// `role` with the window's roles; None when no slot has one. Every slot must be listed
     /// once, of a real patch in `ring` and `away`, of a ghost or covered patch in `idle`.
     pub(crate) fn slot_roles(&self, role: &[u8], who: &str) -> Result<Option<Vec<u8>>, KernelError> {
@@ -296,6 +377,41 @@ impl WindowRoles<'_> {
         };
         Ok((kept(self.fine, self.level.saturating_sub(1))?, kept(self.coarse, self.level)?))
     }
+
+    /// The covered patches of the level above with their children, `slots` and `kids` (`[n][8]`),
+    /// without the children the buffer restricts; a patch with no child left is left out. None
+    /// when the buffer restricts none.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn covered_kept(&self, slots: &[u64], kids: &[i64], who: &str) -> Result<Option<(Vec<u64>, Vec<i64>)>, KernelError> {
+        const KIDS: usize = 8;
+        if self.covers.is_empty() {
+            return Ok(None);
+        }
+        let mut gone: std::collections::HashMap<u64, u8> = std::collections::HashMap::with_capacity(self.covers.len() / 4);
+        for c in self.covers {
+            let g = gone.entry(c.to as u64).or_default();
+            if !(0..KIDS as i64).contains(&c.octant) || *g >> c.octant & 1 == 1 {
+                return Err(KernelError::invalid(format!("{who}: octant {} of covered slot {} twice or outside", c.octant, c.to)));
+            }
+            *g |= 1 << c.octant;
+        }
+        let (mut s, mut k) = (Vec::new(), Vec::new());
+        for (&slot, row) in slots.iter().zip(kids.as_chunks::<KIDS>().0) {
+            let g = gone.remove(&slot).unwrap_or(0);
+            let left: [i64; KIDS] = std::array::from_fn(|o| if g >> o & 1 == 1 { -1 } else { row[o] });
+            if (0..KIDS).any(|o| g >> o & 1 == 1 && row[o] < 0) {
+                return Err(KernelError::invalid(format!("{who}: covered slot {slot} has no child in an octant of the window")));
+            }
+            if left.iter().any(|&c| c >= 0) {
+                s.push(slot);
+                k.extend_from_slice(&left);
+            }
+        }
+        if let Some((slot, _)) = gone.iter().next() {
+            return Err(KernelError::invalid(format!("{who}: slot {slot} is no covered patch of level {}", self.level.wrapping_sub(1))));
+        }
+        Ok(Some((s, k)))
+    }
 }
 
 /// The bytes of the rows of [`CompStepExec::comp_iface_access`]: mass and momentum, energy of
@@ -338,6 +454,45 @@ struct Side {
 // the threads at different rows (see the methods).
 unsafe impl Send for RowsAccess {}
 unsafe impl Sync for RowsAccess {}
+
+/// Copies `n` bytes into memory that this core does not read next: past the caches where the
+/// processor can, so that the lines of `dst` are not read first (`docs/spec/load_queue.md`
+/// Q-D19). [`stream_end`] follows the last one of a thread.
+///
+/// # Safety
+/// As [`std::ptr::copy_nonoverlapping`].
+unsafe fn stream_copy(src: *const u8, dst: *mut u8, n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_stream_si128};
+        const LINE: usize = 64;
+        let head = dst.align_offset(LINE).min(n);
+        let lines = (n - head) / LINE * LINE;
+        // SAFETY: the caller's; the streamed part starts at a multiple of 64 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, head);
+            for at in (head..head + lines).step_by(size_of::<__m128i>()) {
+                _mm_stream_si128(dst.add(at) as *mut __m128i, _mm_loadu_si128(src.add(at) as *const __m128i));
+            }
+            let done = head + lines;
+            std::ptr::copy_nonoverlapping(src.add(done), dst.add(done), n - done);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: the caller's.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, n)
+    }
+}
+
+/// The copies of [`stream_copy`] before it are in memory for every thread that comes after.
+fn stream_end() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: part of every x86-64 processor.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    }
+}
 
 impl RowsAccess {
     pub(crate) fn host(rows: &[HostRows]) -> Self {
@@ -571,9 +726,10 @@ impl RowsAccess {
                 for p in begin as usize..end as usize {
                     let src = self.row(k, slots[p], "RowsAccess::gather_packed")?;
                     // SAFETY: as in `gather`, buffer by buffer into its own part of the packed rows.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst.get().add(o[k] + p * rb), rb) };
+                    unsafe { stream_copy(src as *const u8, dst.get().add(o[k] + p * rb), rb) };
                 }
             }
+            stream_end();
             Ok(())
         })?;
         Ok(())
@@ -603,9 +759,10 @@ impl RowsAccess {
                 for p in begin as usize..end as usize {
                     let dst = self.row(k, slots[p], "RowsAccess::scatter_packed")?;
                     // SAFETY: as in `scatter`: distinct slots, so ranges write their own rows.
-                    unsafe { std::ptr::copy_nonoverlapping(from.get().add(o[k] + p * rb) as *const u8, dst, rb) };
+                    unsafe { stream_copy(from.get().add(o[k] + p * rb) as *const u8, dst, rb) };
                 }
             }
+            stream_end();
             Ok(())
         })?;
         Ok(())
@@ -803,6 +960,20 @@ pub struct TransitInputs {
     /// home's accumulators of the pair with the level below: their places in `slots`. Empty
     /// without refluxing.
     pub coarse: Vec<u32>,
+    /// Of every real patch, the home's slot of the covered patch above it and its octant there,
+    /// when a transit buffer may make the restriction of that octant
+    /// (`docs/spec/load_queue.md` Q-D13): the home owns the covered patch, keeps its fields in
+    /// host memory, and nothing changes the patch between the end of the window and the
+    /// restriction. `None` for the others; empty for a level whose restriction stays at home.
+    pub covers: Vec<Option<(u64, u8)>>,
+    /// The covered patches of the level above the home restricts: the first in the patch list,
+    /// their number and the first of their rows in the covered table.
+    pub covered: (u64, u64, u64),
+    /// The ghosts of the level the home fills: the first in the patch list, their number and the
+    /// first of their rows in the ghost table.
+    pub ghost: (u64, u64, u64),
+    /// The children of those covered patches, where a buffer may restrict (`covers`).
+    pub kids: u64,
     /// Steps of the level in one window: two for the finest level below another one, one for the
     /// others (`docs/spec/load_queue.md` Q-D7).
     pub steps: usize,
@@ -877,7 +1048,12 @@ pub fn inputs<E: CompStepExec>(ex: &mut E, f: &mut E::CompStepFields, ms: &CompM
     let ifaces = if l > 0 && reflux { iface_inputs(ex, f, ms, l)? } else { Vec::new() };
     let coarse = if finer && reflux { iface_places(ex, ms, l)? } else { Vec::new() };
     let free = ex.comp_free_slots(f)?;
+    let (covers, kids) = if l > 0 && E::COVERS { cover_inputs(ex, ms, l, &slots[..n_real], &coarse)? } else { (Vec::new(), 0) };
     Ok(TransitInputs {
+        covered: if l > 0 { ms.covered_span(l - 1).unwrap_or_default() } else { (0, 0, 0) },
+        ghost: ms.ghost_span(l).unwrap_or_default(),
+        covers,
+        kids,
         slots,
         n_real,
         n_ghost,
@@ -890,6 +1066,39 @@ pub fn inputs<E: CompStepExec>(ex: &mut E, f: &mut E::CompStepFields, ms: &CompM
         free,
         sa: ms.sa(),
     })
+}
+
+/// [`TransitInputs::covers`] and [`TransitInputs::kids`].
+type Covers = (Vec<Option<(u64, u8)>>, u64);
+
+/// [`TransitInputs::covers`] and [`TransitInputs::kids`] of level `l`, whose real patches of this
+/// device are `slots`. The interface patches `ifaces` of the pair with the level below take its
+/// refluxing after their window, so the home restricts them.
+fn cover_inputs<E: CompStepExec>(
+    ex: &mut E,
+    ms: &CompMultiStep,
+    l: usize,
+    slots: &[u64],
+    ifaces: &[u32],
+) -> Result<Covers, KernelError> {
+    let mut out = vec![None; slots.len()];
+    let Some((b, n, table)) = ms.covered_span(l - 1) else {
+        return Ok((out, 0));
+    };
+    let covered = ex.get_list(List::PatchSlots, b, n)?;
+    let kids = ex.get_table(Table::Covered, table * 8, n * 8)?;
+    let place: std::collections::HashMap<u64, usize> = slots.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+    for (&to, row) in covered.iter().zip(kids.as_chunks::<8>().0) {
+        for (o, &k) in row.iter().enumerate() {
+            if let Some(&i) = place.get(&(k as u64)).filter(|_| k >= 0) {
+                out[i] = Some((to, o as u8));
+            }
+        }
+    }
+    for &i in ifaces {
+        out[i as usize] = None;
+    }
+    Ok((out, kids.iter().filter(|&&k| k >= 0).count() as u64))
 }
 
 /// The interface patches of the levels `k` and `k + 1` whose refluxing passes the device runs, in
@@ -1114,6 +1323,9 @@ pub struct Chunk {
     /// coarse refluxing pass runs in the buffer, and the rows that take their sums.
     pub coarse: Vec<i64>,
     pub coarse_rows: Vec<u64>,
+    /// The moved patches whose octant of the covered patch above the buffer restricts after the
+    /// second step of the level (`docs/spec/load_queue.md` Q-D13).
+    pub covers: Vec<CoverPlace>,
 }
 
 impl Chunk {
@@ -1152,6 +1364,16 @@ pub struct TransitPlan {
     pub ifaces: Vec<u64>,
     /// Those of the pair with the level below whose coarse refluxing pass the buffer runs.
     pub coarse: Vec<u64>,
+    /// The octants of covered patches the buffer restricts, chunk after chunk.
+    pub covers: Vec<CoverPlace>,
+    /// [`TransitInputs::covered`].
+    pub covered: (u64, u64, u64),
+    /// Chunk after chunk, the ghosts of `ghosts` the chunk is the first to load (Q-D22).
+    pub fills: Vec<Vec<u64>>,
+    /// [`TransitInputs::ghost`].
+    pub ghost: (u64, u64, u64),
+    /// [`TransitInputs::kids`].
+    pub kids: u64,
     /// The home's slots whose rows of [`UP_ROWS`] are kept at the start of a window: the home's
     /// passes change them before the last chunk that reads them is loaded.
     pub snapshot: Vec<u64>,
@@ -1163,6 +1385,10 @@ pub struct TransitPlan {
     /// The places where the results of `held` wait, entry by entry: free slots of the home,
     /// then side rows.
     pub held_at: Vec<u64>,
+    /// Chunk after chunk, the end of its part of `held`.
+    pub held_ends: Vec<usize>,
+    /// The chunks may run in any order, on several buffers; else one after the other on one.
+    pub any_order: bool,
     // ==================== side rows (amr_pool.md 14.50, C-D81)
     /// Rows that wait outside the home's fields: the kept ones are the side rows
     /// `0..side_kept`, the held results `side_kept..side_kept + side_held` (the rows of
@@ -1208,7 +1434,28 @@ impl TransitPlan {
             idle: &self.ghosts,
             fine: &self.ifaces,
             coarse: &self.coarse,
+            covers: &self.covers,
+            covered: self.covered,
+            fills: &self.fills,
+            ghost: self.ghost,
         }
+    }
+
+    /// Whether the home may restrict the level above while the window is still open
+    /// (`docs/spec/load_queue.md` Q-D21): the buffer restricts every patch it moves that lies
+    /// under a covered patch (the finest level has no refluxing after its window that would leave
+    /// one to the home, [`TransitInputs::covers`]), so that the home's part reads only patches
+    /// that stay, whose steps are done. The exchange of the children before it has no moved patch
+    /// ([`plan`]'s `barred`).
+    pub fn restricts_open(&self) -> bool {
+        self.steps == 2 && !self.covers.is_empty() && self.coarse.is_empty()
+    }
+
+    /// Ghosts the home fills while the window is open, and children it restricts before the
+    /// window ends (`docs/spec/load_queue.md` Q-D23).
+    pub fn home_work(&self) -> (u64, u64) {
+        let kids = if self.restricts_open() { self.kids - self.covers.len() as u64 } else { 0 };
+        (self.fills.iter().map(|f| f.len() as u64).sum(), kids)
     }
 
     /// Patches loaded in every window (owned, computed twice, rings, covered and ghosts).
@@ -1253,6 +1500,10 @@ struct Group {
 
 /// The patches that move and their chunks, before the rows are laid out.
 struct Cut {
+    /// The first chunk that loads the patch.
+    first: Vec<u32>,
+    /// [`TransitPlan::any_order`].
+    any_order: bool,
     /// The chunk of every patch that moves, and of every ghost or covered patch whose rows come
     /// back (`NONE`: it stays).
     chunk_of: Vec<u32>,
@@ -1282,9 +1533,11 @@ impl Cut {
     }
 
     /// Results wait when the home still computes on the patch (border), or when a later chunk
-    /// loads its rows of the start of the window.
+    /// loads its rows of the start of the window; where the chunks have no order, when any other
+    /// chunk loads them.
     fn held(&self, i: usize) -> bool {
-        self.chunk_of[i] != NONE && (self.border[i] || self.stamp[i] > self.chunk_of[i])
+        let c = self.chunk_of[i];
+        c != NONE && (self.border[i] || self.stamp[i] > c || (self.any_order && self.first[i] < c))
     }
 
     fn moved(&self) -> u64 {
@@ -1309,6 +1562,10 @@ impl Cut {
         SideRows::bytes_of(kind, kept_out as u64, held_out as u64)
     }
 }
+
+/// The part of a window a buffer may wait for the others at its end (user decision 2026-12-16: a
+/// device idles for 2 % of a step at most).
+const IDLE_PART: f64 = 0.02;
 
 /// Plans the windows of level `level`: at most `max_moved` patches of `inp` in chunks that fit
 /// a buffer of `capacity` slots with their rings. `barred`: slots of the home that take part
@@ -1339,10 +1596,25 @@ impl Cut {
 /// lie in the free slots `inp.free` of the home's own fields, one slot each (14.40.7), and
 /// those that find no slot in at most `side_bytes` bytes outside the fields (side rows, 14.50:
 /// 0 where the home's rows are not in host memory); fewer patches move when both are too few.
-pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, max_moved: u64, side_bytes: u64) -> Result<TransitPlan, KernelError> {
+///
+/// `buffers` buffers take the chunks, each the next one when it has room. With several a chunk
+/// holds no more patches than its part of those that are left, so the chunks get smaller towards
+/// the end of the queue and all buffers end together whatever their speeds are (guided
+/// self-scheduling, `docs/spec/load_queue.md` Q-D26). The smallest holds [`IDLE_PART`] of the
+/// patches of a buffer.
+pub fn plan(
+    level: usize,
+    inp: &TransitInputs,
+    barred: &[u64],
+    capacity: u64,
+    max_moved: u64,
+    side_bytes: u64,
+    buffers: usize,
+) -> Result<TransitPlan, KernelError> {
     let who = "transit::plan";
     let n = inp.slots.len();
-    if inp.nbr.len() != n * NBR || inp.origin.len() != n * 3 || inp.plain.len() != n || inp.n_real + inp.n_ghost > n {
+    let covers_fit = inp.covers.is_empty() || inp.covers.len() == inp.n_real;
+    if inp.nbr.len() != n * NBR || inp.origin.len() != n * 3 || inp.plain.len() != n || inp.n_real + inp.n_ghost > n || !covers_fit {
         return Err(KernelError::invalid(format!("{who}: the inputs do not match {n} patches")));
     }
     let kind = TransitRows { sa: inp.sa };
@@ -1353,6 +1625,9 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
         steps: if one { 1 } else { 2 },
         rows: kind,
         candidates: inp.n_real as u64,
+        covered: inp.covered,
+        ghost: inp.ghost,
+        kids: inp.kids,
         ..TransitPlan::default()
     };
     if inp.n_real == 0 {
@@ -1479,7 +1754,14 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
     }
 
     // chunks: eligible patches in order while what they need fits the buffer
+    let eligible_all = out.eligible;
     let make = |max_moved: u64| -> Cut {
+        // the patches a chunk may take when `moved` are in the ones before it
+        let most = max_moved.min(eligible_all);
+        let least = ((IDLE_PART * most as f64) as u64 / buffers.max(1) as u64).max(1);
+        let share = |moved: u64| if buffers > 1 { (most - moved).div_ceil(buffers as u64).max(least) } else { u64::MAX };
+        let mut limit = share(0);
+        let mut first = vec![NONE; n];
         let mut chunk_of = vec![NONE; n];
         let mut stamp = vec![NONE; n];
         // the last chunk that loads the patch with all its neighbours
@@ -1521,7 +1803,11 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
                     }
                 }
                 let ifaces = fresh.iter().filter(|&&e| e < n_ifaces).count() + coarse_entry(i).is_some() as usize;
-                if cur_load.len() + was_stamp.len() <= cap && cur_ifaces + ifaces <= iface_cap {
+                let shared = cur.len() as u64 >= limit;
+                if !shared && cur_load.len() + was_stamp.len() <= cap && cur_ifaces + ifaces <= iface_cap {
+                    for &(p, _) in &was_stamp {
+                        first[p] = first[p].min(c);
+                    }
                     cur_load.extend(was_stamp.iter().map(|&(p, _)| p));
                     cur_ifaces += ifaces;
                     for &e in &fresh {
@@ -1552,6 +1838,7 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
                 loads.push(std::mem::take(&mut cur_load));
                 cur_ifaces = 0;
                 c += 1;
+                limit = share(moved);
             }
         }
         if !cur.is_empty() {
@@ -1573,6 +1860,8 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
             .map(|i| i >= n_real && !bar[i] && !stays(i) && (i < covered_from || (0..NBR).any(|k| nb(i, k).is_some_and(|j| j < n_real))))
             .collect();
         Cut {
+            first,
+            any_order: buffers > 1,
             chunk_of,
             stamp,
             owned,
@@ -1654,6 +1943,7 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
     // the last chunk that computes the patch for a group
     let mut calc = vec![NONE; n];
     let covered = |i: usize| i >= covered_from;
+    let mut filled = vec![false; n];
     for (ci, (((own, mut give), mut load), of_chunk)) in owned.into_iter().zip(back).zip(loads).zip(chunk_groups).enumerate() {
         let c = ci as u32;
         load.sort_unstable();
@@ -1719,6 +2009,15 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
                 ch.coarse_rows.push(2 * e as u64);
                 out.coarse.push(e as u64);
             }
+            if let Some(&Some((to, octant))) = inp.covers.get(i).filter(|_| p < n_owned) {
+                let place = CoverPlace {
+                    from: p as i64,
+                    to: to as i64,
+                    octant: octant as i64,
+                };
+                ch.covers.push(place);
+                out.covers.push(place);
+            }
             ch.src.push(if snap[i] != NONE { out.kept_at[snap[i] as usize] } else { inp.slots[i] });
             ch.origin.extend_from_slice(&inp.origin[i * 3..i * 3 + 3]);
             for k in 0..NBR {
@@ -1728,6 +2027,9 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
                 });
             }
         }
+        // (the first chunk that loads a ghost waits for it alone, Q-D22)
+        let first = order.iter().copied().filter(|&i| i >= n_real && !covered(i) && cut.idle[i]);
+        out.fills.push(first.filter(|&i| !std::mem::replace(&mut filled[i], true)).map(|i| inp.slots[i]).collect());
         ch.dst.extend_from_slice(&ch.slots[..n_direct]);
         for &s in &ch.slots[n_direct..n_owned] {
             let at = held_place(out.held.len());
@@ -1735,8 +2037,10 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
             out.held_at.push(at);
             out.held.push(s);
         }
+        out.held_ends.push(out.held.len());
         out.chunks.push(ch);
     }
+    out.any_order = cut.any_order;
     out.coarse.sort_unstable();
     Ok(out)
 }
@@ -1788,6 +2092,9 @@ pub struct WindowSteps {
     pub n: usize,
     /// The parameters of the steps ([`CompMultiStep::window_params`]).
     pub prm: [CompParams; 2],
+    /// The parameters of the level above, and the sub-units of this level, for the restriction
+    /// after the second step (`docs/spec/load_queue.md` Q-D13); None: the buffer makes none.
+    pub above: Option<(CompParams, u32)>,
 }
 
 impl WindowSteps {
@@ -1808,6 +2115,14 @@ impl WindowSteps {
         self.n == 1 && self.parity == 1
     }
 
+    /// The parameters of the level after the window, of the level above and the sub-units of the
+    /// restriction, when the window ends with the second step of the level.
+    fn restricts(&self) -> Option<(CompParams, CompParams, u32)> {
+        // after both steps the stored distributions carry the force of the last one, as the second
+        // entry of the parameters says whether the window has one step or two
+        self.above.filter(|_| self.after() == 0).map(|(coarse, n_child)| (self.prm[1], coarse, n_child))
+    }
+
     fn check(&self, who: &str) -> Result<(), KernelError> {
         if !matches!((self.n, self.parity), (1, 0 | 1) | (2, 0)) {
             return Err(KernelError::invalid(format!("{who}: a window of {} steps from parity {}", self.n, self.parity)));
@@ -1824,8 +2139,42 @@ pub struct ChunkOut<'a> {
     /// The sums of its interface patches: the rows of [`ACC_BYTES`], in the order of
     /// [`Chunk::ifaces`], then those of [`Chunk::coarse`].
     pub acc: [&'a [u8]; 2],
+    /// The covered cells above its patches [`Chunk::covers`], after a window that ends with the
+    /// second step of the level.
+    pub covers: Option<CoverRows<'a>>,
     /// The range record of its passes.
     pub range: u32,
+}
+
+/// What the restriction writes for the eight covered cells above each of `n` patches
+/// (`lbm_pool_cover_rows`), in host memory.
+pub struct CoverRows<'a> {
+    raw: cffi::LbmPoolCoverRows,
+    n: u64,
+    of: std::marker::PhantomData<&'a [u8]>,
+}
+
+/// Bytes of the buffers of [`CoverRows`] of one patch: F, E, A, nu~, r.
+const COVER_BYTES: [usize; 5] = [Q * 8 * 8, 8 * 8, 8 * 8, 8 * 8, 8 * 4];
+
+/// Bytes of [`COVER_BYTES`] of one patch together (nu~ counted whether there is one or not).
+const COVER_ALL: usize = COVER_BYTES[0] + COVER_BYTES[1] + COVER_BYTES[2] + COVER_BYTES[3] + COVER_BYTES[4];
+
+/// The buffers of [`CoverRows`] of `cap` patches behind each other at `base`, which is aligned to
+/// 8 bytes.
+///
+/// # Safety
+/// `base` is memory of `cap * COVER_ALL` bytes.
+unsafe fn cover_rows(base: *mut u8, cap: usize) -> cffi::LbmPoolCoverRows {
+    // SAFETY: the caller's.
+    let at = |k: usize| unsafe { base.add(cap * COVER_BYTES[..k].iter().sum::<usize>()) };
+    cffi::LbmPoolCoverRows {
+        f: at(0) as *mut c_void,
+        e: at(1) as *mut i64,
+        a: at(2) as *mut f64,
+        nt: at(3) as *mut f64,
+        r: at(4) as *mut u32,
+    }
 }
 
 /// Host memory for what a chunk takes into the buffer ([`TransitExec::stage`]).
@@ -1843,23 +2192,72 @@ pub struct Staged<'a> {
 pub trait TransitExec: Send {
     /// Slots of one set: the most patches a chunk loads.
     fn capacity(&self) -> u64;
-    /// Sets of fields: chunks in flight at once.
-    fn depth(&self) -> usize;
     /// The rows the buffer carries: those of the home's run.
     fn rows(&self) -> TransitRows;
-    /// Host memory for `bytes` bytes of rows and the sums of `n_acc` interface patches of the
-    /// next chunk of set `at`, until that chunk's [`TransitExec::launch`]. What
-    /// [`TransitExec::finish`] returned for the set is no longer valid.
-    fn stage(&mut self, at: usize, bytes: usize, n_acc: usize) -> Result<Staged<'_>, KernelError>;
-    /// Set `at` takes `chunk`: the chunk's tables and the staged rows of its patches into the
-    /// slots `[0, n)` with the roles [`Chunk::roles`], the passes of the steps `win`
-    /// ([`window_passes`]), the fine refluxing pass after each (from the staged sums when the
-    /// window is the second step of its level), the coarse one after the last, the rows
-    /// [`DOWN_ROWS`] of the first [`Chunk::n_owned`] patches and the sums of the interface patches
-    /// on their way back. A GPU only queues the work.
-    fn launch(&mut self, at: usize, chunk: &Chunk, win: &WindowSteps) -> Result<(), KernelError>;
-    /// The end of the last launch of set `at` and its results.
-    fn finish(&mut self, at: usize) -> Result<ChunkOut<'_>, KernelError>;
+    /// Threads [`TransitExec::run`] works with: two when `pack` and `put` run at once.
+    fn sides(&self) -> usize;
+    /// The chunks `work.take` names, one after the other until it names none (it is asked when
+    /// there is room for one): `work.pack` fills host memory with the rows of the chunk's patches
+    /// (and, when the window is the second step of its level, the sums of its interface patches);
+    /// the chunk's tables and these rows go into the slots `[0, n)` with the roles
+    /// [`Chunk::roles`], then come the passes of the steps `win` ([`window_passes`]), the fine
+    /// refluxing pass after each, the coarse one after the last and the covered cells above;
+    /// `work.put` takes the rows [`DOWN_ROWS`] of the first [`Chunk::n_owned`] patches, the sums
+    /// and the covered cells. A chunk is packed before any later one is put back; a later one may
+    /// be packed while an earlier one is put back.
+    fn run(&mut self, chunks: &[Chunk], win: &WindowSteps, work: ChunkWork<'_>) -> Result<RunTimes, KernelError>;
+    /// The size of the pieces the work of a chunk is handed to the device in ([`Pieces`]); a
+    /// buffer in host memory has none.
+    fn set_pieces(&mut self, _pieces: Pieces) {}
+}
+
+/// How much of a chunk's work is queued on a device at once: patches of a pass and bytes of a
+/// copy. The device runs what is queued in the order it came in, whatever the stream, so the
+/// passes of its own patches wait for a piece or two.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pieces {
+    pub slots: u64,
+    pub bytes: usize,
+}
+
+impl Pieces {
+    /// Seconds a piece takes: long against the time it takes to queue it (some ten
+    /// microseconds), short against an exchange between two passes.
+    const TIME: f64 = 2e-3;
+
+    /// The pieces of a device that steps `speed` cells a second and takes `rate` bytes a second.
+    /// A collision or a flux pass is about half of a step.
+    pub fn of(speed: f64, rate: Option<f64>) -> Pieces {
+        let slots = 2.0 * Self::TIME * speed / CELLS as f64;
+        Pieces {
+            slots: if slots >= 1.0 { slots as u64 } else { Pieces::default().slots },
+            bytes: rate.filter(|&r| r * Self::TIME >= 1.0).map_or(Pieces::default().bytes, |r| (r * Self::TIME) as usize),
+        }
+    }
+}
+
+impl Default for Pieces {
+    /// Before a device is measured.
+    fn default() -> Self {
+        Pieces { slots: 4096, bytes: 32 << 20 }
+    }
+}
+
+/// The host's side of [`TransitExec::run`].
+pub struct ChunkWork<'a> {
+    /// The next chunk for this buffer; None when there is none left for it.
+    pub take: &'a mut (dyn FnMut() -> Option<usize> + Send),
+    pub pack: &'a mut (dyn FnMut(usize, Staged<'_>) -> Result<(), KernelError> + Send),
+    pub put: &'a mut (dyn FnMut(usize, ChunkOut<'_>) -> Result<(), KernelError> + Send),
+}
+
+/// Seconds of one [`TransitExec::run`], as in [`TransitTimes`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunTimes {
+    pub fill: f64,
+    pub load: f64,
+    pub compute: f64,
+    pub back: f64,
 }
 // ==================== async load movement: end
 
@@ -1887,6 +2285,9 @@ fn check_chunk(chunk: &Chunk, cap: u64, who: &str) -> Result<usize, KernelError>
         )));
     }
     let (ni, nc) = (chunk.ifaces.len(), chunk.coarse.len());
+    if chunk.covers.len() > chunk.n_moved {
+        return Err(KernelError::invalid(format!("{who}: a chunk of {} moved patches with {} covered octants", chunk.n_moved, chunk.covers.len())));
+    }
     if (ni + nc) as u64 > iface_capacity(cap) || chunk.acc_rows.len() != ni || chunk.coarse_rows.len() != nc {
         return Err(KernelError::invalid(format!(
             "{who}: a chunk of {ni} + {nc} interface patches with {} + {} places for sums in a buffer of {}",
@@ -1917,11 +2318,23 @@ pub struct CpuTransit {
     /// The sums of the interface patches of a chunk.
     acc: Vec<f64>,
     eacc: Vec<i64>,
+    /// The covered cells above the patches of a chunk ([`cover_rows`]).
+    covers: Vec<u64>,
     cap: u64,
     rows: TransitRows,
-    /// The bytes of the rows of the last launch in `stage`, its interface patches and its range
-    /// record, until [`TransitExec::finish`].
-    done: Option<(usize, usize, u32)>,
+    /// The last launch until [`CpuTransit::finish`].
+    done: Option<CpuDone>,
+}
+
+/// A chunk a [`CpuTransit`] has run.
+#[derive(Clone, Copy)]
+struct CpuDone {
+    /// The bytes of its rows in the stage.
+    bytes: usize,
+    n_ifaces: usize,
+    /// The patches whose covered cells the buffer made; None: the window made none.
+    n_covers: Option<usize>,
+    range: u32,
 }
 
 /// Buffer `k` of the rows `kind` in the fields of a buffer in host memory.
@@ -1946,7 +2359,7 @@ impl CpuTransit {
         GpuTransit::set_device_bytes(rows) + rows.down_bytes() as u64
     }
 
-    /// A buffer of `capacity` slots; `split` the threads of its passes.
+    /// A buffer of `capacity` slots; `split` as that of the trees ([`Split::new`]).
     pub fn new(capacity: u64, split: Split) -> Self {
         Self::new_rows(capacity, split, TransitRows::default())
     }
@@ -1962,20 +2375,14 @@ impl CpuTransit {
             rows,
             nbr: vec![-1; capacity as usize * NBR],
             origin: vec![0; crate::tree::origin_entries(capacity) as usize],
-            split,
+            split: split.patches(),
             stage: Vec::new(),
             acc: vec![0.0; iface_capacity(capacity) as usize * ACC_BYTES[0] / 8],
             eacc: vec![0; iface_capacity(capacity) as usize * ACC_BYTES[1] / 8],
+            covers: Vec::new(),
             cap: capacity,
             done: None,
         }
-    }
-
-    fn set(&self, at: usize, who: &str) -> Result<(), KernelError> {
-        if at != 0 {
-            return Err(KernelError::invalid(format!("{who}: set {at} of a buffer of one set")));
-        }
-        Ok(())
     }
 
     fn pass(&mut self, w: WindowPass, parity: u8, prm: &CompParams) -> Result<(), KernelError> {
@@ -2026,22 +2433,32 @@ impl CpuTransit {
     }
 }
 
-impl TransitExec for CpuTransit {
-    fn capacity(&self) -> u64 {
-        self.cap
+impl CpuTransit {
+    /// The covered cells above the patches `places`, whose steps are done.
+    fn cover(&mut self, places: &[CoverPlace], fine: &CompParams, coarse: &CompParams, n_child: u32) -> Result<(), KernelError> {
+        if places.is_empty() {
+            return Ok(());
+        }
+        let cap = self.cap as usize;
+        self.covers.resize(cap * COVER_ALL / 8, 0);
+        // SAFETY: memory for `cap` patches.
+        let rows = CoverView(unsafe { cover_rows(self.covers.as_mut_ptr() as *mut u8, cap) });
+        let view = PassView(self.f.raw(&self.nbr, &self.origin, "CpuTransit::cover")?, *fine);
+        run(places.len() as u64, self.split, |_, b, e| {
+            let (v, to) = (view, rows);
+            // SAFETY: as in `pass`; rows for no fewer patches than the list has (`check_chunk`), and
+            // each range writes its own.
+            check(unsafe { cffi::lbm_pool_cpu_comp_cover_make(&v.0, 0, places.as_ptr(), b, e, &v.1, coarse, n_child, &to.0) })
+        })?;
+        Ok(())
     }
+}
 
-    fn depth(&self) -> usize {
-        1
-    }
-
-    fn rows(&self) -> TransitRows {
-        self.rows
-    }
-
-    fn stage(&mut self, at: usize, bytes: usize, n_acc: usize) -> Result<Staged<'_>, KernelError> {
+impl CpuTransit {
+    /// Host memory for `bytes` bytes of rows and the sums of `n_acc` interface patches of the
+    /// next chunk, until its [`CpuTransit::launch`].
+    fn stage(&mut self, bytes: usize, n_acc: usize) -> Result<Staged<'_>, KernelError> {
         let who = "CpuTransit::stage";
-        self.set(at, who)?;
         self.done = None;
         if n_acc as u64 > iface_capacity(self.cap) {
             return Err(KernelError::invalid(format!("{who}: the sums of {n_acc} interface patches in a buffer of {}", iface_capacity(self.cap))));
@@ -2058,9 +2475,9 @@ impl TransitExec for CpuTransit {
         })
     }
 
-    fn launch(&mut self, at: usize, chunk: &Chunk, win: &WindowSteps) -> Result<(), KernelError> {
+    /// The staged chunk in, its passes, and its results into the stage.
+    fn launch(&mut self, chunk: &Chunk, win: &WindowSteps) -> Result<(), KernelError> {
         let who = "CpuTransit::launch";
-        self.set(at, who)?;
         win.check(who)?;
         let n = check_chunk(chunk, self.cap, who)?;
         let kind = self.rows;
@@ -2094,6 +2511,11 @@ impl TransitExec for CpuTransit {
             self.fine(&chunk.ifaces, parity, &p)?;
         }
         self.coarse(&chunk.coarse, chunk.ifaces.len(), win.after(), &win.prm[0])?;
+        let mut n_covers = None;
+        if let Some((fine, coarse, n_child)) = win.restricts() {
+            self.cover(&chunk.covers, &fine, &coarse, n_child)?;
+            n_covers = Some(chunk.covers.len());
+        }
         // the owned patches out
         let no = chunk.n_owned;
         let o = offsets(kind, no);
@@ -2109,72 +2531,213 @@ impl TransitExec for CpuTransit {
                 dst.copy_from_slice(src);
             }
         }
-        self.done = Some((bytes, chunk.ifaces.len() + chunk.coarse.len(), std::mem::take(&mut self.f.range)));
+        self.done = Some(CpuDone {
+            bytes,
+            n_ifaces: chunk.ifaces.len() + chunk.coarse.len(),
+            n_covers,
+            range: std::mem::take(&mut self.f.range),
+        });
         Ok(())
     }
 
-    fn finish(&mut self, at: usize) -> Result<ChunkOut<'_>, KernelError> {
+    /// The results of the last launch.
+    fn finish(&mut self) -> Result<ChunkOut<'_>, KernelError> {
         let who = "CpuTransit::finish";
-        self.set(at, who)?;
-        let (bytes, ni, range) = self.done.take().ok_or_else(|| KernelError::invalid(format!("{who}: no chunk was launched")))?;
+        let d = self.done.take().ok_or_else(|| KernelError::invalid(format!("{who}: no chunk was launched")))?;
+        let base = self.covers.as_mut_ptr() as *mut u8;
         Ok(ChunkOut {
-            rows: &self.stage[..bytes],
+            rows: &self.stage[..d.bytes],
             acc: [
-                &bytes_of(&self.acc)[..ni * ACC_BYTES[0]],
-                &bytes_of(&self.eacc)[..ni * ACC_BYTES[1]],
+                &bytes_of(&self.acc)[..d.n_ifaces * ACC_BYTES[0]],
+                &bytes_of(&self.eacc)[..d.n_ifaces * ACC_BYTES[1]],
             ],
-            range,
+            covers: d.n_covers.filter(|&n| n > 0).map(|n| CoverRows {
+                // SAFETY: the memory of `cap` patches the launch made the rows in.
+                raw: unsafe { cover_rows(base, self.cap as usize) },
+                n: n as u64,
+                of: std::marker::PhantomData,
+            }),
+            range: d.range,
         })
     }
 }
 
+impl TransitExec for CpuTransit {
+    fn capacity(&self) -> u64 {
+        self.cap
+    }
+
+    fn rows(&self) -> TransitRows {
+        self.rows
+    }
+
+    fn sides(&self) -> usize {
+        1
+    }
+
+    fn run(&mut self, chunks: &[Chunk], win: &WindowSteps, work: ChunkWork<'_>) -> Result<RunTimes, KernelError> {
+        let mut times = RunTimes::default();
+        let up = self.rows.up_bytes();
+        while let Some(c) = (work.take)() {
+            let chunk = &chunks[c];
+            let t0 = Instant::now();
+            let n_acc = if win.carries() { chunk.ifaces.len() } else { 0 };
+            (work.pack)(c, self.stage(chunk.n() * up, n_acc)?)?;
+            let t1 = Instant::now();
+            self.launch(chunk, win)?;
+            let t2 = Instant::now();
+            (work.put)(c, self.finish()?)?;
+            times.fill += (t1 - t0).as_secs_f64();
+            times.compute += (t2 - t1).as_secs_f64();
+            times.back += t2.elapsed().as_secs_f64();
+        }
+        Ok(times)
+    }
+}
+
 // ==================== async load movement: begin (amr_pool.md 14.42, C-D69)
-/// Where the parts of the page-locked memory of a set of `cap` slots lie: the rows of a chunk
-/// (at 0, those of [`UP_ROWS`] on the way in and of [`DOWN_ROWS`] on the way out), its tables
-/// (neighbours, origins, interface patches, roles), the sums of its interface patches, the
-/// counter and the range record of its passes, and zeros that clear them.
+/// Where the parts of the page-locked memory of the way into a set of `cap` slots lie: the rows
+/// of a chunk ([`UP_ROWS`], at 0), its tables (neighbours, origins, interface patches, the
+/// patches whose covered cells come back, roles), the sums its first fine pass goes on from, and
+/// zeros that clear the counter and the range record.
 #[derive(Clone, Copy)]
-struct HostLayout {
+struct UpLayout {
     nbr: usize,
     origin: usize,
     ifaces: usize,
     acc: [usize; 2],
+    places: usize,
     role: usize,
-    counter: usize,
-    range: usize,
     zero: usize,
     bytes: usize,
 }
 
-impl HostLayout {
+/// The same of the way back: the rows ([`DOWN_ROWS`], at 0), the sums of the interface patches,
+/// the covered cells, the counter and the range record of the passes.
+#[derive(Clone, Copy)]
+struct DownLayout {
+    acc: [usize; 2],
+    covers: usize,
+    counter: usize,
+    range: usize,
+    bytes: usize,
+}
+
+impl UpLayout {
     fn new(cap: usize, rows: TransitRows) -> Self {
         let up8 = |x: usize| x.div_ceil(8) * 8;
-        let nbr = cap * rows.down_bytes();
+        let n_ifaces = iface_capacity(cap as u64) as usize;
+        let nbr = up8(cap * rows.up_bytes());
         let origin = nbr + cap * NBR * 8;
         let ifaces = origin + up8(cap * 12);
-        let n_ifaces = iface_capacity(cap as u64) as usize;
         let acc = ifaces + n_ifaces * std::mem::size_of::<MovedIface>();
         let eacc = acc + n_ifaces * ACC_BYTES[0];
-        let role = eacc + n_ifaces * ACC_BYTES[1];
-        let counter = role + up8(cap);
-        let range = counter + 8;
-        let zero = range + 8;
-        HostLayout {
+        let places = eacc + n_ifaces * ACC_BYTES[1];
+        let role = places + cap * std::mem::size_of::<CoverPlace>();
+        let zero = role + up8(cap);
+        UpLayout {
             nbr,
             origin,
             ifaces,
             acc: [acc, eacc],
+            places,
             role,
-            counter,
-            range,
             zero,
             bytes: zero + 16,
         }
     }
 }
 
-/// One set of a transit buffer on a CUDA device: fields of no tree with their tables, a
-/// stream of their own and page-locked host memory for the rows and tables of one chunk.
+impl DownLayout {
+    fn new(cap: usize, rows: TransitRows) -> Self {
+        let n_ifaces = iface_capacity(cap as u64) as usize;
+        let acc = (cap * rows.down_bytes()).div_ceil(8) * 8;
+        let eacc = acc + n_ifaces * ACC_BYTES[0];
+        let covers = eacc + n_ifaces * ACC_BYTES[1];
+        let counter = covers + cap * COVER_ALL;
+        let range = counter + 8;
+        DownLayout {
+            acc: [acc, eacc],
+            covers,
+            counter,
+            range,
+            bytes: range + 8,
+        }
+    }
+}
+
+/// Page-locked host memory for one chunk on its way into a set or back, with a mark in the
+/// stream of the set behind the last copy that uses it.
+struct HostPart {
+    device: i32,
+    host: *mut u8,
+    bytes: usize,
+    done: *mut c_void,
+}
+
+impl HostPart {
+    fn new(device: i32, bytes: usize) -> Result<Self, KernelError> {
+        let mut done = std::ptr::null_mut();
+        // SAFETY: valid out pointer.
+        check(unsafe { cffi::lbm_pool_gpu_event_new(device, &mut done) })?;
+        let mut host = std::ptr::null_mut();
+        // SAFETY: valid out pointer.
+        if let Err(e) = check(unsafe { cffi::lbm_pool_gpu_host_alloc(device, bytes as u64, &mut host) }) {
+            // SAFETY: the event made above.
+            let _ = unsafe { cffi::lbm_pool_gpu_event_free(device, done) };
+            return Err(e);
+        }
+        // SAFETY: the memory just made.
+        unsafe { std::ptr::write_bytes(host as *mut u8, 0, bytes) };
+        Ok(HostPart {
+            device,
+            host: host as *mut u8,
+            bytes,
+            done,
+        })
+    }
+
+    /// Waits for the copies before the last mark.
+    fn wait(&self) -> Result<(), KernelError> {
+        // SAFETY: the part's event.
+        check(unsafe { cffi::lbm_pool_gpu_event_sync(self.device, self.done) })
+    }
+
+    /// The mark behind what `set` has queued.
+    fn mark(&self, set: &GpuSet) -> Result<(), KernelError> {
+        // SAFETY: the part's event and the set's stream.
+        check(unsafe { cffi::lbm_pool_gpu_event_record(self.device, self.done, set.stream) })
+    }
+
+    /// `n` values at `at`.
+    ///
+    /// # Safety
+    /// No copy that is queued uses them, and no other reference to them lives.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn part<T: Copy>(&self, at: usize, n: usize) -> &mut [T] {
+        assert!(at + n * std::mem::size_of::<T>() <= self.bytes, "page-locked memory of {} bytes", self.bytes);
+        // SAFETY: the caller's; the layouts align every part to 8 bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.host.add(at) as *mut T, n) }
+    }
+}
+
+impl Drop for HostPart {
+    fn drop(&mut self) {
+        // SAFETY: made by the library on this device; the copies that use the memory are waited
+        // for first.
+        unsafe {
+            let _ = cffi::lbm_pool_gpu_event_sync(self.device, self.done);
+            let _ = cffi::lbm_pool_gpu_host_free(self.device, self.host as *mut c_void);
+            let _ = cffi::lbm_pool_gpu_event_free(self.device, self.done);
+        }
+    }
+}
+
+/// A macroscopic pass takes about an eighth of the time of a collision or a flux pass.
+const MACRO_PIECES: u64 = 8;
+
+/// One set of a transit buffer on a CUDA device: fields of no tree with their tables and a
+/// stream of their own.
 struct GpuSet {
     device: i32,
     f: GpuCompStepFields,
@@ -2183,14 +2746,93 @@ struct GpuSet {
     /// The interface patches of a chunk and their sums ([`ACC_BYTES`]).
     ifaces: DeviceBuf,
     acc: [DeviceBuf; 2],
+    /// The patches [`Chunk::covers`] and the covered cells above them ([`cover_rows`]).
+    places: DeviceBuf,
+    covers: DeviceBuf,
     stream: *mut c_void,
-    host: *mut u8,
-    /// The owned patches and the interface patches of a launch not finished yet.
-    pending: Option<(usize, usize)>,
+    /// Marks behind the last pieces queued on the stream ([`Pace`]).
+    marks: [*mut c_void; Pace::QUEUED],
+}
+
+/// The work a set queues for one chunk, held short: a piece is queued once the piece
+/// [`Pace::QUEUED`] before it is done. The device runs what is queued in the order it came in,
+/// whatever the stream, so the passes and copies of the device's own patches wait for a few
+/// pieces and not for whole chunks (`docs/spec/load_queue.md` Q-D18).
+struct Pace<'a> {
+    set: &'a GpuSet,
+    /// Bytes of copies in one piece.
+    most: usize,
+    at: usize,
+    /// Bytes of copies queued since the last mark.
+    bytes: usize,
+}
+
+impl<'a> Pace<'a> {
+    /// Pieces of one set that are queued at once: one runs, the next one waits for it.
+    const QUEUED: usize = 2;
+
+    fn new(set: &'a GpuSet, most: usize) -> Self {
+        Pace { set, most, at: 0, bytes: 0 }
+    }
+
+    /// The end of a piece: marks it, and waits until no more than `QUEUED - 1` are left.
+    fn piece(&mut self) -> Result<(), KernelError> {
+        let set = self.set;
+        // SAFETY: the set's event and stream.
+        check(unsafe { cffi::lbm_pool_gpu_event_record(set.device, set.marks[self.at], set.stream) })?;
+        self.at = (self.at + 1) % Self::QUEUED;
+        self.bytes = 0;
+        // SAFETY: as above.
+        check(unsafe { cffi::lbm_pool_gpu_event_sync(set.device, set.marks[self.at]) })
+    }
+
+    /// [`GpuSet::copy`] in pieces.
+    fn copy(&mut self, dev: *mut c_void, part: &HostPart, at: usize, bytes: usize, to_device: bool) -> Result<(), KernelError> {
+        let mut done = 0;
+        while done < bytes {
+            let n = (bytes - done).min(self.most - self.bytes);
+            // SAFETY: inside the device buffer, whose part of `bytes` bytes the caller names.
+            let dev = unsafe { (dev as *mut u8).add(done) } as *mut c_void;
+            self.set.copy(dev, part, at + done, n, to_device)?;
+            done += n;
+            self.bytes += n;
+            if self.bytes == self.most {
+                self.piece()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the launch of a chunk tells the other threads of the window and waits for.
+///
+/// The sets take turns with their passes, in the order of the chunks. A device runs the pieces
+/// of two streams in turn, so two sets that compute at the same time end at the same time, copy
+/// at the same time and never come apart again: nothing overlaps then but pieces of the same
+/// kind, and a chunk takes its copies and its passes one after the other. With turns one set's
+/// copies go on during the other set's passes (`docs/spec/load_queue.md` Q-D24).
+struct Signals<L, T, P, R> {
+    /// The copies in are queued.
+    loaded: L,
+    /// Waits for the passes of the chunk before: false when they will not come.
+    turn: T,
+    /// The passes are queued.
+    passed: P,
+    /// Waits for room for the results: false when there will be none.
+    room: R,
+}
+
+/// A chunk a [`GpuTransit`] has queued: its owned patches, its interface patches and the patches
+/// whose covered cells come back.
+#[derive(Clone, Copy)]
+struct Launched {
+    owned: usize,
+    ifaces: usize,
+    covers: usize,
 }
 
 impl GpuSet {
-    fn new(device: i32, capacity: u64, lay: &HostLayout, rows: TransitRows) -> Result<Self, KernelError> {
+    fn new(device: i32, capacity: u64, rows: TransitRows) -> Result<Self, KernelError> {
         let cap = capacity as usize;
         let mut f = GpuCompStepFields::new_aa(device, capacity)?;
         if rows.sa {
@@ -2202,40 +2844,40 @@ impl GpuSet {
         let words = |bytes: usize| DeviceBuf::filled(device, (n_ifaces * bytes / 8).max(1), 0u64);
         let ifaces = words(std::mem::size_of::<MovedIface>())?;
         let acc = [words(ACC_BYTES[0])?, words(ACC_BYTES[1])?];
+        let places = DeviceBuf::filled(device, (cap * std::mem::size_of::<CoverPlace>() / 8).max(1), 0u64)?;
+        let covers = DeviceBuf::filled(device, (cap * COVER_ALL / 8).max(1), 0u64)?;
         let mut stream = std::ptr::null_mut();
         // SAFETY: valid out pointer.
         check(unsafe { cffi::lbm_pool_gpu_stream_new(device, &mut stream) })?;
-        let mut host = std::ptr::null_mut();
-        // SAFETY: valid out pointer.
-        if let Err(e) = check(unsafe { cffi::lbm_pool_gpu_host_alloc(device, lay.bytes as u64, &mut host) }) {
-            // SAFETY: the stream made above.
-            let _ = unsafe { cffi::lbm_pool_gpu_stream_free(device, stream) };
-            return Err(e);
-        }
-        // SAFETY: the page-locked memory just made: the zeros that clear the counters
-        unsafe { std::ptr::write_bytes((host as *mut u8).add(lay.zero), 0, lay.bytes - lay.zero) };
-        Ok(GpuSet {
+        let mut set = GpuSet {
             device,
             f,
             nbr,
             origin,
             ifaces,
             acc,
+            places,
+            covers,
             stream,
-            host: host as *mut u8,
-            pending: None,
-        })
+            marks: [std::ptr::null_mut(); Pace::QUEUED],
+        };
+        for mark in &mut set.marks {
+            // SAFETY: valid out pointer; a set with fewer marks frees what it has.
+            check(unsafe { cffi::lbm_pool_gpu_event_new(device, mark) })?;
+        }
+        Ok(set)
     }
 
-    /// Queues a copy between the page-locked memory at `at` and device memory.
-    fn copy(&self, dev: *mut c_void, at: usize, bytes: usize, to_device: bool) -> Result<(), KernelError> {
+    /// Queues a copy between the page-locked memory `part` at `at` and device memory.
+    fn copy(&self, dev: *mut c_void, part: &HostPart, at: usize, bytes: usize, to_device: bool) -> Result<(), KernelError> {
         if bytes == 0 {
             return Ok(());
         }
-        // SAFETY: the host range lies in the page-locked memory of the set (the callers keep to
-        // its layout), the device range in a buffer of the set; the host memory is not written
-        // before the stream is waited for (`pending`).
-        let host = unsafe { self.host.add(at) } as *mut c_void;
+        assert!(at + bytes <= part.bytes, "page-locked memory of {} bytes", part.bytes);
+        // SAFETY: inside the part, as just checked; the device range lies in a buffer of the set
+        // (the callers keep to its capacity); the host memory is not used before its mark is
+        // waited for.
+        let host = unsafe { part.host.add(at) } as *mut c_void;
         let (dst, src) = if to_device { (dev, host as *const c_void) } else { (host, dev as *const c_void) };
         // SAFETY: as above.
         check(unsafe { cffi::lbm_pool_gpu_stream_copy(self.device, self.stream, dst, src, bytes as u64, to_device as i32) })
@@ -2264,23 +2906,33 @@ impl Drop for GpuSet {
         // SAFETY: made by the library on this device; the stream is waited for first.
         unsafe {
             let _ = cffi::lbm_pool_gpu_stream_sync(self.device, self.stream);
-            let _ = cffi::lbm_pool_gpu_host_free(self.device, self.host as *mut c_void);
+            for &mark in &self.marks {
+                let _ = cffi::lbm_pool_gpu_event_free(self.device, mark);
+            }
             let _ = cffi::lbm_pool_gpu_stream_free(self.device, self.stream);
         }
     }
 }
 
 /// A transit buffer on a CUDA device: [`GpuTransit::SETS`] sets of fields, each with a stream
-/// of its own and page-locked host memory (C-D69). Every copy (rows, tables, the counters of
-/// the passes) and every pass of a chunk is queued on its set's stream, so the device's own
-/// passes go on meanwhile, one set's copies overlap the other set's passes, and the buffer's
-/// thread waits once per chunk.
+/// of its own (C-D69), and page-locked host memory for the chunks on their way in
+/// ([`GpuTransit::UPS`]) and back ([`GpuTransit::DOWNS`]). Every copy (rows, tables, the counters
+/// of the passes) and every pass of a chunk is queued on its set's stream, so the device's own
+/// passes go on meanwhile and one set's copies overlap the other set's passes. One thread packs
+/// the chunks, one a set queues them piece by piece, another waits for them and puts their
+/// results back (`docs/spec/load_queue.md` Q-D16, Q-D18): chunk `j` takes the set, the memory in
+/// and the memory back of the numbers `j % SETS`, `j % UPS` and `j % DOWNS`.
 pub struct GpuTransit {
     device: i32,
     cap: u64,
     rows: TransitRows,
-    lay: HostLayout,
+    up: UpLayout,
+    down: DownLayout,
+    // (dropped in this order: the memory waits for the copies of the streams)
+    ups: Vec<HostPart>,
+    downs: Vec<HostPart>,
     sets: Vec<GpuSet>,
+    pieces: Pieces,
 }
 
 // SAFETY: the handle owns its device and host memory and its streams; every library call
@@ -2288,17 +2940,25 @@ pub struct GpuTransit {
 unsafe impl Send for GpuTransit {}
 
 impl GpuTransit {
-    /// Sets of fields: one runs a chunk while the buffer's thread empties and fills the other.
+    /// Sets of fields: one runs a chunk while the other is emptied and filled.
     pub const SETS: usize = 2;
+    /// Page-locked memory for chunks on their way in: one is packed while another is copied. As
+    /// many as sets, so that the memory of a chunk is the one its set's chunk before has used.
+    const UPS: usize = Self::SETS;
+    /// Page-locked memory for chunks on their way back: one is put into its places while the
+    /// sets copy theirs.
+    const DOWNS: usize = 3;
     /// Bytes of the interface patches and their sums per slot of one set
     /// ([`iface_capacity`]: one interface patch to two slots).
     const IFACE_BYTES: usize = (std::mem::size_of::<MovedIface>() + ACC_BYTES[0] + ACC_BYTES[1]) / 2;
+    /// Bytes of a patch whose covered cells come back, and of these cells.
+    const COVER_SLOT_BYTES: usize = std::mem::size_of::<CoverPlace>() + COVER_ALL;
 
     /// Device bytes of one slot of one set (fields and tables); with the Spalart-Allmaras
     /// model `nu~` and the wall distance too.
     pub fn set_device_bytes(rows: TransitRows) -> u64 {
         let sa = if rows.sa { CELLS * (8 + 4) } else { 0 };
-        (Q * CELLS * 8 + M_ROWS * CELLS * 8 + 3 * CELLS * 8 + CELLS * (8 + 8 + 4 + 1) + 2 + NBR * 8 + 12 + sa + Self::IFACE_BYTES) as u64
+        (Q * CELLS * 8 + M_ROWS * CELLS * 8 + 3 * CELLS * 8 + CELLS * (8 + 8 + 4 + 1) + 2 + NBR * 8 + 12 + sa + Self::IFACE_BYTES + Self::COVER_SLOT_BYTES) as u64
     }
 
     /// Device bytes of one slot of the buffer: every set.
@@ -2306,9 +2966,12 @@ impl GpuTransit {
         Self::SETS as u64 * Self::set_device_bytes(rows)
     }
 
-    /// Page-locked host bytes of one slot of the buffer: the rows and tables of every set.
+    /// Page-locked host bytes of one slot of the buffer: the rows and tables on their way in and
+    /// the results on their way back.
     pub fn host_bytes(rows: TransitRows) -> u64 {
-        Self::SETS as u64 * (rows.down_bytes() + NBR * 8 + 12 + 1 + Self::IFACE_BYTES) as u64
+        let up = rows.up_bytes() + NBR * 8 + 12 + 1 + Self::IFACE_BYTES + std::mem::size_of::<CoverPlace>();
+        let down = rows.down_bytes() + (ACC_BYTES[0] + ACC_BYTES[1]) / 2 + COVER_ALL;
+        (Self::UPS * up + Self::DOWNS * down) as u64
     }
 
     /// A buffer of [`GpuTransit::SETS`] sets of `capacity` slots on `device`.
@@ -2318,100 +2981,101 @@ impl GpuTransit {
 
     /// [`GpuTransit::new`] for the rows `rows`.
     pub fn new_rows(device: i32, capacity: u64, rows: TransitRows) -> Result<Self, KernelError> {
-        let lay = HostLayout::new(capacity as usize, rows);
-        let mut sets = Vec::with_capacity(Self::SETS);
-        for _ in 0..Self::SETS {
-            sets.push(GpuSet::new(device, capacity, &lay, rows)?);
-        }
+        let (up, down) = (UpLayout::new(capacity as usize, rows), DownLayout::new(capacity as usize, rows));
+        let parts = |n: usize, bytes: usize| (0..n).map(|_| HostPart::new(device, bytes)).collect::<Result<Vec<_>, _>>();
         Ok(GpuTransit {
             device,
             cap: capacity,
             rows,
-            lay,
-            sets,
+            up,
+            down,
+            ups: parts(Self::UPS, up.bytes)?,
+            downs: parts(Self::DOWNS, down.bytes)?,
+            sets: (0..Self::SETS).map(|_| GpuSet::new(device, capacity, rows)).collect::<Result<_, _>>()?,
+            pieces: Pieces::default(),
         })
     }
 
-    fn set(&mut self, at: usize, idle: bool, who: &str) -> Result<&mut GpuSet, KernelError> {
-        let n = self.sets.len();
-        let set = self.sets.get_mut(at).ok_or_else(|| KernelError::invalid(format!("{who}: set {at} of {n}")))?;
-        if idle && set.pending.is_some() {
-            return Err(KernelError::invalid(format!("{who}: set {at} still runs a chunk (finish it first)")));
-        }
-        Ok(set)
-    }
-}
-
-impl TransitExec for GpuTransit {
-    fn capacity(&self) -> u64 {
-        self.cap
-    }
-
-    fn depth(&self) -> usize {
-        self.sets.len()
-    }
-
-    fn rows(&self) -> TransitRows {
-        self.rows
-    }
-
-    fn stage(&mut self, at: usize, bytes: usize, n_acc: usize) -> Result<Staged<'_>, KernelError> {
-        let who = "GpuTransit::stage";
-        let (lay, most) = (self.lay, iface_capacity(self.cap) as usize);
-        let set = self.set(at, true, who)?;
-        if bytes > lay.nbr || n_acc > most {
-            return Err(KernelError::invalid(format!(
-                "{who}: {bytes} bytes and the sums of {n_acc} interface patches, {} and {most} page-locked",
-                lay.nbr
-            )));
-        }
-        // SAFETY: the rows and the sums of the set's page-locked memory, three parts that do not
-        // overlap (`HostLayout`); no copy of its stream is queued.
+    /// The tables of chunk `j` in its page-locked memory, and the room for its rows and for the
+    /// sums of its interface patches, once the copies of the chunk before it there are done.
+    ///
+    /// # Safety
+    /// One thread calls this, for one chunk after the other; the copies of chunk `j - UPS` are
+    /// queued (the `loaded` of its [`GpuTransit::launch`]), and what this returned is gone before
+    /// the launch of chunk `j`.
+    unsafe fn stage(&self, j: usize, chunk: &Chunk, win: &WindowSteps) -> Result<Staged<'_>, KernelError> {
+        let n = check_chunk(chunk, self.cap, "GpuTransit::stage")?;
+        let (lay, part) = (&self.up, &self.ups[j % Self::UPS]);
+        part.wait()?;
+        let (ni, nc) = (chunk.ifaces.len(), chunk.coarse.len());
+        let n_acc = if win.carries() { ni } else { 0 };
+        // SAFETY: the caller's: no copy is queued that uses the memory; the parts of the layout
+        // do not overlap. The slots of the coarse pass lie behind the interface patches of the
+        // fine one, in the room of as many more (`check_chunk`).
         unsafe {
+            part.part::<i64>(lay.nbr, n * NBR).copy_from_slice(&chunk.nbr);
+            part.part::<i32>(lay.origin, n * 3).copy_from_slice(&chunk.origin);
+            part.part::<u8>(lay.role, n).copy_from_slice(&chunk.roles);
+            part.part::<MovedIface>(lay.ifaces, ni).copy_from_slice(&chunk.ifaces);
+            part.part::<i64>(lay.ifaces + ni * std::mem::size_of::<MovedIface>(), nc).copy_from_slice(&chunk.coarse);
+            part.part::<CoverPlace>(lay.places, chunk.covers.len()).copy_from_slice(&chunk.covers);
             Ok(Staged {
-                rows: std::slice::from_raw_parts_mut(set.host, bytes),
-                acc: std::array::from_fn(|k| std::slice::from_raw_parts_mut(set.host.add(lay.acc[k]), n_acc * ACC_BYTES[k])),
+                rows: part.part(0, n * self.rows.up_bytes()),
+                acc: std::array::from_fn(|k| part.part(lay.acc[k], n_acc * ACC_BYTES[k])),
             })
         }
     }
 
-    fn launch(&mut self, at: usize, chunk: &Chunk, win: &WindowSteps) -> Result<(), KernelError> {
+    /// Queues chunk `j`, packed in the memory of its [`GpuTransit::stage`], piece by piece
+    /// ([`Pace`]): the copies in, the passes once the set has its turn, and the copies into its
+    /// memory for the way back once there is room, with the calls of [`Signals`] between them.
+    /// None when one of the calls that wait returns false.
+    ///
+    /// # Safety
+    /// One thread launches the chunks of a set, one after the other. The memory of the stage is
+    /// not touched before `loaded`, and the results of chunk `j - DOWNS` are no longer used when
+    /// `room` returns true.
+    unsafe fn launch(
+        &self,
+        j: usize,
+        chunk: &Chunk,
+        win: &WindowSteps,
+        at: Signals<impl FnOnce(), impl FnOnce() -> bool, impl FnOnce(), impl FnOnce() -> bool>,
+    ) -> Result<Option<Launched>, KernelError> {
         let who = "GpuTransit::launch";
         win.check(who)?;
         let n = check_chunk(chunk, self.cap, who)?;
-        let (lay, device, kind) = (self.lay, self.device, self.rows);
-        let set = self.set(at, true, who)?;
+        let (device, kind) = (self.device, self.rows);
+        let (set, part, lay) = (&self.sets[j % Self::SETS], &self.ups[j % Self::UPS], &self.up);
         let (ni, nc) = (chunk.ifaces.len(), chunk.coarse.len());
         let (iface_bytes, coarse_bytes) = (ni * std::mem::size_of::<MovedIface>(), nc * 8);
-        // the tables into the page-locked memory (no copy of the stream is queued): the slots of
-        // the coarse pass behind the interface patches of the fine one, in the room of as many
-        // more (`check_chunk`)
-        {
-            // SAFETY: the set's page-locked memory of `lay.bytes` bytes.
-            let host = unsafe { std::slice::from_raw_parts_mut(set.host, lay.bytes) };
-            host[lay.nbr..lay.nbr + n * NBR * 8].copy_from_slice(bytes_of(&chunk.nbr));
-            host[lay.origin..lay.origin + n * 12].copy_from_slice(bytes_of(&chunk.origin));
-            host[lay.role..lay.role + n].copy_from_slice(&chunk.roles);
-            let tables = &mut host[lay.ifaces..lay.ifaces + iface_bytes + coarse_bytes];
-            tables[..iface_bytes].copy_from_slice(bytes_of(&chunk.ifaces));
-            tables[iface_bytes..].copy_from_slice(bytes_of(&chunk.coarse));
-        }
+        let covers = win.restricts().map(|r| (r, chunk.covers.len()));
+        let mut q = Pace::new(set, self.pieces.bytes);
         // in: tables, cleared counters, rows, the sums the fine pass goes on from
-        set.copy(set.nbr.ptr(), lay.nbr, n * NBR * 8, true)?;
-        set.copy(set.origin.ptr(), lay.origin, n * 12, true)?;
-        set.copy(set.f.role.ptr(), lay.role, n, true)?;
-        set.copy(set.ifaces.ptr(), lay.ifaces, iface_bytes + coarse_bytes, true)?;
-        set.copy(set.f.counter.ptr(), lay.zero, 8, true)?;
-        set.copy(set.f.range.ptr(), lay.zero, 4, true)?;
+        q.copy(set.nbr.ptr(), part, lay.nbr, n * NBR * 8, true)?;
+        q.copy(set.origin.ptr(), part, lay.origin, n * 12, true)?;
+        q.copy(set.f.role.ptr(), part, lay.role, n, true)?;
+        q.copy(set.ifaces.ptr(), part, lay.ifaces, iface_bytes + coarse_bytes, true)?;
+        if let Some((_, nv)) = covers {
+            q.copy(set.places.ptr(), part, lay.places, nv * std::mem::size_of::<CoverPlace>(), true)?;
+        }
+        q.copy(set.f.counter.ptr(), part, lay.zero, 8, true)?;
+        q.copy(set.f.range.ptr(), part, lay.zero, 4, true)?;
         let bufs = set.row_bufs(kind)?;
         let o = offsets(kind, n);
         for (k, &rb) in kind.row_bytes().iter().enumerate().take(kind.up()) {
-            set.copy(bufs[k], o[k], n * rb, true)?;
+            q.copy(bufs[k], part, o[k], n * rb, true)?;
         }
         if win.carries() {
             for (k, &rb) in ACC_BYTES.iter().enumerate() {
-                set.copy(set.acc[k].ptr(), lay.acc[k], ni * rb, true)?;
+                q.copy(set.acc[k].ptr(), part, lay.acc[k], ni * rb, true)?;
             }
+        }
+        part.mark(set)?;
+        q.piece()?;
+        (at.loaded)();
+        if !(at.turn)() {
+            return Ok(None);
         }
         // the steps
         let mut raw = set.f.raw();
@@ -2422,9 +3086,21 @@ impl TransitExec for GpuTransit {
         for (parity, p) in win.each() {
             let parity = parity as i32;
             for w in &passes {
-                // SAFETY: device fields of `cap` slots with their own tables on this device; the
-                // pass is queued on the set's stream after the copies in.
-                check(unsafe { cffi::lbm_pool_gpu_comp_pass_range(device, set.stream, &raw, w.pass, w.arg, parity, w.begin, w.n, &p, counter) })?;
+                let most = match w.pass {
+                    cffi::LBM_POOL_COMP_COLLIDE | cffi::LBM_POOL_COMP_FLUX => self.pieces.slots,
+                    cffi::LBM_POOL_COMP_MACRO => MACRO_PIECES * self.pieces.slots,
+                    _ => u64::MAX,
+                };
+                let mut done = 0;
+                while done < w.n {
+                    let m = most.min(w.n - done);
+                    // SAFETY: device fields of `cap` slots with their own tables on this device;
+                    // the pass is queued on the set's stream after the copies in. A cell of a pass
+                    // reads nothing that another cell of it writes, so its slots may go apart.
+                    check(unsafe { cffi::lbm_pool_gpu_comp_pass_range(device, set.stream, &raw, w.pass, w.arg, parity, w.begin + done, m, &p, counter) })?;
+                    q.piece()?;
+                    done += m;
+                }
             }
             // SAFETY: as above, with the set's interface patches and their sums (no more than
             // `iface_capacity(cap)`: `check_chunk`).
@@ -2460,47 +3136,349 @@ impl TransitExec for GpuTransit {
                 counter,
             )
         })?;
+        // the covered cells above the moved patches, after the second step of the level
+        let mut nv = 0;
+        if let Some(((fine, coarse, n_child), n_covers)) = covers {
+            nv = n_covers;
+            // packed for the `nv` patches, so that one copy brings them back
+            // SAFETY: the set's device memory for `cap` patches, no fewer than `nv` (`check_chunk`).
+            let mut rows = unsafe { cover_rows(set.covers.ptr() as *mut u8, nv) };
+            if !kind.sa {
+                rows.nt = std::ptr::null_mut();
+            }
+            // SAFETY: as for the passes; the kernel writes the rows of the `nv` patches.
+            check(unsafe {
+                cffi::lbm_pool_gpu_comp_cover_make(
+                    device,
+                    set.stream,
+                    &raw,
+                    0,
+                    set.places.ptr() as *const CoverPlace,
+                    nv as u64,
+                    &fine,
+                    &coarse,
+                    n_child,
+                    &rows,
+                    counter,
+                )
+            })?;
+        }
+        (at.passed)();
+        q.piece()?;
+        if !(at.room)() {
+            return Ok(None);
+        }
+        let (part, lay) = (&self.downs[j % Self::DOWNS], &self.down);
+        q.copy(set.covers.ptr(), part, lay.covers, nv * COVER_ALL, false)?;
         // out: the owned patches' rows, the sums, the counters
         let no = chunk.n_owned;
         let o = offsets(kind, no);
         for (k, &rb) in kind.row_bytes().iter().enumerate() {
-            set.copy(bufs[k], o[k], no * rb, false)?;
+            q.copy(bufs[k], part, o[k], no * rb, false)?;
         }
         for (k, &rb) in ACC_BYTES.iter().enumerate() {
-            set.copy(set.acc[k].ptr(), lay.acc[k], (ni + nc) * rb, false)?;
+            q.copy(set.acc[k].ptr(), part, lay.acc[k], (ni + nc) * rb, false)?;
         }
-        set.copy(set.f.counter.ptr(), lay.counter, 8, false)?;
-        set.copy(set.f.range.ptr(), lay.range, 4, false)?;
-        set.pending = Some((no, ni + nc));
-        Ok(())
+        q.copy(set.f.counter.ptr(), part, lay.counter, 8, false)?;
+        q.copy(set.f.range.ptr(), part, lay.range, 4, false)?;
+        part.mark(set)?;
+        q.piece()?;
+        Ok(Some(Launched {
+            owned: no,
+            ifaces: ni + nc,
+            covers: nv,
+        }))
     }
 
-    fn finish(&mut self, at: usize) -> Result<ChunkOut<'_>, KernelError> {
+    /// The end of chunk `j` and its results.
+    ///
+    /// # Safety
+    /// Its launch returned `l`, and what this returns is gone before the launch of chunk
+    /// `j + DOWNS`.
+    unsafe fn finish(&self, j: usize, l: &Launched) -> Result<ChunkOut<'_>, KernelError> {
         let who = "GpuTransit::finish";
-        let (lay, kind) = (self.lay, self.rows);
-        let set = self.set(at, false, who)?;
-        let (no, ni) = set.pending.take().ok_or_else(|| KernelError::invalid(format!("{who}: set {at} runs no chunk")))?;
-        // SAFETY: the set's stream.
-        check(unsafe { cffi::lbm_pool_gpu_stream_sync(set.device, set.stream) })?;
-        // SAFETY: the set's page-locked memory; the copies into it are done.
-        let host = unsafe { std::slice::from_raw_parts(set.host as *const u8, lay.bytes) };
-        let count = u64::from_ne_bytes(host[lay.counter..lay.counter + 8].try_into().expect("8 bytes"));
-        if count >= 1 << 40 {
-            return Err(KernelError::invalid(format!("{who}: {} elements read or wrote outside the fields", count >> 40)));
+        let (part, lay) = (&self.downs[j % Self::DOWNS], &self.down);
+        part.wait()?;
+        // SAFETY: the copies into the memory are done, and the next ones are queued only after
+        // the caller has let go of it.
+        unsafe {
+            let count = part.part::<u64>(lay.counter, 1)[0];
+            if count >= 1 << 40 {
+                return Err(KernelError::invalid(format!("{who}: {} elements read or wrote outside the fields", count >> 40)));
+            }
+            Ok(ChunkOut {
+                rows: part.part(0, offsets(self.rows, l.owned)[self.rows.down()]),
+                acc: std::array::from_fn(|k| &*part.part(lay.acc[k], l.ifaces * ACC_BYTES[k])),
+                covers: (l.covers > 0).then(|| CoverRows {
+                    raw: cover_rows(part.host.add(lay.covers), l.covers),
+                    n: l.covers as u64,
+                    of: std::marker::PhantomData,
+                }),
+                range: part.part::<u32>(lay.range, 1)[0],
+            })
         }
-        let range = u32::from_ne_bytes(host[lay.range..lay.range + 4].try_into().expect("4 bytes"));
-        Ok(ChunkOut {
-            rows: &host[..offsets(kind, no)[kind.down()]],
-            acc: std::array::from_fn(|k| &host[lay.acc[k]..lay.acc[k] + ni * ACC_BYTES[k]]),
-            range,
-        })
+    }
+}
+
+/// A buffer the threads of one window use.
+#[derive(Clone, Copy)]
+struct Common<'a>(&'a GpuTransit);
+// SAFETY: the library may be called from every thread; one thread stages, one a set launches,
+// and one waits for chunks that are launched and reads their results ([`GpuTransit::run`]).
+unsafe impl Send for Common<'_> {}
+
+impl<'a> Common<'a> {
+    /// A method rather than the field, so that closures capture the `Send` wrapper.
+    fn get(self) -> &'a GpuTransit {
+        self.0
+    }
+}
+
+impl TransitExec for GpuTransit {
+    fn capacity(&self) -> u64 {
+        self.cap
+    }
+
+    fn rows(&self) -> TransitRows {
+        self.rows
+    }
+
+    fn sides(&self) -> usize {
+        2
+    }
+
+    fn set_pieces(&mut self, pieces: Pieces) {
+        self.pieces = Pieces {
+            slots: pieces.slots.max(1),
+            bytes: pieces.bytes.max(1),
+        };
+    }
+
+    fn run(&mut self, chunks: &[Chunk], win: &WindowSteps, work: ChunkWork<'_>) -> Result<RunTimes, KernelError> {
+        use std::sync::mpsc::channel;
+        let ChunkWork { take, pack, put } = work;
+        let this = Common(self);
+        // a thread that ends takes its ends of the channels with it, so the others end after it,
+        // each with the error that counts where one has failed
+        let (mut to_launch, mut loaded, mut launched, mut emptied) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        // the turns of the passes: a message to a set for each chunk whose passes may be queued
+        let (mut turns, mut turn_of): (Vec<_>, Vec<_>) = (0..Self::SETS).map(|_| channel::<()>()).unzip();
+        turns.rotate_left(1);
+        let (ours, queued, theirs) = std::thread::scope(|s| {
+            let mut queues = Vec::new();
+            for (set, (next, mine)) in turns.drain(..).zip(turn_of.drain(..)).enumerate() {
+                let (packed, packed_of) = channel::<usize>();
+                let (in_place, in_place_of) = channel::<()>();
+                let (sent, sent_of) = channel::<(usize, Launched)>();
+                let (room, room_of) = channel::<()>();
+                to_launch.push(packed);
+                loaded.push(in_place_of);
+                launched.push(sent_of);
+                emptied.push(room);
+                queues.push(s.spawn(move || -> Result<(), KernelError> {
+                    let this = this.get();
+                    // (chunk `j` of this buffer is chunk `c` of the window)
+                    for j in (set..).step_by(Self::SETS) {
+                        let Ok(c) = packed_of.recv() else { break };
+                        let chunk = &chunks[c];
+                        // (chunks whose memory has had no results yet have none to wait for)
+                        let room = || j < Self::DOWNS || room_of.recv().is_ok();
+                        let loaded = || {
+                            // (nobody waits for the last ones)
+                            let _ = in_place.send(());
+                        };
+                        // (the first chunk has none before it)
+                        let turn = || j == 0 || mine.recv().is_ok();
+                        let passed = || {
+                            // (nobody waits after the last chunk)
+                            let _ = next.send(());
+                        };
+                        // SAFETY: this thread alone launches the set's chunks; the packing thread
+                        // is done with the stage and takes it again after the first message; as
+                        // many messages of room have come as chunks `DOWNS` before are put back.
+                        let l = unsafe { this.launch(j, chunk, win, Signals { loaded, turn, passed, room })? };
+                        if l.is_none_or(|l| sent.send((c, l)).is_err()) {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            let putter = s.spawn(move || -> Result<[f64; 2], KernelError> {
+                let (this, mut t) = (this.get(), [0.0; 2]);
+                for j in 0.. {
+                    let t0 = Instant::now();
+                    let Ok((c, l)) = launched[j % Self::SETS].recv() else { break };
+                    // SAFETY: launched, and its memory is launched into again only after the
+                    // message below.
+                    let out = unsafe { this.finish(j, &l)? };
+                    let t1 = Instant::now();
+                    put(c, out)?;
+                    t[0] += (t1 - t0).as_secs_f64();
+                    t[1] += t1.elapsed().as_secs_f64();
+                    // (nobody takes the last ones)
+                    let _ = emptied[(j + Self::DOWNS) % Self::SETS].send(());
+                }
+                Ok(t)
+            });
+            let mut packer = move || -> Result<[f64; 2], KernelError> {
+                let (this, mut t) = (this.get(), [0.0; 2]);
+                for j in 0.. {
+                    let t0 = Instant::now();
+                    if j >= Self::UPS && loaded[j % Self::SETS].recv().is_err() {
+                        break;
+                    }
+                    // (as late as it can be, so that the chunks go to who has room)
+                    let Some(c) = take() else { break };
+                    let t1 = Instant::now();
+                    // SAFETY: this thread alone stages, one chunk after the other, and the copies
+                    // of chunk `j - UPS` are queued: the message of its set.
+                    pack(c, unsafe { this.stage(j, &chunks[c], win)? })?;
+                    t[0] += t1.elapsed().as_secs_f64();
+                    t[1] += (t1 - t0).as_secs_f64();
+                    if to_launch[j % Self::SETS].send(c).is_err() {
+                        break;
+                    }
+                }
+                Ok(t)
+            };
+            let ours = packer();
+            // its ends of the channels go with it: the other threads end after the last chunk
+            drop(packer);
+            let queued: Result<(), KernelError> = queues
+                .into_iter()
+                .try_for_each(|q| q.join().unwrap_or_else(|_| Err(KernelError::invalid("GpuTransit::run: a thread that queues the chunks panicked"))));
+            (ours, queued, putter.join())
+        });
+        let theirs = theirs.unwrap_or_else(|_| Err(KernelError::invalid("GpuTransit::run: the thread that puts the results back panicked")));
+        match (ours, queued, theirs) {
+            (Ok([fill, load]), Ok(()), Ok([compute, back])) => Ok(RunTimes { fill, load, compute, back }),
+            (ours, queued, theirs) => {
+                // nothing of this window is queued any more when the error is returned
+                for set in &self.sets {
+                    // SAFETY: the set's stream.
+                    let _ = unsafe { cffi::lbm_pool_gpu_stream_sync(set.device, set.stream) };
+                }
+                Err(theirs.err().or(queued.err()).or(ours.err()).expect("one of them failed"))
+            }
+        }
     }
 }
 // ==================== async load movement: end
 
 // ==================== one window
 
-/// What the home's thread hands the buffer's thread at the start of a window.
+/// The chunks of a window in one queue: every buffer takes the next one when it has room for it
+/// (`docs/spec/load_queue.md` Q-D26). Where a patch is computed changes none of its bits, so the
+/// answer does not depend on which buffer was faster.
+pub(crate) struct ChunkQueue {
+    n: usize,
+    state: std::sync::Mutex<QueueState>,
+    moved_on: std::sync::Condvar,
+}
+
+struct QueueState {
+    /// The next chunk: no buffer has taken it yet.
+    next: usize,
+    /// Chunks from the first on whose ghosts are filled (Q-D22).
+    filled: usize,
+    /// Chunks whose rows have been read, and those whose results are home, as they came.
+    packed: usize,
+    put: Vec<usize>,
+    /// A taker ended before the window did.
+    stopped: bool,
+}
+
+impl ChunkQueue {
+    /// The chunks of `plan`; `filled`: the ghosts they load are there already.
+    pub(crate) fn new(plan: &TransitPlan, filled: bool) -> Self {
+        let n = plan.chunks.len();
+        ChunkQueue {
+            n,
+            state: std::sync::Mutex::new(QueueState {
+                next: 0,
+                filled: if filled { n } else { 0 },
+                packed: 0,
+                put: Vec::with_capacity(n),
+                stopped: false,
+            }),
+            moved_on: std::sync::Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn change(&self, f: impl FnOnce(&mut QueueState)) {
+        f(&mut self.state());
+        self.moved_on.notify_all();
+    }
+
+    /// The next chunk, once the ghosts it loads are filled.
+    fn take(&self) -> Option<usize> {
+        let mut s = self.state();
+        if s.stopped || s.next >= self.n {
+            return None;
+        }
+        let c = s.next;
+        s.next += 1;
+        while s.filled <= c && !s.stopped {
+            s = self.moved_on.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        (!s.stopped).then_some(c)
+    }
+
+    /// The ghosts of the next chunk are filled.
+    pub(crate) fn fill(&self) {
+        self.change(|s| s.filled += 1);
+    }
+
+    /// A taker ends before the window does, or the window is over: nobody waits any more.
+    pub(crate) fn stop(&self) {
+        self.change(|s| s.stopped = true);
+    }
+
+    fn stopped(&self) -> bool {
+        self.state().stopped
+    }
+
+    /// Once every chunk has been read: the chunks whose results have come home after the first
+    /// `seen` ones, at least one. Empty when there are no more, or a taker stopped.
+    pub(crate) fn arrivals(&self, seen: usize) -> Vec<usize> {
+        let mut s = self.state();
+        loop {
+            if s.stopped || seen >= self.n {
+                return Vec::new();
+            }
+            if s.packed == self.n && s.put.len() > seen {
+                return s.put[seen..].to_vec();
+            }
+            s = self.moved_on.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Stops the queue of a window when its holder goes before it has let go of it.
+pub(crate) struct Holder(pub std::sync::Arc<WindowJob>);
+
+impl Holder {
+    /// The holder has done its part.
+    pub(crate) fn done(self) {
+        // (the job without the stop)
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: read once; `this` is never dropped.
+        drop(unsafe { std::ptr::read(&this.0) });
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        self.0.queue.stop();
+    }
+}
+
+/// What those who compute the chunks of a window work with.
 pub(crate) struct WindowJob {
     /// The home's rows of [`DOWN_ROWS`].
     pub access: RowsAccess,
@@ -2509,9 +3487,67 @@ pub(crate) struct WindowJob {
     /// ([`CompStepExec::comp_iface_access`]); None for a plan without interface patches there.
     pub fine: Option<RowsAccess>,
     pub coarse: Option<RowsAccess>,
+    /// The home's covered patches of the level above, which take what the buffer restricts; None
+    /// for a window without a restriction.
+    pub covers: Option<CoverAccess>,
     /// The steps of the window.
     pub win: WindowSteps,
+    pub queue: ChunkQueue,
 }
+
+/// The fields of a home in host memory for the rows of [`CoverRows`]: the buffer's thread writes
+/// covered cells of the level above, which no pass reads or writes before that level's restriction
+/// (`docs/spec/load_queue.md` Q-D13).
+pub struct CoverAccess {
+    f: cffi::LbmPoolCompFields,
+    /// The parity and the parameters of the level above.
+    parity: u8,
+    prm: CompParams,
+}
+
+// SAFETY: pointers into the home's fields, which outlive the window; the thread that gets the
+// access is the only one that uses the cells it writes (see above).
+unsafe impl Send for CoverAccess {}
+// SAFETY: as above: a window's thread that packs does not use it.
+unsafe impl Sync for CoverAccess {}
+
+impl CoverAccess {
+    /// The fields `f` of the home with the level above the window at `parity`.
+    pub(crate) fn new(f: cffi::LbmPoolCompFields, parity: u8, prm: CompParams) -> Self {
+        CoverAccess { f, parity, prm }
+    }
+
+    /// The covered cells above the patches `places`; returns the range record of the writes.
+    ///
+    /// # Safety
+    /// The fields are alive and keep their size, the places are of their patch list, and no other
+    /// thread uses the covered cells meanwhile.
+    unsafe fn put(&self, places: &[CoverPlace], rows: &CoverRows<'_>, split: Split) -> Result<u32, KernelError> {
+        let who = "CoverAccess::put";
+        if rows.n != places.len() as u64 {
+            return Err(KernelError::invalid(format!("{who}: rows of {} patches for {}", rows.n, places.len())));
+        }
+        let (view, from, parity) = (PassView(self.f, self.prm), CoverView(rows.raw), self.parity as i32);
+        let bits = run(rows.n, split, |_, b, e| {
+            let (mut v, from) = (view, from);
+            let mut range = 0u32;
+            v.0.range = &mut range;
+            // SAFETY: the caller's; every octant of a covered patch is listed once, so the ranges
+            // write different cells.
+            check(unsafe { cffi::lbm_pool_cpu_comp_cover_put(&v.0, parity, places.as_ptr(), b, e, &v.1, &from.0) })?;
+            Ok(range)
+        })?;
+        Ok(bits.into_iter().fold(0, |a, b| a | b))
+    }
+}
+
+/// Rows the ranges of one pass share (raw pointers inside).
+#[derive(Clone, Copy)]
+struct CoverView(cffi::LbmPoolCoverRows);
+// SAFETY: each range reads or writes the rows of its own patches, and the pass ends before they
+// are used otherwise.
+unsafe impl Send for CoverView {}
+unsafe impl Sync for CoverView {}
 
 /// The rows [`UP_ROWS`] of the plan's snapshot slots into the places that keep them (the
 /// home's thread, before the passes of the window).
@@ -2526,45 +3562,56 @@ pub(crate) unsafe fn snapshot(access: &RowsAccess, plan: &TransitPlan, threads: 
     Ok(())
 }
 
-/// The held results from the places where they waited into their patches' slots (the home's
-/// thread, after the passes of the window).
+/// The held results of `chunks` from the places where they waited into their patches' slots (the
+/// home's thread, after the passes of the window, once every chunk has read its rows).
 ///
 /// # Safety
-/// As [`snapshot`].
-pub(crate) unsafe fn commit(access: &RowsAccess, plan: &TransitPlan, threads: usize) -> Result<(), KernelError> {
-    for k in 0..plan.rows.down() {
-        // SAFETY: the caller's.
-        unsafe { access.copy(k, &plan.held_at, &plan.held, row_split(threads))? };
+/// As [`snapshot`]; the results of `chunks` are home.
+pub(crate) unsafe fn commit(access: &RowsAccess, plan: &TransitPlan, chunks: &mut [usize], threads: usize) -> Result<(), KernelError> {
+    chunks.sort_unstable();
+    // chunks that follow one another go together
+    for run in chunks.chunk_by(|a, b| a + 1 == *b) {
+        let begin = if run[0] == 0 { 0 } else { plan.held_ends[run[0] - 1] };
+        let held = begin..plan.held_ends[run[run.len() - 1]];
+        if held.is_empty() {
+            continue;
+        }
+        for k in 0..plan.rows.down() {
+            // SAFETY: the caller's.
+            unsafe { access.copy(k, &plan.held_at[held.clone()], &plan.held[held.clone()], row_split(threads))? };
+        }
     }
     Ok(())
 }
 
-/// One window of the buffer's thread: every chunk loaded (its rows from the home's slots, or
+/// A buffer's part of a window: every chunk it takes loaded (its rows from the home's slots, or
 /// from the free slots that keep them where the home's passes change them), stepped and
 /// unloaded; the results go straight back into the patches' slots, or into free slots where
 /// the home or a later chunk still needs the old rows. The sums of a chunk's interface patches
 /// go into the home's accumulators, whose passes leave these patches out. Returns the range
 /// record of the passes.
 ///
-/// The chunks go through the buffer's sets in turn (C-D69): chunk `i` runs in set `i % depth`,
-/// and while it runs this thread puts back the rows of the chunk before it and packs those of
-/// the chunk `depth` after that one. The rows a chunk reads are never those an earlier chunk
-/// writes (a patch that a later chunk takes into its ring keeps its result in a free slot to
-/// the end of the window, [`TransitPlan::held`]), and every chunk is packed before any later
-/// chunk puts its rows back, as in the order of one set: the bits are those of one chunk after
-/// the other.
+/// The buffer may hold several chunks at once and pack a later one while the results of an
+/// earlier one are put back (C-D69, `docs/spec/load_queue.md` Q-D16). The rows a chunk reads are
+/// never those an earlier chunk writes (a patch that a later chunk takes into its ring keeps its
+/// result in a free slot to the end of the window, [`TransitPlan::held`]), and every chunk is
+/// packed before any later chunk puts its rows back: the bits are those of one chunk after the
+/// other. With several buffers ([`TransitPlan::any_order`]) a chunk keeps every row another one
+/// loads in a free slot, so it may run before the ones in front of it.
 ///
 /// # Safety
 /// The home's thread runs only the passes of the window meanwhile, with the plan's window
 /// roles: it does not touch the slots [`TransitPlan::away`] and [`TransitPlan::ghosts`], a free
 /// slot, the accumulators of the fine passes of [`TransitPlan::ifaces`] or those of the coarse
 /// passes of [`TransitPlan::coarse`], and of the other slots this thread reads only the kept
-/// rows. The fields of the access are alive and keep their
+/// rows. It still fills the ghosts of a chunk until it has told the queue
+/// ([`ChunkQueue::fill`]). After its passes it may restrict the patches that stay
+/// ([`TransitPlan::restricts_open`]). The fields of the access are alive and keep their
 /// size, and their free slots are those of the plan (no derive since).
 pub(crate) unsafe fn window_work(
     exec: &mut dyn TransitExec,
     plan: &TransitPlan,
-    job: &mut WindowJob,
+    job: &WindowJob,
     threads: usize,
     times: &mut TransitTimes,
 ) -> Result<u32, KernelError> {
@@ -2584,6 +3631,9 @@ pub(crate) unsafe fn window_work(
             plan.coarse.len()
         )));
     }
+    if !plan.covers.is_empty() && (job.win.above.is_none() || job.covers.is_none()) {
+        return Err(KernelError::invalid(format!("{who}: no covered patches for {} octants", plan.covers.len())));
+    }
     if job.win.n != plan.steps {
         return Err(KernelError::invalid(format!("{who}: a window of {} steps for a plan of {}", job.win.n, plan.steps)));
     }
@@ -2598,80 +3648,81 @@ pub(crate) unsafe fn window_work(
             )));
         }
     }
-    let split = row_split(threads);
-    let depth = exec.depth().max(1);
-    let chunks = &plan.chunks;
+    // (two threads of the buffer share the threads of the copies)
+    let split = row_split(threads / exec.sides().max(1));
+    let (access, win, queue) = (&job.access, &job.win, &job.queue);
+    let (fine, coarse, covers) = (&job.fine, &job.coarse, &job.covers);
     let mut range = 0u32;
-    times.windows += 1;
-    for (i, chunk) in chunks.iter().enumerate().take(depth) {
-        // SAFETY: the caller's.
-        unsafe { start_chunk(exec, i % depth, chunk, job, split, times)? };
-    }
-    for (i, chunk) in chunks.iter().enumerate() {
-        let at = i % depth;
-        let no = chunk.n_owned;
-        let t0 = Instant::now();
-        let out = exec.finish(at)?;
+    let (mut moved, mut bytes_down) = (0u64, 0u64);
+    let mut first = None;
+    let mut loaded = 0u64;
+    let t0 = Instant::now();
+    let mut take = || queue.take();
+    let mut pack = |c: usize, stage: Staged<'_>| -> Result<(), KernelError> {
+        let chunk = &plan.chunks[c];
+        loaded += chunk.n() as u64;
+        // SAFETY: the caller's: rows of slots the home's passes skip, or kept rows; no chunk
+        // before this one writes them.
+        unsafe { access.gather_packed(kind.up(), &chunk.src, stage.rows, split)? };
+        if let Some(acc) = fine.as_ref().filter(|_| win.carries() && !chunk.ifaces.is_empty()) {
+            for (k, rows) in stage.acc.into_iter().enumerate() {
+                // SAFETY: the caller's: the sums the window before this one gave back.
+                unsafe { acc.gather(k, &chunk.acc_rows, rows, split)? };
+            }
+        }
+        queue.change(|s| s.packed += 1);
+        Ok(())
+    };
+    let mut put = |c: usize, out: ChunkOut<'_>| -> Result<(), KernelError> {
+        let chunk = &plan.chunks[c];
         range |= out.range;
-        let t1 = Instant::now();
         // SAFETY: the caller's: slots that are away and that no later chunk reads, or free
         // slots.
-        unsafe { job.access.scatter_packed(kind.down(), &chunk.dst, out.rows, split)? };
+        unsafe { access.scatter_packed(kind.down(), &chunk.dst, out.rows, split)? };
         for (k, rows) in out.acc.iter().enumerate() {
-            let (fine, coarse) = rows.split_at(chunk.ifaces.len() * ACC_BYTES[k]);
-            for (acc, at, rows) in [(&job.fine, &chunk.acc_rows, fine), (&job.coarse, &chunk.coarse_rows, coarse)] {
+            let (of_fine, of_coarse) = rows.split_at(chunk.ifaces.len() * ACC_BYTES[k]);
+            for (acc, at, rows) in [(fine, &chunk.acc_rows, of_fine), (coarse, &chunk.coarse_rows, of_coarse)] {
                 if let Some(acc) = acc.as_ref().filter(|_| !at.is_empty()) {
                     // SAFETY: the caller's: rows of interface patches of this chunk alone.
                     unsafe { acc.scatter(k, at, rows, split)? };
                 }
             }
         }
-        let t2 = Instant::now();
-        times.moved += chunk.n_moved as u64;
-        times.bytes_down += (no * kind.down_bytes() + (chunk.ifaces.len() + chunk.coarse.len()) * (ACC_BYTES[0] + ACC_BYTES[1])) as u64;
-        times.compute += (t1 - t0).as_secs_f64();
-        times.back += (t2 - t1).as_secs_f64();
-        if let Some(next) = chunks.get(i + depth) {
-            // SAFETY: the caller's.
-            unsafe { start_chunk(exec, at, next, job, split, times)? };
+        let mut n_covers = 0;
+        if let (Some(rows), Some(to)) = (&out.covers, covers) {
+            // SAFETY: the caller's: covered cells of the level above, which nothing uses before
+            // that level's restriction, and that restriction has other cells.
+            range |= unsafe { to.put(&chunk.covers, rows, split)? };
+            n_covers = chunk.covers.len();
         }
+        moved += chunk.n_moved as u64;
+        first.get_or_insert_with(|| (t0.elapsed().as_secs_f64(), moved));
+        bytes_down += (out.rows.len() + (chunk.ifaces.len() + chunk.coarse.len()) * (ACC_BYTES[0] + ACC_BYTES[1]) + n_covers * COVER_ALL) as u64;
+        queue.change(|s| s.put.push(c));
+        Ok(())
+    };
+    let work = ChunkWork {
+        take: &mut take,
+        pack: &mut pack,
+        put: &mut put,
+    };
+    let t = exec.run(&plan.chunks, win, work)?;
+    if queue.stopped() {
+        return Err(KernelError::invalid(format!("{who}: the window ended early {}", crate::comp_devices::PEER_STOPPED)));
+    }
+    times.windows += 1;
+    times.moved += moved;
+    times.loaded += loaded;
+    times.bytes_up += loaded * kind.up_bytes() as u64;
+    times.bytes_down += bytes_down;
+    times.fill += t.fill;
+    times.load += t.load;
+    times.compute += t.compute;
+    times.back += t.back;
+    times.wall += t0.elapsed().as_secs_f64();
+    if let Some((s, n)) = first {
+        times.first += s;
+        times.first_moved += n;
     }
     Ok(range)
-}
-
-/// The rows of `chunk` packed into set `at` of the buffer and the chunk launched there.
-///
-/// # Safety
-/// As [`window_work`].
-unsafe fn start_chunk(
-    exec: &mut dyn TransitExec,
-    at: usize,
-    chunk: &Chunk,
-    job: &WindowJob,
-    split: Split,
-    times: &mut TransitTimes,
-) -> Result<(), KernelError> {
-    let n = chunk.n();
-    let kind = exec.rows();
-    let t0 = Instant::now();
-    {
-        let n_acc = if job.win.carries() { chunk.ifaces.len() } else { 0 };
-        let stage = exec.stage(at, n * kind.up_bytes(), n_acc)?;
-        // SAFETY: the caller's: rows of slots the home's passes skip, or kept rows.
-        unsafe { job.access.gather_packed(kind.up(), &chunk.src, stage.rows, split)? };
-        if let Some(acc) = job.fine.as_ref().filter(|_| n_acc > 0) {
-            for (k, rows) in stage.acc.into_iter().enumerate() {
-                // SAFETY: the caller's: the sums the window before this one gave back.
-                unsafe { acc.gather(k, &chunk.acc_rows, rows, split)? };
-            }
-        }
-    }
-    let t1 = Instant::now();
-    exec.launch(at, chunk, &job.win)?;
-    let t2 = Instant::now();
-    times.loaded += n as u64;
-    times.bytes_up += (n * kind.up_bytes()) as u64;
-    times.fill += (t1 - t0).as_secs_f64();
-    times.load += (t2 - t1).as_secs_f64();
-    Ok(())
 }

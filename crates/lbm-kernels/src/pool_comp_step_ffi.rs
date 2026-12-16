@@ -64,6 +64,29 @@ pub struct LbmPoolMovedIface {
     pub face_covered: [u64; 6],
 }
 
+/// `lbm_pool_cover_place`: one real patch of a transit buffer (`from`) and the octant of the
+/// covered patch above it (`to`, a slot of the home) that its steps end in
+/// (`docs/spec/load_queue.md` Q-D13).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LbmPoolCoverPlace {
+    pub from: i64,
+    pub to: i64,
+    pub octant: i64,
+}
+
+/// `lbm_pool_cover_rows`: what the restriction writes for the eight covered cells above each of
+/// these patches.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LbmPoolCoverRows {
+    pub f: *mut c_void,
+    pub e: *mut i64,
+    pub a: *mut f64,
+    pub r: *mut u32,
+    pub nt: *mut f64,
+}
+
 unsafe extern "C" {
     pub fn lbm_pool_cpu_comp_pass(
         f: *const LbmPoolCompFields,
@@ -125,6 +148,26 @@ unsafe extern "C" {
         acc: *mut f64,
         eacc: *mut i64,
         params: *const CompParams,
+    ) -> i32;
+    pub fn lbm_pool_cpu_comp_cover_make(
+        f: *const LbmPoolCompFields,
+        fine_parity: i32,
+        places: *const LbmPoolCoverPlace,
+        begin: u64,
+        end: u64,
+        fine: *const CompParams,
+        coarse: *const CompParams,
+        n_child: u32,
+        rows: *const LbmPoolCoverRows,
+    ) -> i32;
+    pub fn lbm_pool_cpu_comp_cover_put(
+        f: *const LbmPoolCompFields,
+        coarse_parity: i32,
+        places: *const LbmPoolCoverPlace,
+        begin: u64,
+        end: u64,
+        params: *const CompParams,
+        rows: *const LbmPoolCoverRows,
     ) -> i32;
     pub fn lbm_pool_cpu_comp_moved_coarse(
         f: *const LbmPoolCompFields,
@@ -256,6 +299,10 @@ unsafe extern "C" {
     pub fn lbm_pool_gpu_stream_new(device: i32, out_stream: *mut *mut c_void) -> i32;
     pub fn lbm_pool_gpu_stream_free(device: i32, stream: *mut c_void) -> i32;
     pub fn lbm_pool_gpu_stream_sync(device: i32, stream: *mut c_void) -> i32;
+    pub fn lbm_pool_gpu_event_new(device: i32, out_event: *mut *mut c_void) -> i32;
+    pub fn lbm_pool_gpu_event_free(device: i32, event: *mut c_void) -> i32;
+    pub fn lbm_pool_gpu_event_record(device: i32, event: *mut c_void, stream: *mut c_void) -> i32;
+    pub fn lbm_pool_gpu_event_sync(device: i32, event: *mut c_void) -> i32;
     pub fn lbm_pool_gpu_host_alloc(device: i32, bytes: u64, out_ptr: *mut *mut c_void) -> i32;
     pub fn lbm_pool_gpu_host_free(device: i32, ptr: *mut c_void) -> i32;
     pub fn lbm_pool_gpu_stream_copy(
@@ -289,6 +336,19 @@ unsafe extern "C" {
         acc: *mut f64,
         eacc: *mut i64,
         params: *const CompParams,
+        counter: *mut u64,
+    ) -> i32;
+    pub fn lbm_pool_gpu_comp_cover_make(
+        device: i32,
+        stream: *mut c_void,
+        f: *const LbmPoolCompFields,
+        fine_parity: i32,
+        places: *const LbmPoolCoverPlace,
+        n: u64,
+        fine: *const CompParams,
+        coarse: *const CompParams,
+        n_child: u32,
+        rows: *const LbmPoolCoverRows,
         counter: *mut u64,
     ) -> i32;
     pub fn lbm_pool_gpu_comp_moved_coarse(

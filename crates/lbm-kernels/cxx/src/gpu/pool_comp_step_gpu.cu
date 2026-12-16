@@ -38,9 +38,11 @@ __device__ __forceinline__ uint32_t block_sum(uint32_t* sh, uint32_t v) {
     return r;
 }
 
-template <int L, class S>
+// One kernel per pass P (LBM_POOL_COMP_*): in one kernel for all of them every pass would hold the
+// registers of the collision (docs/spec/load_queue.md Q-D15).
+template <int L, int P, class S>
 __global__ void pass_kernel(lbm_pool_comp_fields f, lbm::comp::View v, S st, lbm_comp_params prm,
-                            lbm_comp_params no_entropy, int pass, int arg, int parity,
+                            lbm_comp_params no_entropy, int arg, int parity,
                             const uint64_t* slots, uint64_t begin, uint64_t n,
                             uint64_t* counter) {
     const unsigned c = threadIdx.x;
@@ -51,7 +53,40 @@ __global__ void pass_kernel(lbm_pool_comp_fields f, lbm::comp::View v, S st, lbm
             if (c == 0) add(counter, kBad);
             continue;
         }
-        lbm::pool::comp_pass_at<L>(f, v, st, prm, no_entropy, pass, arg, parity, (size_t)s, c);
+        lbm::pool::comp_pass_at<L>(f, v, st, prm, no_entropy, P, arg, parity, (size_t)s, c);
+    }
+}
+
+// The collision pass: the viscosity of the cells of the patch and beside it once, in the
+// shared memory of the block (docs/spec/load_queue.md Q-D20).
+template <int L, class S>
+__global__ void collide_kernel(lbm_pool_comp_fields f, lbm::comp::View v, S st,
+                               lbm_comp_params prm, lbm_comp_params no_entropy, int arg,
+                               int parity, const uint64_t* slots, uint64_t begin, uint64_t n,
+                               uint64_t* counter) {
+    using lbm::comp::NuOfPatch;
+    __shared__ double nu[NuOfPatch::CELLS];
+    const unsigned c = threadIdx.x;
+    for (uint64_t e = blockIdx.x; e < n; e += gridDim.x) {
+        const uint64_t s = slots ? slots[begin + e] : begin + e;
+        if (s >= f.n_slots) {
+            if (c == 0) add(counter, kBad);
+            continue;
+        }
+        if (f.slot_role[s] == LBM_POOL_SLOT_AWAY) continue;
+        nu[c] = NuOfPatch::of(v, prm, lbm::comp::CellRef{(lbm::patch_t)s, c});
+        for (int k = (int)c; k < NuOfPatch::SHELL; k += (int)lbm::PATCH_CELLS) {
+            int axis, dir;
+            const uint32_t at = NuOfPatch::under(k, axis, dir);
+            const lbm::comp::CellRef r =
+                lbm::comp::along(v, lbm::comp::CellRef{(lbm::patch_t)s, at}, axis, dir);
+            // a cell that reads it has the patch
+            if ((uint64_t)r.p < f.n_slots) nu[lbm::PATCH_CELLS + k] = NuOfPatch::of(v, prm, r);
+        }
+        __syncthreads();
+        lbm::pool::comp_pass_at<L>(f, v, st, prm, no_entropy, LBM_POOL_COMP_COLLIDE, arg, parity,
+                                   (size_t)s, c, NuOfPatch{nu});
+        __syncthreads();
     }
 }
 
@@ -150,6 +185,27 @@ __global__ void moved_coarse_kernel(lbm_pool_comp_fields f, S st, int cpar, bool
     }
 }
 
+// Eight threads a patch (COVER_CELLS), one block for eight patches.
+template <class S>
+__global__ void cover_make_kernel(lbm_pool_comp_fields f, S st, lbm_comp_params fine,
+                                  lbm_comp_params coarse, int fpar,
+                                  const lbm_pool_cover_place* places, uint64_t n, uint32_t n_child,
+                                  lbm_pool_cover_rows rows, uint64_t* counter) {
+    constexpr unsigned kAt = lbm::PATCH_CELLS / lbm::pool::COVER_CELLS;
+    const int k = (int)(threadIdx.x % lbm::pool::COVER_CELLS);
+    const unsigned of = threadIdx.x / lbm::pool::COVER_CELLS;
+    for (uint64_t b = blockIdx.x; b * kAt < n; b += gridDim.x) {
+        const uint64_t e = b * kAt + of;
+        if (e >= n) continue;
+        if (!lbm::pool::comp_slot_ok(f, places[e].from)) {
+            if (k == 0) add(counter, kBad);
+            continue;
+        }
+        lbm::pool::comp_cover_make_at(f, st, fine, coarse, fpar, places[e].from, n_child, rows,
+                                      (size_t)e, k);
+    }
+}
+
 template <class S>
 __global__ void move_kernel(lbm_pool_tree_view t, lbm_pool_comp_fields f,
                             const lbm::nbr_t* nbr_old, S st, lbm_comp_params self,
@@ -221,6 +277,25 @@ int check_parity(int32_t p, const char* who) {
     return LBM_OK;
 }
 
+int check_levels(const lbm_comp_params* a, const lbm_comp_params* b, const char* who) {
+    if (int rc = check_comp(a, who)) return rc;
+    if (int rc = check_comp(b, who)) return rc;
+    if (a->storage != b->storage || a->frac != b->frac) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the two levels store differently", who);
+    }
+    return LBM_OK;
+}
+
+int check_cover(const lbm_pool_cover_place* places, const lbm_pool_cover_rows* rows,
+                const lbm_comp_params* coarse, const char* who) {
+    if (!places || !rows || !rows->f || !rows->e || !rows->a || !rows->r ||
+        (coarse->sa != LBM_COMP_SA_OFF && !rows->nt)) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the places or a buffer of rows is null",
+                              who);
+    }
+    return LBM_OK;
+}
+
 // With AA a ghost rebuild and the children of a covered cell are always at parity 0 (14.16).
 int check_even(const lbm_pool_comp_fields* f, int32_t p, const char* who) {
     if (lbm::pool::comp_aa(*f) && p != 0) {
@@ -239,9 +314,28 @@ void launch_pass(cudaStream_t stream, const uint64_t* slots, const lbm_pool_comp
     lbm_comp_params no_entropy = prm;
     no_entropy.flags &= ~LBM_COMP_ENTROPY;
     no_entropy.reserved = 1; // comp::sa_hold: nu~ stays where the entropy step is left out
-    pass_kernel<L><<<blocks_for(n), lbm::PATCH_CELLS, 0, stream>>>(g, v, st, prm, no_entropy, pass,
-                                                                   arg, parity, slots, begin, n,
-                                                                   counter);
+    switch (pass) {
+    case LBM_POOL_COMP_MACRO:
+        pass_kernel<L, LBM_POOL_COMP_MACRO><<<blocks_for(n), lbm::PATCH_CELLS, 0, stream>>>(
+            g, v, st, prm, no_entropy, arg, parity, slots, begin, n, counter);
+        break;
+    case LBM_POOL_COMP_COLLIDE:
+        collide_kernel<L><<<blocks_for(n), lbm::PATCH_CELLS, 0, stream>>>(
+            g, v, st, prm, no_entropy, arg, parity, slots, begin, n, counter);
+        break;
+    case LBM_POOL_COMP_FLUX:
+        pass_kernel<L, LBM_POOL_COMP_FLUX><<<blocks_for(n), lbm::PATCH_CELLS, 0, stream>>>(
+            g, v, st, prm, no_entropy, arg, parity, slots, begin, n, counter);
+        break;
+    case LBM_POOL_COMP_ENERGY:
+        pass_kernel<L, LBM_POOL_COMP_ENERGY><<<blocks_for(n), lbm::PATCH_CELLS, 0, stream>>>(
+            g, v, st, prm, no_entropy, arg, parity, slots, begin, n, counter);
+        break;
+    default: // LBM_POOL_COMP_COPY
+        pass_kernel<L, LBM_POOL_COMP_COPY><<<blocks_for(n), lbm::PATCH_CELLS, 0, stream>>>(
+            g, v, st, prm, no_entropy, arg, parity, slots, begin, n, counter);
+        break;
+    }
 }
 
 template <class S>
@@ -373,6 +467,40 @@ extern "C" int32_t lbm_pool_gpu_stream_sync(int32_t device, void* stream) {
     if (!stream) return lbm::set_error(LBM_ERR_INVALID_ARG, "lbm_pool_gpu_stream_sync: null");
     LBM_CUDA_CHECK(cudaSetDevice(device));
     LBM_CUDA_CHECK(cudaStreamSynchronize((cudaStream_t)stream));
+    return LBM_OK;
+}
+
+extern "C" int32_t lbm_pool_gpu_event_new(int32_t device, void** out_event) {
+    if (!out_event) return lbm::set_error(LBM_ERR_INVALID_ARG, "lbm_pool_gpu_event_new: null");
+    *out_event = nullptr;
+    LBM_CUDA_CHECK(cudaSetDevice(device));
+    cudaEvent_t e = nullptr;
+    // a thread that waits sleeps: the passes of a CPU device need the cores
+    LBM_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventBlockingSync | cudaEventDisableTiming));
+    *out_event = (void*)e;
+    return LBM_OK;
+}
+
+extern "C" int32_t lbm_pool_gpu_event_free(int32_t device, void* event) {
+    if (!event) return LBM_OK;
+    LBM_CUDA_CHECK(cudaSetDevice(device));
+    LBM_CUDA_CHECK(cudaEventDestroy((cudaEvent_t)event));
+    return LBM_OK;
+}
+
+extern "C" int32_t lbm_pool_gpu_event_record(int32_t device, void* event, void* stream) {
+    if (!event || !stream) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "lbm_pool_gpu_event_record: null");
+    }
+    LBM_CUDA_CHECK(cudaSetDevice(device));
+    LBM_CUDA_CHECK(cudaEventRecord((cudaEvent_t)event, (cudaStream_t)stream));
+    return LBM_OK;
+}
+
+extern "C" int32_t lbm_pool_gpu_event_sync(int32_t device, void* event) {
+    if (!event) return lbm::set_error(LBM_ERR_INVALID_ARG, "lbm_pool_gpu_event_sync: null");
+    LBM_CUDA_CHECK(cudaSetDevice(device));
+    LBM_CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event));
     return LBM_OK;
 }
 
@@ -515,6 +643,49 @@ extern "C" int32_t lbm_pool_gpu_comp_moved_coarse(int32_t device, void* stream,
     } else {
         moved_coarse_kernel<<<blocks_for(n), lbm::PATCH_CELLS, 0, s>>>(
             *f, lbm::StorageFp64{}, coarse_parity, energy, slots, n, acc, eacc, counter);
+    }
+    return launched(who);
+}
+
+extern "C" int32_t lbm_pool_gpu_comp_cover_make(int32_t device, void* stream,
+                                                const lbm_pool_comp_fields* f, int32_t fine_parity,
+                                                const lbm_pool_cover_place* places, uint64_t n,
+                                                const lbm_comp_params* fine,
+                                                const lbm_comp_params* coarse, uint32_t n_child,
+                                                const lbm_pool_cover_rows* rows,
+                                                uint64_t* counter) {
+    const char* who = "lbm_pool_gpu_comp_cover_make";
+    if (!f || !counter || !stream) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: null argument", who);
+    }
+    if (!f->f[0] || !f->a || !f->e || !f->r || !f->flags) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: a field buffer is null", who);
+    }
+    if (int rc = check_parity(fine_parity, who)) return rc;
+    if (int rc = check_even(f, fine_parity, who)) return rc;
+    if (int rc = check_comp(fine, who)) return rc;
+    if (int rc = check_comp(coarse, who)) return rc;
+    if (int rc = check_origin(f, fine, who)) return rc;
+    if (int rc = check_origin(f, coarse, who)) return rc;
+    if (int rc = check_levels(fine, coarse, who)) return rc;
+    if (n_child == 0) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: n_child 0", who);
+    if (n == 0) return LBM_OK;
+    if (int rc = check_cover(places, rows, coarse, who)) return rc;
+    LBM_CUDA_CHECK(cudaSetDevice(device));
+    cudaStream_t s = (cudaStream_t)stream;
+    const uint64_t blocks = (n + 7u) / 8u;
+    if (fine->storage == LBM_STORAGE_INT64) {
+        cover_make_kernel<<<blocks_for(blocks), lbm::PATCH_CELLS, 0, s>>>(
+            *f, lbm::pool::CompIntSlots{}, *fine, *coarse, fine_parity, places, n, n_child, *rows,
+            counter);
+    } else if (fine->storage == LBM_STORAGE_FX64) {
+        cover_make_kernel<<<blocks_for(blocks), lbm::PATCH_CELLS, 0, s>>>(
+            *f, lbm::StorageFx64(fine->frac), *fine, *coarse, fine_parity, places, n, n_child,
+            *rows, counter);
+    } else {
+        cover_make_kernel<<<blocks_for(blocks), lbm::PATCH_CELLS, 0, s>>>(
+            *f, lbm::StorageFp64{}, *fine, *coarse, fine_parity, places, n, n_child, *rows,
+            counter);
     }
     return launched(who);
 }
@@ -665,15 +836,6 @@ int move_list(const Parts& p, int32_t list, uint64_t begin, uint64_t n, const ui
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: list %d", who, list);
     }
     *out = p.lists[list];
-    return LBM_OK;
-}
-
-int check_levels(const lbm_comp_params* a, const lbm_comp_params* b, const char* who) {
-    if (int rc = check_comp(a, who)) return rc;
-    if (int rc = check_comp(b, who)) return rc;
-    if (a->storage != b->storage || a->frac != b->frac) {
-        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the two levels store differently", who);
-    }
     return LBM_OK;
 }
 

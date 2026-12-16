@@ -486,11 +486,16 @@ extern "C" int32_t lbm_pool_tree_gpu_step_sync(lbm_pool_tree_gpu* t, uint64_t* c
     if (int rc = lbm::pool_tree_gpu::parts(t, &p, who)) return rc;
     if (counter && !out_count) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: null argument", who);
     LBM_CUDA_CHECK(cudaGetLastError());
-    LBM_CUDA_CHECK(cudaStreamSynchronize(p.stream));
+    // the read and the clearing go behind the work at once: queued after the wait, they would
+    // stand behind all that other streams (a transit buffer) have queued meanwhile, a second
+    // time (docs/spec/load_queue.md Q-D14)
     if (counter) {
-        LBM_CUDA_CHECK(cudaMemcpy(out_count, counter, sizeof(uint64_t), cudaMemcpyDeviceToHost));
-        LBM_CUDA_CHECK(cudaMemset(counter, 0, sizeof(uint64_t)));
+        LBM_CUDA_CHECK(cudaMemcpyAsync(p.host_word, counter, sizeof(uint64_t),
+                                       cudaMemcpyDeviceToHost, p.stream));
+        LBM_CUDA_CHECK(cudaMemsetAsync(counter, 0, sizeof(uint64_t), p.stream));
     }
+    LBM_CUDA_CHECK(cudaStreamSynchronize(p.stream));
+    if (counter) *out_count = *p.host_word;
     return LBM_OK;
 }
 

@@ -903,6 +903,67 @@ fn p_t10_load_movement_gives_the_bits_of_one_device() {
     assert!(moved[1] > 0, "no patch below the finest level moved in any run");
 }
 
+/// The homes and the buffers of P-T20, the slots of a buffer and the patches that move.
+type Ends = (&'static [usize], &'static [usize], u64, Option<u64>);
+
+/// P-T20 (`docs/spec/load_queue.md` Q-D26, Q-D27): load movement with several buffers for one
+/// home, with several homes into the buffers of one device, and with two of each, all that may
+/// move and as many as the rule asks for, through regrids: the bits of one device.
+#[test]
+fn p_t20_several_homes_and_buffers_give_the_bits_of_one_device() {
+    let _beside = beside();
+    let dir = fresh_dir("comp_pool_devices_t20");
+    let wave = Config::from_toml_str(&wave_text(&dir.join("o"), 1000, "")).expect("valid case");
+    // (the regrid after step 12 of the wave asks for more than four pools of fixed size find room
+    // for, which lowers the budget: C-D52)
+    let cases = [("wave", wave, 11u64), ("sphere", sphere_case(&dir, 2), 8)];
+    let ends: [Ends; 4] = [
+        (&[1], &[0, 2], 96, Some(u64::MAX)),
+        (&[1, 2], &[0], 128, Some(u64::MAX)),
+        (&[1, 3], &[0, 2], 96, None),
+        (&[1, 2, 3], &[0], 256, None),
+    ];
+    let mut rng = Rng(20);
+    let mut all = [0u64; 4];
+    for (what, config, steps) in cases {
+        let mut one = one_device(&config, &dir);
+        let mut want = Vec::new();
+        advance(&mut one, &config, steps, &mut want);
+        for ((homes, buffers, slots, at_most), all) in ends.into_iter().zip(&mut all) {
+            let nd = homes.iter().chain(buffers).max().expect("ends") + 1;
+            let mut devices = vec![PoolDevice::Cpu; nd];
+            if gpu_present() {
+                devices[0] = PoolDevice::Gpu(0);
+            }
+            // by the rule: fast devices with small pools wait for slow ones with large pools
+            let of = |fast: f64, slow: f64| -> Vec<f64> { (0..nd).map(|d| if buffers.contains(&d) { fast } else { slow }).collect() };
+            let (shares, slots_of) = match at_most {
+                Some(_) => (rng.shares(nd), None),
+                None => (of(6.0, 1.0), Some(of(0.5, 2.0).iter().map(|x| (x * BUDGET_PATCHES as f64) as u64).collect::<Vec<_>>())),
+            };
+            let placing = match &slots_of {
+                Some(slots) => Placing::Given { speeds: &shares, slots },
+                None => Placing::Shares(&shares),
+            };
+            let mut run = CompPoolRun::new_placed(&config, &devices, placing, Some(2), &dir).expect("devices");
+            let line = run.set_transits(homes, buffers, slots, at_most).expect("lanes").expect("lanes");
+            println!("    {line}");
+            assert_eq!(line.matches("are computed on").count(), homes.len(), "a line for every home");
+            let (mut got, mut moved) = (Vec::new(), 0u64);
+            advance_lane(&mut run, &config, steps, &mut got, &mut moved);
+            for (k, (a, b)) in got.iter().zip(&want).enumerate() {
+                same(a, b, &format!("{what} (shares {shares:.3?}), homes {homes:?}, buffers {buffers:?}, step {}", k + 1));
+            }
+            // (with pools too small for the patches the mesh is another one, C-D52)
+            assert_eq!(run.back_offs(), (0, 0), "{what}, homes {homes:?}, buffers {buffers:?}: the patches fit the pools");
+            println!("  {what} (shares {shares:.3?}), homes {homes:?}, buffers {buffers:?} of {slots} slots (at most {at_most:?}): {moved} patches moved in the plans of {steps} steps, the bits of one device");
+            *all += moved;
+        }
+    }
+    // (a small sphere on four devices has no patch away from the walls and the cuts)
+    assert!(all.iter().all(|&m| m > 0), "no patch moved with some of the ends: {all:?}");
+}
+
 /// P-T11: a checkpoint written with a lane continues without one and the other way round,
 /// with the bits of the run in one piece.
 #[test]
@@ -1269,7 +1330,7 @@ fn p_t19_the_start_benchmark_and_its_values_in_the_case_file() {
     println!("{notes}");
     assert!(notes.contains("transit buffer on a box of"), "no benchmark of the buffer");
     let at = notes.find("[devices.benchmark]").expect("the values in the form of the case file");
-    let values: String = notes[at..].lines().take(7).map(|l| format!("{l}\n")).collect();
+    let values: String = notes[at..].lines().take(13).map(|l| format!("{l}\n")).collect();
     let check = |run: &mut CompPoolRun, what: &str| {
         let (mut got, mut moved) = (Vec::new(), 0u64);
         advance_lane(run, &config, steps, &mut got, &mut moved);
@@ -1281,6 +1342,9 @@ fn p_t19_the_start_benchmark_and_its_values_in_the_case_file() {
     };
     assert!(check(&mut run, "measured at the start") > 0, "no patch moved");
     drop(run);
+    for key in ["buffer_start", "buffer_start_one_step", "beside_buffer", "beside_buffer_one_step", "fill_ghosts", "restrict"] {
+        assert!(values.contains(&format!("\n{key} = ")), "{key} was not measured:\n{values}");
+    }
     let given = Config::from_toml_str(&(text.clone() + &values)).expect("the printed values are a valid section");
     let mut run = CompPoolRun::new_on(&given, &devices, None, Some(4), &dir).expect("given");
     let notes = run.take_notes().join("\n");

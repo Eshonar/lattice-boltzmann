@@ -1880,6 +1880,25 @@ pub struct BenchmarkConfig {
     pub to_buffer_one_step: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_buffer_one_step: Option<f64>,
+    /// Milliseconds a window takes before the patches come back at the pace of these values: the
+    /// buffer starts empty. In the windows of the finest level, and in the others. Left out: 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_start_one_step: Option<f64>,
+    /// Million cell updates per second of the CPU while the buffer works beside it, in the
+    /// windows of the finest level and in the others. Left out: its value of `speeds`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beside_buffer: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beside_buffer_one_step: Option<f64>,
+    /// What the CPU does in a window of load movement beside its passes, in million cells per
+    /// second: ghost cells filled while the buffer works, and cells averaged for the level above.
+    /// Both or none; without them the patches are shared as if this work took no time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_ghosts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restrict: Option<f64>,
 }
 
 impl Default for BenchmarkConfig {
@@ -1891,6 +1910,12 @@ impl Default for BenchmarkConfig {
             from_buffer: None,
             to_buffer_one_step: None,
             from_buffer_one_step: None,
+            buffer_start: None,
+            buffer_start_one_step: None,
+            beside_buffer: None,
+            beside_buffer_one_step: None,
+            fill_ghosts: None,
+            restrict: None,
         }
     }
 }

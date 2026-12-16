@@ -756,12 +756,9 @@ impl CpuTree {
         }
     }
 
-    /// The split of a step pass: a patch is about a thousand times the work of a node.
+    /// The split of a step pass.
     fn step_split(&self) -> Split {
-        Split {
-            threads: self.split.threads,
-            grain: (self.split.grain >> 10).max(1),
-        }
+        self.split.patches()
     }
 
     fn check_table(&self, table: Table, begin: u64, n: u64, width: u64, who: &str) -> Result<(), KernelError> {
@@ -1396,6 +1393,15 @@ impl crate::comp_step::CompStepExec for CpuTree {
                 .as_ptr()
                 .add((table * CHILDREN) as usize)
         });
+        // after windows whose buffer restricted octants: the patches with the other children, so
+        // that the ranges of the threads are those of the work that stays (load_queue.md Q-D13)
+        let (slots, kids, n) = match f.windows.covered_of((table, n)) {
+            Some(k) => (Ptr(k.slots.as_ptr()), Ptr(k.kids.as_ptr()), k.slots.len() as u64),
+            None => (slots, kids, n),
+        };
+        if n == 0 {
+            return Ok(());
+        }
         let (pf, pc) = (Ptr(*fine), Ptr(*coarse));
         run(n, self.step_split(), |_, b, e| {
             let (r, a, c) = (raw.get(), pf.get(), pc.get());
@@ -1512,14 +1518,136 @@ impl crate::comp_step::CompStepExec for CpuTree {
         let acc = &f.acc;
         let n_of = |pair: usize| acc.get(pair).map_or(0, |a| crate::comp_step::acc_patches(a.len()));
         let (fine, coarse) = roles.ifaces_kept(n_of, who)?;
+        let (b, n, table) = roles.covered;
+        self.check_span(List::PatchSlots, b, n, who)?;
+        self.check_table(Table::Covered, table, n, CHILDREN, who)?;
+        let span = |b: u64, n: u64| b as usize..(b + n) as usize;
+        let slots = &self.lists[List::PatchSlots.id() as usize][span(b, n)];
+        let kids = &self.tables[Table::Covered.id() as usize][span(table * CHILDREN, n * CHILDREN)];
+        let covered = roles.covered_kept(slots, kids, who)?.map(|(slots, kids)| crate::comp_step::CoveredKept {
+            table: (table, n),
+            slots,
+            kids,
+        });
+        let (b, n, table) = roles.ghost;
+        self.check_span(List::PatchSlots, b, n, who)?;
+        self.check_span(List::Patches, b, n, who)?;
+        self.check_table(Table::Ghost, table, n, 1, who)?;
+        let fill = roles.ghost_fill(
+            &self.lists[List::PatchSlots.id() as usize][span(b, n)],
+            &self.lists[List::Patches.id() as usize][span(b, n)],
+            &self.tables[Table::Ghost.id() as usize][span(table, n)],
+            who,
+        )?;
         let w = roles.slot_roles(&f.role, who)?.map(|role| crate::comp_step::HostWindow {
+            fill,
             role,
             lists: Default::default(),
             fine,
             coarse,
+            covered,
         });
         f.windows.set(roles.level, w);
         Ok(())
+    }
+
+    const COVERS: bool = true;
+
+    fn comp_prolong_part(
+        &mut self,
+        f: &mut Self::CompStepFields,
+        level: usize,
+        with: &crate::comp_step::FillWith,
+        done: Option<&mut (dyn FnMut(usize) + Send)>,
+    ) -> Result<bool, KernelError> {
+        let who = "CpuTree::comp_prolong_part";
+        let raw = self.comp_raw(f, who)?;
+        let Some(g) = f.windows.of(level).and_then(|w| w.fill.as_ref()) else {
+            return Ok(false);
+        };
+        let (slots, nodes, src) = (Ptr(g.slots.as_ptr()), Ptr(g.nodes.as_ptr()), Ptr(g.src.as_ptr()));
+        let (prm, prc, parity) = (Ptr(with.fine), Ptr(with.coarse), with.parity);
+        let fill = |b: u64, e: u64| -> Result<u64, KernelError> {
+            let (r, p, pc) = (raw.get(), prm.get(), prc.get());
+            let mut fallback = 0u64;
+            // SAFETY: as in comp_prolong: b .. e lies in the three lists, each ghost is there
+            // once, and no two calls have an entry in common, so each writes its own.
+            check(unsafe {
+                lbm_kernels::pool_comp_step_ffi::lbm_pool_cpu_comp_prolong(
+                    &r,
+                    parity as i32,
+                    slots.get(),
+                    nodes.get(),
+                    src.get(),
+                    b,
+                    e,
+                    &p,
+                    &pc,
+                    &mut fallback,
+                )
+            })?;
+            Ok(fallback)
+        };
+        let home = g.ends[0];
+        let Some(done) = done else {
+            if home > 0 {
+                f.count += run(home, self.step_split(), |_, b, e| fill(b, e))?.iter().sum::<u64>();
+            }
+            return Ok(true);
+        };
+        // one pass of threads for the ghosts of all chunks: each takes the next few in the order
+        // of the list, and the one that fills the last ghost of a chunk says so
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const TAKE: u64 = 16;
+        let all = *g.ends.last().unwrap_or(&home);
+        let left: Vec<AtomicU64> = g.ends.windows(2).map(|w| AtomicU64::new(w[1] - w[0])).collect();
+        let next = AtomicU64::new(home);
+        // the first chunk not said yet, and `done`
+        let said = std::sync::Mutex::new((0usize, done));
+        let say = || {
+            let mut s = said.lock().unwrap_or_else(|e| e.into_inner());
+            while left.get(s.0).is_some_and(|n| n.load(Ordering::Acquire) == 0) {
+                let k = s.0;
+                (s.1)(k);
+                s.0 += 1;
+            }
+        };
+        say();
+        if all > home {
+            let threads = self.step_split().parts(all - home);
+            let parts = run(threads as u64, Split { threads, grain: 1 }, |_, _, _| {
+                let mut fallback = 0u64;
+                loop {
+                    let b = next.fetch_add(TAKE, Ordering::Relaxed);
+                    if b >= all {
+                        return Ok(fallback);
+                    }
+                    let e = (b + TAKE).min(all);
+                    fallback += fill(b, e)?;
+                    let mut at = b;
+                    let mut k = g.ends.partition_point(|&end| end <= b) - 1;
+                    while at < e {
+                        let to = e.min(g.ends[k + 1]);
+                        if to > at && left[k].fetch_sub(to - at, Ordering::AcqRel) == to - at {
+                            say();
+                        }
+                        (at, k) = (to, k + 1);
+                    }
+                }
+            })?;
+            f.count += parts.iter().sum::<u64>();
+        }
+        Ok(true)
+    }
+
+    fn comp_cover_access(
+        &mut self,
+        f: &mut Self::CompStepFields,
+        parity: u8,
+        prm: &lbm_kernels::comp::CompParams,
+    ) -> Result<Option<crate::transit::CoverAccess>, KernelError> {
+        let raw = self.comp_raw(f, "CpuTree::comp_cover_access")?;
+        Ok(Some(crate::transit::CoverAccess::new(raw.get(), parity, *prm)))
     }
 
     fn comp_iface_access(&mut self, f: &mut Self::CompStepFields, pair: usize) -> Result<crate::transit::RowsAccess, KernelError> {

@@ -158,6 +158,43 @@ int32_t lbm_pool_cpu_comp_moved_coarse(const lbm_pool_comp_fields* f, int32_t co
                                        const int64_t* slots, uint64_t begin, uint64_t end,
                                        double* acc, int64_t* eacc, const lbm_comp_params* params);
 
+// The eight covered cells above one real patch whose steps a transit buffer computes
+// (docs/spec/load_queue.md Q-D13).
+typedef struct lbm_pool_cover_place {
+    int64_t from;   // the patch: its slot in the buffer
+    int64_t to;     // the covered patch above it: its slot at home
+    int64_t octant; // which child of the covered patch it is
+} lbm_pool_cover_place;
+
+// What lbm_pool_cpu_comp_restrict writes for these cells, entry i of the places in rows i. Cell k
+// of the eight: bit a of k is the cell's position along axis a in the octant. f[i][27][8] words of
+// the storage, e, a, r and nt [i][8]; r 0xffffffff: the cell has no fluid child, nothing is
+// written. nt is null without the Spalart-Allmaras model.
+typedef struct lbm_pool_cover_rows {
+    void* f;
+    int64_t* e;
+    double* a;
+    uint32_t* r;
+    double* nt;
+} lbm_pool_cover_rows;
+
+// The rows of places[i], i in [begin, end), from the patches places[i].from of the fields `f` of a
+// transit buffer, which hold the fine level only, at `fine_parity`: the arithmetic of
+// lbm_pool_cpu_comp_restrict.
+int32_t lbm_pool_cpu_comp_cover_make(const lbm_pool_comp_fields* f, int32_t fine_parity,
+                                     const lbm_pool_cover_place* places, uint64_t begin,
+                                     uint64_t end, const lbm_comp_params* fine,
+                                     const lbm_comp_params* coarse, uint32_t n_child,
+                                     const lbm_pool_cover_rows* rows);
+
+// Writes these rows into the fields `f` of the home: F[coarse_parity], E, A, r (and nu~) of the
+// covered cells, where and as lbm_pool_cpu_comp_restrict writes them. `params`: those of the level
+// of the covered patches.
+int32_t lbm_pool_cpu_comp_cover_put(const lbm_pool_comp_fields* f, int32_t coarse_parity,
+                                    const lbm_pool_cover_place* places, uint64_t begin,
+                                    uint64_t end, const lbm_comp_params* params,
+                                    const lbm_pool_cover_rows* rows);
+
 // The F move of a regrid (section 14.12), between the derive and the finish, after the move of
 // E, r and A of the same nodes (lbm_pool_move_comp.h): the nodes list[i], i in [begin, end), all
 // of one level l (the list of LBM_POOL_SEL_MOVED over its real patches). A child of a refined
@@ -254,6 +291,13 @@ int32_t lbm_pool_gpu_stream_free(int32_t device, void* stream);
 // Waits for the work queued on `stream`.
 int32_t lbm_pool_gpu_stream_sync(int32_t device, void* stream);
 
+// A mark in the work queued on a stream: record puts it behind what is queued so far, sync waits
+// until the stream has come past the last record (at once when there is none).
+int32_t lbm_pool_gpu_event_new(int32_t device, void** out_event);
+int32_t lbm_pool_gpu_event_free(int32_t device, void* event);
+int32_t lbm_pool_gpu_event_record(int32_t device, void* event, void* stream);
+int32_t lbm_pool_gpu_event_sync(int32_t device, void* event);
+
 // Host memory the device copies to and from without a staging copy (page-locked).
 int32_t lbm_pool_gpu_host_alloc(int32_t device, uint64_t bytes, void** out_ptr);
 int32_t lbm_pool_gpu_host_free(int32_t device, void* ptr);
@@ -288,6 +332,13 @@ int32_t lbm_pool_gpu_comp_moved_coarse(int32_t device, void* stream,
                                        const int64_t* slots, uint64_t n, double* acc,
                                        int64_t* eacc, const lbm_comp_params* params,
                                        uint64_t* counter);
+// lbm_pool_cpu_comp_cover_make for places[0 .. n) (`places` and `rows` device memory), queued on
+// `stream`.
+int32_t lbm_pool_gpu_comp_cover_make(int32_t device, void* stream, const lbm_pool_comp_fields* f,
+                                     int32_t fine_parity, const lbm_pool_cover_place* places,
+                                     uint64_t n, const lbm_comp_params* fine,
+                                     const lbm_comp_params* coarse, uint32_t n_child,
+                                     const lbm_pool_cover_rows* rows, uint64_t* counter);
 
 // ------------------------------------------------------------- the wall stages (W4, 14.21)
 //

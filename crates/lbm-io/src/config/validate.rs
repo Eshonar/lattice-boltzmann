@@ -1286,9 +1286,23 @@ impl Config {
             ("devices.benchmark.from_buffer", m.from_buffer),
             ("devices.benchmark.to_buffer_one_step", m.to_buffer_one_step),
             ("devices.benchmark.from_buffer_one_step", m.from_buffer_one_step),
+            ("devices.benchmark.beside_buffer", m.beside_buffer),
+            ("devices.benchmark.beside_buffer_one_step", m.beside_buffer_one_step),
+            ("devices.benchmark.fill_ghosts", m.fill_ghosts),
+            ("devices.benchmark.restrict", m.restrict),
         ] {
             if let Some(v) = v {
                 issues.positive(key, v);
+            }
+        }
+        for (key, v) in [
+            ("devices.benchmark.buffer_start", m.buffer_start),
+            ("devices.benchmark.buffer_start_one_step", m.buffer_start_one_step),
+        ] {
+            if let Some(v) = v
+                && !(v.is_finite() && v >= 0.0)
+            {
+                issues.add(key, format!("must be at least 0 milliseconds (got {v})"));
             }
         }
         if !m.enabled && m.speeds.is_empty() {

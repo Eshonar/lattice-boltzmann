@@ -550,15 +550,15 @@ LBM_HD LBM_INLINE uint32_t collide_scalars(const lbm_comp_params& prm, const I64
 
 // Collision pass for one cell: the fp64 inputs of step_comp.h, the integer collision, the
 // push, and the new A (fp64, as the fp64 kernel computes it).
-template <int L>
+template <int L, class N = NuHere>
 LBM_HD LBM_INLINE void collide_cell(const View& v, const lbm_comp_params& prm, patch_t p,
-                                    uint32_t c) {
+                                    uint32_t c, const N& nu = N{}) {
     const CellRef self{p, c};
     const Mac m = load_mac(v, self);
     const bool has_grad = has(prm, LBM_COMP_USE_GRAD);
     double G[9], grho[3];
     lbm_comp_extras ex;
-    cell_inputs(v, self, m, prm, has_grad, G, grho, ex);
+    cell_inputs(v, self, m, prm, has_grad, G, grho, ex, nu);
     lbm_comp_int_scalars s;
     s.theta = ex.theta;
     s.nu = ex.nu;
@@ -591,14 +591,16 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const lbm_comp_params& prm, p
     flags |= collide_scalars(prm, df, s, has_grad ? g : nullptr, x, out, col);
     // the work of the body force joins E here (force.md 2.3, F-D1)
     if (forced(prm) && dual(prm)) add_work(v.e + (size_t)p * PATCH_CELLS + c, col.work_e);
+    // F goes out before the steps of nu~ and A, which read M alone: they need most of the
+    // registers of a GPU thread for themselves (docs/spec/load_queue.md Q-D15)
+    int64_t* dst = static_cast<int64_t*>(v.f_dst);
+    for (int q = 0; q < Q; ++q) dst[post_at<L>(v, self, q)] = out[q].v;
     // the step of nu~ in fp64, from M: the same operations as on the fp64 path
     if (model && !sa_hold(prm)) sa_store(v, prm, self, sa_step_cubic(v, prm, self, m, G, ex.nu));
 
     const double a_new = has(prm, LBM_COMP_ENTROPY)
-                             ? entropy_step(v, self, m, G, has_grad, ex, col, prm)
+                             ? entropy_step(v, self, m, G, has_grad, ex, col, prm, nu)
                              : m.a;
-    int64_t* dst = static_cast<int64_t*>(v.f_dst);
-    for (int q = 0; q < Q; ++q) dst[post_at<L>(v, self, q)] = out[q].v;
     v.a[(size_t)p * PATCH_CELLS + c] = a_new;
     record(v.range, flags);
 }
@@ -644,7 +646,7 @@ LBM_HD LBM_INLINE bool carried_sum(int axis, int64_t a_i, int64_t c_i, const int
             double ax = 0.0;
             post(q, back, fx, ax);
             int64_t a_fix = 0;
-            if (!fix(ax, a_fix)) return false;
+            if (!energy_to_fix_many(ax, a_fix)) return false;
             g[subset] = wq + I64(fx);
             t[subset] = mul(g[subset], I64(a_fix));
         }

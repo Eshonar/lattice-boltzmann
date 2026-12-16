@@ -56,6 +56,25 @@ int check_even(const lbm_pool_comp_fields* f, int32_t p, const char* who) {
     return LBM_OK;
 }
 
+int check_levels(const lbm_comp_params* a, const lbm_comp_params* b, const char* who) {
+    if (int rc = check_comp(a, who)) return rc;
+    if (int rc = check_comp(b, who)) return rc;
+    if (a->storage != b->storage || a->frac != b->frac) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the two levels store differently", who);
+    }
+    return LBM_OK;
+}
+
+int check_cover(const lbm_pool_cover_place* places, const lbm_pool_cover_rows* rows,
+                const lbm_comp_params* coarse, const char* who) {
+    if (!places || !rows || !rows->f || !rows->e || !rows->a || !rows->r ||
+        (coarse->sa != LBM_COMP_SA_OFF && !rows->nt)) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the places or a buffer of rows is null",
+                              who);
+    }
+    return LBM_OK;
+}
+
 int check_range(uint64_t begin, uint64_t end, const char* who) {
     if (begin > end) {
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: range [%llu, %llu)", who,
@@ -189,6 +208,38 @@ int moved_coarse_range(const lbm_pool_comp_fields& f, const S& st, int cpar, boo
         int64_t* ea = eacc + i * (uint64_t)lbm::PATCH_CELLS;
         for (uint32_t c = 0; c < (uint32_t)lbm::PATCH_CELLS; ++c) {
             lbm::pool::comp_moved_coarse_at(f, f.nbr, st, cpar, energy, (size_t)slots[i], a, ea, c);
+        }
+    }
+    return LBM_OK;
+}
+
+template <class S>
+int cover_make_range(const lbm_pool_comp_fields& f, const S& st, const lbm_comp_params& fine,
+                     const lbm_comp_params& coarse, int fpar, const lbm_pool_cover_place* places,
+                     uint64_t begin, uint64_t end, uint32_t n_child,
+                     const lbm_pool_cover_rows& rows, const char* who) {
+    for (uint64_t i = begin; i < end; ++i) {
+        if (!lbm::pool::comp_slot_ok(f, places[i].from)) return outside(i, "(covered) reads", who);
+        for (int k = 0; k < lbm::pool::COVER_CELLS; ++k) {
+            lbm::pool::comp_cover_make_at(f, st, fine, coarse, fpar, places[i].from, n_child, rows,
+                                          (size_t)i, k);
+        }
+    }
+    return LBM_OK;
+}
+
+template <class S>
+int cover_put_range(const lbm_pool_comp_fields& f, const S& st, const lbm_comp_params& coarse,
+                    int cpar, const lbm_pool_cover_place* places, uint64_t begin, uint64_t end,
+                    const lbm_pool_cover_rows& rows, const char* who) {
+    for (uint64_t i = begin; i < end; ++i) {
+        const lbm_pool_cover_place& p = places[i];
+        if (!lbm::pool::comp_slot_ok(f, p.to) || p.octant < 0 || p.octant >= lbm::pool::CHILDREN) {
+            return outside(i, "(covered) writes", who);
+        }
+        for (int k = 0; k < lbm::pool::COVER_CELLS; ++k) {
+            lbm::pool::comp_cover_put_at(f, st, coarse, cpar, p.to, (int)p.octant, rows, (size_t)i,
+                                         k);
         }
     }
     return LBM_OK;
@@ -424,6 +475,61 @@ extern "C" int32_t lbm_pool_cpu_comp_moved_coarse(const lbm_pool_comp_fields* f,
     }
     return moved_coarse_range(*f, lbm::StorageFp64{}, coarse_parity, energy, slots, begin, end,
                               acc, eacc, who);
+}
+
+extern "C" int32_t lbm_pool_cpu_comp_cover_make(const lbm_pool_comp_fields* f, int32_t fine_parity,
+                                                const lbm_pool_cover_place* places,
+                                                uint64_t begin, uint64_t end,
+                                                const lbm_comp_params* fine,
+                                                const lbm_comp_params* coarse, uint32_t n_child,
+                                                const lbm_pool_cover_rows* rows) {
+    const char* who = "lbm_pool_cpu_comp_cover_make";
+    if (int rc = check_fields(f, who)) return rc;
+    if (int rc = check_parity(fine_parity, who)) return rc;
+    if (int rc = check_even(f, fine_parity, who)) return rc;
+    if (int rc = check_range(begin, end, who)) return rc;
+    if (int rc = check_comp(fine, who)) return rc;
+    if (int rc = check_comp(coarse, who)) return rc;
+    if (int rc = check_origin(f, fine, who)) return rc;
+    if (int rc = check_origin(f, coarse, who)) return rc;
+    if (int rc = check_levels(fine, coarse, who)) return rc;
+    if (n_child == 0) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: n_child 0", who);
+    if (begin == end) return LBM_OK;
+    if (int rc = check_cover(places, rows, coarse, who)) return rc;
+    if (fine->storage == LBM_STORAGE_INT64) {
+        return cover_make_range(*f, lbm::pool::CompIntSlots{}, *fine, *coarse, fine_parity, places,
+                                begin, end, n_child, *rows, who);
+    }
+    if (fine->storage == LBM_STORAGE_FX64) {
+        return cover_make_range(*f, lbm::StorageFx64(fine->frac), *fine, *coarse, fine_parity,
+                                places, begin, end, n_child, *rows, who);
+    }
+    return cover_make_range(*f, lbm::StorageFp64{}, *fine, *coarse, fine_parity, places, begin, end,
+                            n_child, *rows, who);
+}
+
+extern "C" int32_t lbm_pool_cpu_comp_cover_put(const lbm_pool_comp_fields* f, int32_t coarse_parity,
+                                               const lbm_pool_cover_place* places, uint64_t begin,
+                                               uint64_t end, const lbm_comp_params* params,
+                                               const lbm_pool_cover_rows* rows) {
+    const char* who = "lbm_pool_cpu_comp_cover_put";
+    if (int rc = check_fields(f, who)) return rc;
+    if (int rc = check_parity(coarse_parity, who)) return rc;
+    if (int rc = check_range(begin, end, who)) return rc;
+    if (int rc = check_comp(params, who)) return rc;
+    if (int rc = check_origin(f, params, who)) return rc;
+    if (begin == end) return LBM_OK;
+    if (int rc = check_cover(places, rows, params, who)) return rc;
+    if (params->storage == LBM_STORAGE_INT64) {
+        return cover_put_range(*f, lbm::pool::CompIntSlots{}, *params, coarse_parity, places, begin,
+                               end, *rows, who);
+    }
+    if (params->storage == LBM_STORAGE_FX64) {
+        return cover_put_range(*f, lbm::StorageFx64(params->frac), *params, coarse_parity, places,
+                               begin, end, *rows, who);
+    }
+    return cover_put_range(*f, lbm::StorageFp64{}, *params, coarse_parity, places, begin, end,
+                           *rows, who);
 }
 
 extern "C" int32_t lbm_pool_cpu_comp_move(const lbm_pool_tree_view* t,

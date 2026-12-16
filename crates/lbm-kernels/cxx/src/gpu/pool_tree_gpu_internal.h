@@ -17,6 +17,7 @@ constexpr int kPartTables = 5; // LBM_POOL_TABLE_* 0 .. 4
 struct Parts {
     int device;
     cudaStream_t stream;
+    uint64_t* host_word; // one page-locked word of the host, free between calls
     lbm_pool_tree_view v;
     uint64_t* lists[kPartLists];
     int64_t* tables[kPartTables];
