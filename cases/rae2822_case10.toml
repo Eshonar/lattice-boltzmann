@@ -203,6 +203,15 @@ wale_constant = 0.325                                                           
 # wall_blend = "rule"
 # wall_blend_reference_speed = 0.433   # lattice units: the free stream
 
+# The turbulence model (docs/spec/turbulence.md; user decisions 2026-12-14): one transport
+# equation for the eddy viscosity of every cell (Spalart-Allmaras, without shielding), whose
+# value takes the place of the subgrid model's: `wale_constant` above is then not used. The
+# boundary layer had no turbulent mixing with the subgrid model alone and separated from the
+# trailing edge forward (docs/reports/rae2822_boundary_layer.md). 12 B more per cell (338 B).
+# A checkpoint written without the model continues with nu~ at its free stream value, 3 nu.
+[turbulence]
+model = "sa"
+
 # Images every 8 steps of level 0 (512 steps of the finest level), on the mid-span plane
 # z = 0. User decisions 2026-12-09: the value as a filled contour in the rainbow colours with
 # the grid over it in grey (`grid`: the left and bottom edge of every cell that is at least two

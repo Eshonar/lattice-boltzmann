@@ -867,6 +867,9 @@ pub mod level {
             Ok(out)
         }
 
+        /// The distribution of a rebuilt cell and the source it used.
+        pub type RebuiltCell = ([f64; Q], [f64; 3]);
+
         /// `comp_defect_source` then `comp_rebuild_cell` of cells whose centres are `x`: per
         /// cell the distribution and the source it used.
         pub fn rebuild_cells_at(
@@ -874,7 +877,7 @@ pub mod level {
             params: &CompParams,
             states: &[CompCellState],
             x: &[[f64; 3]],
-        ) -> Result<Vec<([f64; Q], [f64; 3])>, KernelError> {
+        ) -> Result<Vec<RebuiltCell>, KernelError> {
             rebuild_cells_sa(device, params, states, x, &vec![0.0; states.len()])
         }
 
@@ -886,7 +889,7 @@ pub mod level {
             states: &[CompCellState],
             x: &[[f64; 3]],
             nt: &[f64],
-        ) -> Result<Vec<([f64; Q], [f64; 3])>, KernelError> {
+        ) -> Result<Vec<RebuiltCell>, KernelError> {
             if x.len() != states.len() || nt.len() != states.len() {
                 return Err(KernelError::invalid("rebuild_cells_sa: one centre and one nu~ per state"));
             }

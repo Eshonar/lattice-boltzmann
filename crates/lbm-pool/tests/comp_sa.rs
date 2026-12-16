@@ -858,8 +858,8 @@ fn poison(snap: &Snapshot, f: &mut CompStepFields, parity: u8, slots: &[usize]) 
                 }
             }
         } else {
-            for p in 0..2 {
-                f.f[p][s * Q * CELLS..(s + 1) * Q * CELLS].fill(f64::NAN.to_bits());
+            for fp in f.f.iter_mut().take(2) {
+                fp[s * Q * CELLS..(s + 1) * Q * CELLS].fill(f64::NAN.to_bits());
             }
         }
         f.comp.m[s * M_ROWS * CELLS..(s + 1) * M_ROWS * CELLS].fill(f64::NAN);

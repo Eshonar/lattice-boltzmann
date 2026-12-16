@@ -148,6 +148,8 @@ fn counted(c: &Counters) -> (f64, i128) {
 
 /// The wall distance of every real patch as bits ([`CompPoolRun::wall_distance_states`]).
 type Distances = Vec<(u8, u64, Vec<u32>)>;
+/// Makes a run.
+type MakeRun<'a> = Box<dyn Fn() -> CompPoolRun + 'a>;
 
 fn distances(pool: &mut CompPoolRun) -> Distances {
     let d = pool.wall_distance_states().expect("wall distances");
@@ -174,7 +176,9 @@ struct Record {
 fn record(pool: &mut CompPoolRun) -> Record {
     let sample = pool.sample().expect("sample");
     assert!(sample.finite, "step {}: not finite", pool.step_count());
-    let states = (pool.step_count() % 2 == 0)
+    let states = pool
+        .step_count()
+        .is_multiple_of(2)
         .then(|| (pool.patch_states().expect("patch states"), distances(pool)));
     let counters = pool.counters().expect("counters");
     Record {
@@ -195,7 +199,7 @@ fn record(pool: &mut CompPoolRun) -> Record {
 fn advance(pool: &mut CompPoolRun, config: &Config, steps: u64, out: &mut Vec<Record>) {
     for _ in 0..steps {
         pool.step().expect("step");
-        if pool.step_count() % 4 == 0 {
+        if pool.step_count().is_multiple_of(4) {
             let before = (pool.energy_units().unwrap(), pool.sample().unwrap().mass);
             let line = pool.regrid(config, None).expect("regrid with bodies");
             println!("    {line}");
@@ -491,7 +495,7 @@ fn s2_the_wall_distance_is_that_of_the_cell_centres_after_every_regrid() {
     let (_, config) = case(&dir, 2, true, "", true);
     let two = [PoolDevice::Cpu, PoolDevice::Cpu];
     let shares = [0.55, 0.45];
-    let runs: Vec<(&str, Box<dyn Fn() -> CompPoolRun>)> = vec![
+    let runs: Vec<(&str, MakeRun)> = vec![
         ("one device", Box::new(|| one_device(&config, &dir))),
         (
             "two devices",

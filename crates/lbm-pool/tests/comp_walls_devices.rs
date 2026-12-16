@@ -495,6 +495,9 @@ fn reference(forest: &Forest, sim: &CompWallSim, prm: &CompParams) -> Reference 
     Reference { ex, f, ms, walls, s, host0, nodes, nt }
 }
 
+/// F, M, A, E and `nu~` of the table nodes.
+type NodeBufs = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<i64>, Vec<f64>);
+
 /// F, M, A, E and `nu~` (empty without the Spalart-Allmaras model) of every table node of
 /// `walls`.
 fn node_values<E: CompWallExec>(
@@ -502,7 +505,7 @@ fn node_values<E: CompWallExec>(
     f: &mut E::CompStepFields,
     ms: &CompMultiStep,
     walls: &mut CompWalls<E::CompWall>,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<i64>, Vec<f64>) {
+) -> NodeBufs {
     (
         walls.get(ex, f, ms, LBM_WALL_COMP_BUF_F).unwrap(),
         walls.get(ex, f, ms, LBM_WALL_COMP_BUF_M).unwrap(),

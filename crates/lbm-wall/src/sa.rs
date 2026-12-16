@@ -175,6 +175,8 @@ pub fn step(nu: f64, x: f64, advected: f64, nb: &[f64; 6], omega: f64, d: f64) -
 /// mirror point behind the wall, the difference is carried as it is (`|y / y0| <= 1` in the
 /// quadratic part, which every point of the stencil at a plane wall keeps anyway). Without
 /// that bound a node whose `y0` is small reads its own difference back many times larger.
+// comparisons, as the kernel writes them (`sa.h`)
+#[allow(clippy::manual_clamp)]
 pub fn wall_curve(k: f64, y: f64, y0: f64, x0: f64) -> f64 {
     if y0 <= 0.0 {
         return k * y;
