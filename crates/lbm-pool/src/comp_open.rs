@@ -518,4 +518,14 @@ impl<E: CompOpenExec> CompDeviceHook<E> for CompOpen<E::CompOpen> {
         ex.comp_open_stages(&mut self.open, f, ms.parity(0), ms.params(0), o, &stages)?;
         Ok(after)
     }
+
+    /// The boundary, edge and band patches: the stages change the populations, E and A of the
+    /// layers' cells inside the box, which carry no bit of the wall mask.
+    fn touched(&self, l: usize) -> Vec<u64> {
+        if l != 0 {
+            return Vec::new();
+        }
+        let periodic = self.bx.periodic();
+        self.seeds.iter().filter_map(|&p| self.used.get(&key_of(&self.bx, periodic, p)).copied()).collect()
+    }
 }

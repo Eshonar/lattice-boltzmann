@@ -704,17 +704,6 @@ pub struct CompPoolRun {
 }
 
 // ==================== load movement: begin (amr_pool.md 14.40)
-/// The windows timed since the last plan, the mean of a window (C-D62).
-#[derive(Clone, Copy, Debug)]
-struct Timed {
-    /// Patches computed in the buffer.
-    moved: f64,
-    /// Seconds from the start of the window to the end of the home's own passes.
-    open: f64,
-    /// Seconds of the buffer's thread.
-    busy: f64,
-}
-
 /// Load movement between two devices of a run (`amr_pool.md` 14.40): in every window (two
 /// steps of the finest level) the patches of the lane's plan are computed in a transit buffer
 /// on another device and come back, with the bits they get at home.
@@ -725,10 +714,12 @@ struct Transit {
     buffer: usize,
     /// Slots of the buffer (C-D61).
     slots: u64,
-    /// Patches to move at most whatever the times say (the tests).
+    /// Patches of every level to move at most whatever the speeds say (the tests).
     fixed: Option<u64>,
-    /// The windows timed since the last plan.
-    timed: Option<Timed>,
+    /// What a patch costs the buffer's thread in a window of two steps and in one of one, as
+    /// measured when the run started or given in the case file (load_queue.md Q-D10); `None`:
+    /// the speeds alone say how many move.
+    cost: Option<[place::TransitCost; 2]>,
     // ==================== side rows (amr_pool.md 14.50, C-D81)
     /// What the rows that wait may take outside the home's pool.
     side: SideRoom,
@@ -776,7 +767,7 @@ impl Transit {
             buffer,
             slots,
             fixed,
-            timed: None,
+            cost: None,
             side: SideRoom::None,
         })
     }
@@ -1877,6 +1868,27 @@ fn level0_split(o: &Outline, caps: &[u64], rule: &Rule) -> Option<Vec<u64>> {
 }
 // ==================== placement: end
 
+/// The fields of `ex` with every slot of its pool at the free stream `df`, `a_inf`.
+fn free_stream_box<E: PoolDev>(ex: &mut E, s: &Setup, storage: Storage, df: &[f64; Q], a_inf: f64) -> Result<E::CompStepFields, SimError> {
+    let mut host = CompStepFields::new_aa(ex.capacity(PoolKind::Slots)?);
+    let mut bits = [0u64; Q];
+    cell::encode(storage, df, &mut bits)?;
+    for patch in host.f[0].as_chunks_mut::<{ Q * PATCH_CELLS }>().0 {
+        for (row, &b) in patch.as_chunks_mut::<PATCH_CELLS>().0.iter_mut().zip(&bits) {
+            row.fill(b);
+        }
+    }
+    host.comp.a.fill(a_inf);
+    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
+    // the model at its free stream far from every wall: its step is part of the speed
+    if s.sa() {
+        host.comp.enable_sa();
+        host.comp.nt.fill(s.params[0].sa_far);
+    }
+    // ==================== turbulence: end
+    Ok(ex.upload(&host)?)
+}
+
 /// The level-0 cell updates per second of `ex` stepping a periodic box of
 /// [`MEASURE_PATCHES`]³ level-0 patches at the free stream `df`, `a_inf` with the case's
 /// level-0 parameters and storage, one level (C-D39).
@@ -1892,27 +1904,7 @@ fn speed_of<E: PoolDev>(mut ex: E, s: &Setup, storage: Storage, df: &[f64; Q], a
     };
     tree::load(&mut ex, &level0_forest(tbox)?)?;
     let d = tree::derive(&mut ex, &tbox)?;
-    let cap = ex.capacity(PoolKind::Slots)?;
-    let mut host = CompStepFields::new_aa(cap);
-    let mut bits = [0u64; Q];
-    cell::encode(storage, df, &mut bits)?;
-    for s in 0..cap as usize {
-        for c in 0..PATCH_CELLS {
-            for (q, &b) in bits.iter().enumerate() {
-                host.f[0][(s * Q + q) * PATCH_CELLS + c] = b;
-            }
-            host.comp.a[s * PATCH_CELLS + c] = a_inf;
-        }
-    }
-    // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
-    // the model at its free stream far from every wall: its step is part of the speed
-    if s.sa() {
-        host.comp.enable_sa();
-        host.comp.nt.fill(s.params[0].sa_far);
-    }
-    // ==================== turbulence: end
-    let mut f = ex.upload(&host)?;
-    drop(host);
+    let mut f = free_stream_box(&mut ex, s, storage, df, a_inf)?;
     let mut ms = CompMultiStep::new(&mut ex, &mut f, &d, &s.params[..1], 0)?;
     ms.step(&mut ex, &mut f)?;
     ms.sync(&mut ex, &mut f)?;
@@ -1944,6 +1936,124 @@ fn speed_of<E: PoolDev>(mut ex: E, s: &Setup, storage: Storage, df: &[f64; Q], a
     Ok((best, first, windows))
     // ==================== settled speeds: end
 }
+
+// ==================== start benchmark: begin (docs/spec/load_queue.md, Q-D10)
+/// Chunks the box of [`lane_rates`] has at least: the first of a window finds every set of the
+/// buffer idle, the ones after it do not.
+const LANE_CHUNKS: f64 = 4.0;
+
+/// The rates of the lane `lane`, in bytes per second `[into the buffer, back]`, and a line for
+/// the log: a home `ex` of its own with at least [`LANE_CHUNKS`] chunks of the lane's buffer at
+/// the free stream, every patch of them computed in the buffer in every window. They are a
+/// refined cube, stepped in the windows of the finest level, or with `one` a box of level 0
+/// alone, stepped in those of the other levels, one step each (Q-D7). A rate is the bytes over
+/// the time the buffer's thread spends on that way: rows packed and sent, and on the way back
+/// the passes it waits for and the rows put into their places, so that the two ways together
+/// are the thread's whole time. The fastest window counts, once the windows stop getting faster
+/// (as for the speeds, C-D78).
+fn lane_rates<E: PoolDev + Send>(
+    mut ex: E,
+    lane: &mut Lane,
+    s: &Setup,
+    storage: Storage,
+    df: &[f64; Q],
+    a_inf: f64,
+    one: bool,
+) -> Result<([f64; 2], String), SimError>
+where
+    E::CompStepFields: Send,
+{
+    let slots = lane.exec.capacity();
+    let patches = LANE_CHUNKS * slots as f64 / place::transit_loaded(slots);
+    let forest = if one {
+        level0_forest(TreeBox {
+            n0: [patches.cbrt().ceil().max(3.0) as u32; 3],
+            periodic: [true; 3],
+        })?
+    } else {
+        // the refined cube and a layer of level-0 patches around it
+        let side = (patches / 8.0).cbrt().ceil().max(2.0) as u32;
+        let tbox = TreeBox {
+            n0: [side + 2; 3],
+            periodic: [true; 3],
+        };
+        let mut leaves = [Vec::new(), Vec::new()];
+        for z in 0..side + 2 {
+            for y in 0..side + 2 {
+                for x in 0..side + 2 {
+                    let at = [x, y, z];
+                    if at.iter().all(|&v| (1..=side).contains(&v)) {
+                        leaves[1].extend((0..8u32).map(|c| tree::morton_encode([0, 1, 2].map(|a| 2 * at[a] + (c >> a & 1)))));
+                    } else {
+                        leaves[0].push(tree::morton_encode(at));
+                    }
+                }
+            }
+        }
+        leaves.iter_mut().for_each(|v| v.sort_unstable());
+        Forest::from_leaves(tbox, &leaves, &[])?
+    };
+    tree::load(&mut ex, &forest)?;
+    let d = tree::derive(&mut ex, &forest.tbox)?;
+    let nl = d.n_levels();
+    let mut f = free_stream_box(&mut ex, s, storage, df, a_inf)?;
+    let ms = CompMultiStep::new(&mut ex, &mut f, &d, &s.params[..nl], nl as u8 - 1)?;
+    let mut dev = CompDevice { ex, f, ms, hook: comp_devices::NoHook };
+    dev.ms.set_reflux(Reflux::MassMomentum);
+    let mut devs: [&mut dyn CompStepDevice; 1] = [&mut dev];
+    let links = comp_devices::links(&mut devs)?;
+    comp_devices::restrict_all(&mut devs, &links)?;
+    let home = std::mem::replace(&mut lane.home, 0);
+    let mut run = || -> Result<([f64; 2], String), SimError> {
+        let mut most = vec![0; nl];
+        most[nl - 1] = u64::MAX;
+        comp_devices::plan_lane_levels(&mut devs, &links, lane, &most, 0)?;
+        let (moved, loaded, chunks) = (lane.plan().moved(), lane.plan().loaded(), lane.plan().chunks.len());
+        if moved == 0 {
+            return Err(SimError::Invalid("the benchmark of the transit buffer moves no patch".into()));
+        }
+        // the times the steps keep are those of this box: none are left for the run
+        let mut window = || -> Result<(f64, [f64; 2]), SimError> {
+            comp_devices::take_times();
+            // level 0 alone: a step at each parity
+            for _ in 0..if one { 2 } else { 1 } {
+                comp_devices::step_transit(&mut devs, &links, std::slice::from_mut(lane))?;
+            }
+            let t = comp_devices::take_times().transit;
+            let ways = [t.fill + t.load, t.compute + t.back];
+            Ok((ways[0] + ways[1], [t.bytes_up as f64 / ways[0], t.bytes_down as f64 / ways[1]]))
+        };
+        let since = Instant::now();
+        let (mut best, mut rates) = window()?;
+        let (first, mut windows, mut settled) = (best, 1u32, 0u32);
+        while settled < MEASURE_SETTLED && since.elapsed() < MEASURE_LIMIT {
+            let (time, r) = window()?;
+            windows += 1;
+            settled = if time < best / (1.0 + MEASURE_GAIN) { 0 } else { settled + 1 };
+            if time < best {
+                (best, rates) = (time, r);
+            }
+        }
+        // (with `one` two windows of the lane were timed together)
+        let each = moved as f64 * if one { 2.0 } else { 1.0 };
+        Ok((
+            rates,
+            format!(
+                "transit buffer on a box of {moved} moved patches, windows of {} ({loaded} loaded, {chunks} chunks; docs/spec/load_queue.md Q-D10): {:.2} GB/s into it, {:.2} GB/s back with its passes, {:.2} us a moved patch (the fastest of {windows} measurements; the first took {:.2} us a patch)",
+                if one { "one step" } else { "two steps" },
+                rates[0] * 1e-9,
+                rates[1] * 1e-9,
+                best / each * 1e6,
+                first / each * 1e6
+            ),
+        ))
+    };
+    let out = run();
+    lane.release();
+    lane.home = home;
+    out
+}
+// ==================== start benchmark: end
 
 // ==================== the pools of a run: begin (amr_pool.md 14.39, C-D49 to C-D53)
 /// A device before its step: the tree of the run, the trial tree and, once the tree is
@@ -2245,6 +2355,9 @@ fn sa_rows(rows: &[CompRows]) -> bool {
     rows.iter().any(|r| matches!(r, CompRows::Nt | CompRows::Dist))
 }
 
+/// Writes packed rows to slots of a device: `(device, slots, packed)`.
+type PutRows<'a> = dyn FnMut(usize, &[u64], &[u8]) -> Result<(), SimError> + 'a;
+
 /// The wall distance of the Spalart-Allmaras model in every patch every device holds
 /// ([`WallPlan::cell_distances`]), a piece of [`PIECE_PATCHES`] at a time: `put(d, slots,
 /// packed)` writes the packed rows `[CompRows::Dist]` of the slots `slots` on device `d`. The
@@ -2255,7 +2368,7 @@ fn sa_rows(rows: &[CompRows]) -> bool {
 fn wall_distances(
     walls: Option<&WallPlan>,
     layout: &Layout,
-    put: &mut dyn FnMut(usize, &[u64], &[u8]) -> Result<(), SimError>,
+    put: &mut PutRows<'_>,
 ) -> Result<(), SimError> {
     let Some(w) = walls else {
         return Ok(());
@@ -2266,11 +2379,11 @@ fn wall_distances(
         let patches: Vec<(u8, [u32; 3])> = piece.iter().map(|&k| (layout.level[k], Geo::coords(layout.level[k], layout.key[k]))).collect();
         let dist = &mut dist[..piece.len() * PATCH_CELLS];
         w.cell_distances(&patches, dist);
-        for d in 0..layout.slot.len() {
+        for (d, slot) in layout.slot.iter().enumerate() {
             let mut slots = Vec::new();
             let mut packed: Vec<f32> = Vec::new();
             for (j, &k) in piece.iter().enumerate() {
-                let s = layout.slot[d][k];
+                let s = slot[k];
                 if s != u64::MAX {
                     slots.push(s);
                     packed.extend_from_slice(&dist[j * PATCH_CELLS..(j + 1) * PATCH_CELLS]);
@@ -2855,9 +2968,22 @@ impl CompPoolRun {
         };
         // the speeds: given, or each device's on a box of one level (C-D39)
         let mut speed_notes: Vec<String> = Vec::new();
+        let bench = &config.devices.benchmark;
         let speed = match given {
             Some((s, _)) => s.to_vec(),
             None if nd == 1 => vec![1.0],
+            // ==================== start benchmark: begin (docs/spec/load_queue.md, Q-D10)
+            None if !bench.enabled => {
+                if bench.speeds.len() != nd {
+                    return Err(SimError::Invalid(format!(
+                        "devices.benchmark.speeds has {} values for the {nd} devices of the run ({})",
+                        bench.speeds.len(),
+                        devices.iter().map(|d| d.name(threads)).collect::<Vec<_>>().join(", ")
+                    )));
+                }
+                bench.speeds.iter().map(|v| v * 1e6).collect()
+            }
+            // ==================== start benchmark: end
             None => {
                 let mut speeds = Vec::with_capacity(nd);
                 for &d in devices {
@@ -2992,6 +3118,54 @@ impl CompPoolRun {
             Some(t) => {
                 let mut transit = Transit::new(devices, threads, t.home, t.buffer, t.slots, None, t.sa)?;
                 transit.side = side;
+                // ==================== start benchmark: begin (docs/spec/load_queue.md, Q-D10)
+                // [two steps, one step][into the buffer, back]
+                let rates: Option<[[f64; 2]; 2]> = if bench.enabled {
+                    let lane = &mut transit.lanes[0];
+                    let mut rates = [[0.0; 2]; 2];
+                    for (r, one) in rates.iter_mut().zip([false, true]) {
+                        let (v, line) = match devices[t.home] {
+                            PoolDevice::Gpu(index) => lane_rates(GpuTree::new(index, 1, 1)?, lane, &setup, storage, &df, a_inf, one)?,
+                            PoolDevice::Cpu => lane_rates(devices[t.home].cpu_tree(threads)?, lane, &setup, storage, &df, a_inf, one)?,
+                            PoolDevice::CpuNode(node) => {
+                                let _bound = lbm_pool::numa::bind_thread(node).ok();
+                                lane_rates(devices[t.home].cpu_tree(threads)?, lane, &setup, storage, &df, a_inf, one)?
+                            }
+                        };
+                        notes.push(line);
+                        *r = v;
+                    }
+                    Some(rates)
+                } else {
+                    let both = |up: Option<f64>, down: Option<f64>| up.zip(down).map(|(up, down)| [up * 1e9, down * 1e9]);
+                    both(bench.to_buffer, bench.from_buffer).map(|two| {
+                        let one = both(bench.to_buffer_one_step.or(bench.to_buffer), bench.from_buffer_one_step.or(bench.from_buffer));
+                        [two, one.unwrap_or(two)]
+                    })
+                };
+                let rows = TransitRows { sa: t.sa };
+                transit.cost = rates.map(|r| {
+                    r.map(|[up, down]| place::TransitCost {
+                        up: rows.up_bytes() as f64 / up,
+                        down: rows.down_bytes() as f64 / down,
+                    })
+                });
+                // the values in the form of the case file
+                let list: Vec<String> = rule.speed.iter().map(|v| format!("{:.2}", v * 1e-6)).collect();
+                let ways = rates.map_or(String::new(), |[two, one]| {
+                    format!(
+                        "\nto_buffer = {:.2}\nfrom_buffer = {:.2}\nto_buffer_one_step = {:.2}\nfrom_buffer_one_step = {:.2}",
+                        two[0] * 1e-9,
+                        two[1] * 1e-9,
+                        one[0] * 1e-9,
+                        one[1] * 1e-9
+                    )
+                });
+                notes.push(format!(
+                    "the patches are shared by these values until the run ends (docs/spec/load_queue.md Q-D10); to start with them and without the benchmark:\n[devices.benchmark]\nenabled = false\nspeeds = [{}]{ways}",
+                    list.join(", ")
+                ));
+                // ==================== start benchmark: end
                 Some(transit)
             }
             None => None,
@@ -3136,13 +3310,8 @@ impl CompPoolRun {
         // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
         if run.setup.sa() {
             run.notes.push(format!(
-                "turbulence: Spalart-Allmaras model without shielding (docs/spec/turbulence.md), nu~ of the free stream {SA_FREE_STREAM} nu, {} B per cell{}",
-                run.setup.cell_bytes(),
-                if run.kinds.len() > 1 {
-                    "; no load movement between the devices with the model yet"
-                } else {
-                    ""
-                }
+                "turbulence: Spalart-Allmaras model without shielding (docs/spec/turbulence.md), nu~ of the free stream {SA_FREE_STREAM} nu, {} B per cell",
+                run.setup.cell_bytes()
             ));
         }
         // ==================== turbulence: end
@@ -3151,74 +3320,127 @@ impl CompPoolRun {
 
     // ==================== load movement: begin (amr_pool.md 14.40)
     /// Plans the lane for the present patch list (after the start, every regrid and every
-    /// restore): how many patches of the finest level of the home move in a window (C-D62),
+    /// restore): how many patches of every level of the home move in a window of the level, so
+    /// that both devices end it together by the values of the start (load_queue.md Q-D8, Q-D10),
     /// fewer when the rows that wait during a window would not fit the free slots of the
-    /// home's pool and the host memory free now (C-D64, C-D81). Returns a line for the log.
+    /// home's pool and the host memory free now (C-D64, C-D81). Returns lines for the log.
     fn plan_transit(&mut self) -> Result<Option<String>, SimError> {
         let Some(t) = self.transit.as_mut() else {
             return Ok(None);
         };
         let (home, buffer) = (t.lanes[0].home, t.buffer);
         let levels = on_pool!(&self.devs[0], p => p.dev.ms.derived().n_levels());
-        let fine = levels.saturating_sub(1);
-        let (mut n_home, mut n_buffer) = (0u64, 0u64);
-        if levels > 1 {
-            for k in self.layout.with_role(REAL) {
-                if usize::from(self.layout.level[k]) == fine {
-                    let o = usize::from(self.layout.owner[k]);
-                    n_home += u64::from(o == home);
-                    n_buffer += u64::from(o == buffer);
-                }
-            }
+        // the real patches of every level on both ends
+        let mut n = vec![[0u64; 2]; levels];
+        for k in self.layout.with_role(REAL) {
+            let o = usize::from(self.layout.owner[k]);
+            let at = &mut n[usize::from(self.layout.level[k])];
+            at[0] += u64::from(o == home);
+            at[1] += u64::from(o == buffer);
         }
-        let (sh, sb) = (self.rule.speed[home], self.rule.speed[buffer]);
-        let (asked, by) = match (t.fixed, t.timed.take()) {
-            (Some(x), _) => (x, "given"),
-            (None, Some(w)) if w.moved > 0.0 => (
-                place::transit_moved(w.moved, w.open, w.busy, self.rule.measured.then_some(sh), n_home),
-                "the times of the last windows",
-            ),
-            (None, _) => (place::transit_moved_first(n_home, n_buffer, sh, sb), "the speeds of both devices"),
+        // ==================== start benchmark: begin (docs/spec/load_queue.md, Q-D10)
+        // both ends end a window together, by the speeds and the costs of the start
+        let mut ends: Vec<place::TransitEnds> = n
+            .iter()
+            .enumerate()
+            .map(|(l, &[n_home, n_buffer])| {
+                let steps = if l > 0 && l + 1 == levels { 2 } else { 1 };
+                place::TransitEnds {
+                    steps,
+                    n_home,
+                    n_buffer,
+                    s_home: self.rule.speed[home],
+                    s_buffer: self.rule.speed[buffer],
+                    ring: 0,
+                    loaded: place::transit_loaded(t.slots),
+                    back: 0.0,
+                    twice: 0.0,
+                    cost: t.cost.map(|c| c[2 - steps]),
+                }
+            })
+            .collect();
+        let by = match (t.fixed, t.cost) {
+            (Some(_), _) => "given",
+            (None, Some(_)) => "by the speeds of both devices and the buffer's ways (load_queue.md Q-D10)",
+            (None, None) => "by the speeds of both devices",
         };
+        let mut asked: Vec<u64> = ends.iter().map(|e| t.fixed.unwrap_or_else(|| place::transit_share(e))).collect();
+        // ==================== start benchmark: end
         // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
         // the memory of the old plan's side rows is free before the host is asked
         t.lanes[0].release();
         let side = t.side.bytes();
-        comp_devices::plan_lane(&mut dyns(&mut self.devs), &self.links, &mut t.lanes[0], asked, side)?;
+        comp_devices::plan_lane_levels(&mut dyns(&mut self.devs), &self.links, &mut t.lanes[0], &asked, side)?;
+        // ==================== start benchmark: begin (docs/spec/load_queue.md, Q-D10)
+        // once more with the rings and the loads the plans themselves have
+        if t.fixed.is_none() && t.cost.is_some() {
+            let mut again = false;
+            for ((e, a), p) in ends.iter_mut().zip(&mut asked).zip(t.lanes[0].plans()) {
+                let moved = p.moved();
+                if moved == 0 {
+                    continue;
+                }
+                let each = |v: u64| v as f64 / moved as f64;
+                (e.ring, e.loaded, e.back, e.twice) = (p.ring.len() as u64, each(p.loaded()), each(p.back()), each(p.twice()));
+                let x = place::transit_share(e);
+                // more than the last plan found to move is no new plan
+                if x < moved || (x > *a && !p.short && moved == *a) {
+                    *a = x;
+                    again = true;
+                }
+            }
+            if again {
+                t.lanes[0].release();
+                comp_devices::plan_lane_levels(&mut dyns(&mut self.devs), &self.links, &mut t.lanes[0], &asked, side)?;
+            }
+        }
+        // ==================== start benchmark: end
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-        let p = t.lanes[0].plan();
-        let outside = match (p.side_rows(), t.lanes[0].side_refused()) {
+        let lane = &t.lanes[0];
+        let outside = match (lane.side_bytes(), lane.side_refused()) {
             (0, 0) => String::new(),
-            (0, refused) => format!("; the host did not give the {:.2} GiB for rows outside the pool, so fewer patches move", gib(refused)),
-            (rows, _) => format!(
-                " and {rows} in {:.2} GiB of host memory outside the pool, held until the next regrid ({:.2} GiB of it could be taken, amr_pool.md 14.50)",
-                gib(p.side_bytes()),
+            (0, refused) => format!(". The host did not give the {:.2} GiB for rows outside the pool, so fewer patches move", gib(refused)),
+            (held, _) => format!(
+                ". Outside the pool rows wait in {:.2} GiB of host memory, held until the next regrid ({:.2} GiB of it could be taken, amr_pool.md 14.50)",
+                gib(held),
                 gib(side)
             ),
         };
         // ==================== side rows: end
+        let mut lines = String::new();
+        for (l, p) in lane.plans().iter().enumerate().rev().filter(|&(l, p)| asked[l] > 0 && p.candidates > 0) {
+            lines += &format!(
+                "\n  level {l}: {} of {} patches ({} asked for, {} may move{}), {} chunks with {} patches loaded ({} computed twice; {} and {} interface patches), {} ghosts and covered patches come back, the home computes {} again; {} rows wait, {} outside the pool",
+                p.moved(),
+                p.candidates,
+                asked[l],
+                p.eligible,
+                if p.short { ", fewer for the rows that wait to fit their places" } else { "" },
+                p.chunks.len(),
+                p.loaded(),
+                p.twice(),
+                p.ifaces.len(),
+                p.coarse.len(),
+                p.back(),
+                p.ring.len(),
+                p.waiting(),
+                p.side_rows(),
+            );
+        }
         Ok(Some(format!(
-            "load movement (amr_pool.md 14.40): {} of the {n_home} patches of level {fine} of {} are computed on {} in every window, in {} chunks of its buffer of {} slots with {} patches loaded ({} may move; {asked} asked for by {by}{}); {} rows wait, {} in the {} slots of {} that hold no patch{outside}",
-            p.moved(),
+            "load movement (amr_pool.md 14.40, load_queue.md Q-D2, Q-D7): patches of {} are computed on {} in every window, in its buffer of {} slots, their number {by}; {} slots of the pool hold no patch{outside}{lines}",
             self.kinds[home].name(self.threads),
             self.kinds[buffer].name(self.threads),
-            p.chunks.len(),
             t.slots,
-            p.loaded(),
-            p.eligible,
-            if p.short { ", fewer for the rows that wait to fit their places" } else { "" },
-            p.waiting(),
-            p.waiting() - p.side_rows(),
-            p.free,
-            self.kinds[home].name(self.threads)
+            lane.plan().free,
         )))
     }
 
     /// Load movement between two devices of the run whatever its memory asks for (the tests;
-    /// `amr_pool.md` 14.40): patches of the finest level of device `home` are computed in a
-    /// buffer of `slots` slots on device `buffer`, at most `moved` in a window (`None`: as
-    /// many as end the windows of both devices together, C-D62). The state stays that of one
-    /// device, bit for bit. Returns the line of the plan.
+    /// `amr_pool.md` 14.40): patches of every level of device `home` are computed in a buffer of
+    /// `slots` slots on device `buffer`, at most `moved` of a level in a window (`None`: as many
+    /// as end the windows of both devices together, load_queue.md Q-D10). The state stays that
+    /// of one device, bit for bit. Returns the lines of the plan.
     pub fn set_transit(&mut self, home: usize, buffer: usize, slots: u64, moved: Option<u64>) -> Result<Option<String>, SimError> {
         let nd = self.kinds.len();
         if home >= nd || buffer >= nd {
@@ -3243,21 +3465,29 @@ impl CompPoolRun {
         self.plan_transit()
     }
 
-    /// The rows of the lane's plan that wait outside the home's pool, kept and held, and the
-    /// bytes of host memory the lane holds for them (`None` without a lane).
+    /// The rows of the lane's plan of the finest level that wait outside the home's pool, kept
+    /// and held, and the bytes of host memory the lane holds for the rows of every level (`None`
+    /// without a lane).
     pub fn transit_side(&self) -> Option<[u64; 3]> {
         let lane = &self.transit.as_ref()?.lanes[0];
         Some([lane.plan().side_kept, lane.plan().side_held, lane.side_bytes()])
     }
     // ==================== side rows: end
 
-    /// The lane's plan of the present patch list: the patches computed in the buffer in every
-    /// window, those loaded for them, the chunks, the patches that may move, the rows that
-    /// wait during a window (in free slots of the home and outside its pool,
+    /// The lane's plan of the present patch list for the finest level: the patches computed in
+    /// the buffer in every window, those loaded for them, the chunks, the patches that may move,
+    /// the rows that wait during a window (in free slots of the home and outside its pool,
     /// [`CompPoolRun::transit_side`]), and those free slots (`None` without a lane).
     pub fn transit_plan(&self) -> Option<[u64; 6]> {
         let p = self.transit.as_ref()?.lanes[0].plan();
         Some([p.moved(), p.loaded(), p.chunks.len() as u64, p.eligible, p.waiting(), p.free])
+    }
+
+    /// The patches of every level computed in the buffer in a window of the level, and those
+    /// the home owns (`None` without a lane).
+    pub fn transit_levels(&self) -> Option<Vec<[u64; 2]>> {
+        let lane = &self.transit.as_ref()?.lanes[0];
+        Some(lane.plans().iter().map(|p| [p.moved(), p.candidates]).collect())
     }
     // ==================== load movement: end
 
@@ -5314,7 +5544,6 @@ impl CompPoolRun {
             for lane in &mut t.lanes {
                 lane.release();
             }
-            t.timed = None;
         }
         // ==================== load movement: end
         self.devs.clear();
@@ -5663,20 +5892,33 @@ impl CompPoolRun {
             .collect();
         let levels: Vec<String> = t.level.iter().enumerate().map(|(l, s)| format!("{l}: {:.3}", s / n)).collect();
         // ==================== load movement: begin (amr_pool.md 14.40)
-        // the windows of the lane: what the next plan reads (C-D62), and a part of the line
+        // the windows of the lane: a part of the line
         let mut lane = String::new();
-        if let Some(tr) = &mut self.transit {
+        if let Some(tr) = &self.transit {
             let w = &t.transit;
             if w.windows > 0 {
                 let nw = w.windows as f64;
-                tr.timed = Some(Timed {
-                    moved: w.moved as f64 / nw,
-                    open: w.open / nw,
-                    busy: (w.fill + w.load + w.compute + w.back) / nw,
-                });
+                let by_level: Vec<String> = w
+                    .levels
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.windows > 0)
+                    .map(|(l, v)| {
+                        let of = v.windows as f64;
+                        format!(
+                            "{l}: {:.0} windows of {:.0} patches ({:.0} loaded), open {:.3}, wait {:.3}",
+                            of / n,
+                            v.moved as f64 / of,
+                            v.loaded as f64 / of,
+                            v.open / n,
+                            v.wait / n
+                        )
+                    })
+                    .collect();
                 lane = format!(
-                    "; load movement (14.40): {:.0} windows, {:.0} patches a window ({:.0} loaded), {:.1} MB to the buffer and {:.1} MB back; {}: rows kept {:.3}, windows open {:.3}, waits for the buffer {:.3}, rows put back {:.3}; the buffer on {}: rows packed {:.3}, loaded {:.3}, passes and the way back {:.3}, rows put home {:.3}",
+                    "; load movement (14.40): {:.0} windows (by level {}), {:.0} patches a window ({:.0} loaded), {:.1} MB to the buffer and {:.1} MB back; {}: rows kept {:.3}, windows open {:.3}, waits for the buffer {:.3}, rows put back {:.3}; the buffer on {}: rows packed {:.3}, loaded {:.3}, passes and the way back {:.3}, rows put home {:.3}",
                     nw / n,
+                    by_level.join("; "),
                     w.moved as f64 / nw,
                     w.loaded as f64 / nw,
                     w.bytes_up as f64 / n * 1e-6,
@@ -5695,8 +5937,20 @@ impl CompPoolRun {
             }
         }
         // ==================== load movement: end
+        // the operations one by one (LBM_STEP_OPS, a diagnosis)
+        let mut ops = t.ops;
+        ops.sort_by_key(|&((d, l, _), _)| (d, l));
+        let mut by_op = String::new();
+        let mut at = None;
+        for ((d, l, kind), s) in ops {
+            if at != Some((d, l)) {
+                by_op += &format!("\n  {} level {l}:", self.kinds[d].name(self.threads));
+                at = Some((d, l));
+            }
+            by_op += &format!(" {kind} {:.3},", s / n);
+        }
         Some(format!(
-            "step times (s per level-0 step over {} steps, amr_pool.md 14.33): {:.3} in all; {}; {} exchanges ({:.1} MB); by level {}{lane}{followed}",
+            "step times (s per level-0 step over {} steps, amr_pool.md 14.33): {:.3} in all; {}; {} exchanges ({:.1} MB); by level {}{lane}{by_op}{followed}",
             t.steps,
             t.total / n,
             devices.join("; "),

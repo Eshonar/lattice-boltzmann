@@ -29,6 +29,13 @@ int32_t lbm_pool_gpu_scatter_rows(int32_t device, void* base, uint64_t row_bytes
                                   uint64_t n_rows, const uint64_t* slots, uint64_t n,
                                   const void* packed);
 
+// GPU, queued on `stream` (lbm_pool_gpu_stream_new) without waiting and without an allocation
+// (docs/spec/load_queue.md Q-D11): the gather (`gather` != 0) or the scatter above. A slot
+// outside the rows is left out and sets `*bad` (device memory, written only then) to 1.
+int32_t lbm_pool_gpu_rows_queue(int32_t device, void* stream, void* base, uint64_t row_bytes,
+                                uint64_t n_rows, const uint64_t* slots, uint64_t n, void* packed,
+                                int32_t gather, uint32_t* bad);
+
 #ifdef __cplusplus
 }
 #endif

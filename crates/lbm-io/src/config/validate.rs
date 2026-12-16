@@ -1276,6 +1276,28 @@ impl Config {
                 ),
             );
         }
+        // ==================== start benchmark: begin (docs/spec/load_queue.md, Q-D10)
+        let m = &d.benchmark;
+        for &v in &m.speeds {
+            issues.positive("devices.benchmark.speeds", v);
+        }
+        for (key, v) in [
+            ("devices.benchmark.to_buffer", m.to_buffer),
+            ("devices.benchmark.from_buffer", m.from_buffer),
+            ("devices.benchmark.to_buffer_one_step", m.to_buffer_one_step),
+            ("devices.benchmark.from_buffer_one_step", m.from_buffer_one_step),
+        ] {
+            if let Some(v) = v {
+                issues.positive(key, v);
+            }
+        }
+        if !m.enabled && m.speeds.is_empty() {
+            issues.add(
+                "devices.benchmark.speeds",
+                "give the speed of every device (million cell updates per second: the GPUs of devices.gpus, then the CPU), or set devices.benchmark.enabled = true to measure them when the run starts",
+            );
+        }
+        // ==================== start benchmark: end
         let b = &d.balance;
         if b.window == 0 {
             issues.add(

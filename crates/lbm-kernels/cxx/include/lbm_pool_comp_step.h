@@ -84,7 +84,7 @@ typedef struct lbm_pool_comp_fields {
 //
 // Load movement (14.40): a slot of role LBM_POOL_SLOT_AWAY is skipped by every pass; the cells
 // of a slot of role LBM_POOL_SLOT_RING are real cells valid to depth V = 4 at parity 0 and 2 at
-// parity 1: M (arg as for real cells) to depth V, the collision as for a ghost of that depth,
+// parity 1 (so for LBM_POOL_SLOT_COVERED_RING, a covered patch): M (arg as for real cells) to depth V, the collision as for a ghost of that depth,
 // the faces with a cell within V - 2 and the energy of the cells within V - 2. `slots` null:
 // the slots [begin, end) themselves (fields of no tree, f->nbr the caller's table).
 int32_t lbm_pool_cpu_comp_pass(const lbm_pool_comp_fields* f, int32_t pass, int32_t arg,
@@ -119,12 +119,44 @@ int32_t lbm_pool_cpu_comp_restrict(const lbm_pool_comp_fields* f, int32_t fine_p
 // accumulators eacc beside acc (section 14.7). APPLY puts the mass and momentum correction
 // into F with comp_reflux_cell (theta of M) and corrects E and r with reflux_energy, n_child
 // = N of the fine level. `params`: those of the level whose F the pass reads (its storage, and
-// whether it keeps the total energy).
+// whether it keeps the total energy). `at` null: the interfaces i themselves; else the
+// interfaces at[i] (entries of `nodes` and of the accumulators), each once: those a window of
+// load movement leaves at home (docs/spec/load_queue.md Q-D2).
 int32_t lbm_pool_cpu_comp_reflux(const lbm_pool_tree_view* t, const lbm_pool_comp_fields* f,
                                  int32_t pass, int32_t arg, int32_t coarse_parity,
-                                 int32_t fine_parity, const uint64_t* nodes, uint64_t begin,
-                                 uint64_t end, double* acc, int64_t* eacc,
+                                 int32_t fine_parity, const uint64_t* nodes, const uint64_t* at,
+                                 uint64_t begin, uint64_t end, double* acc, int64_t* eacc,
                                  const lbm_comp_params* params, uint32_t n_child);
+
+// One interface patch whose fine refluxing passes a transit buffer runs (load movement,
+// docs/spec/load_queue.md Q-D2): what they read of the coarse level, made by the home.
+typedef struct lbm_pool_moved_iface {
+    lbm_nbr_t kids[8];        // its ghost children in octant order: slots of the buffer, -1: none
+    uint64_t near_covered;    // bit c: cell c has a covered cell among its 26 neighbours
+    uint64_t face_covered[6]; // bit c of [2 axis + (+side)]: cell c is fluid and the cell across
+                              // that face is a fluid cell of a covered patch
+} lbm_pool_moved_iface;
+
+// The fine refluxing pass after fine step `sub` (the fine level then at `fine_parity`) of the
+// interfaces [begin, end) in the fields `f` of a transit buffer, which hold the fine level only:
+// acc[i][4][64] (mass, momentum) and eacc[i][64] take what lbm_pool_cpu_comp_reflux with
+// LBM_POOL_REFLUX_FINE adds to acc[i][4 .. 8] and eacc[i][1] at home. `sub` 0 starts them at
+// zero. Every real patch within the 26 neighbours of the ghost children must be a slot of role
+// LBM_POOL_SLOT_REAL with its own 26 neighbours in the buffer.
+int32_t lbm_pool_cpu_comp_moved_fine(const lbm_pool_comp_fields* f, int32_t sub,
+                                     int32_t fine_parity, const lbm_pool_moved_iface* ifaces,
+                                     uint64_t begin, uint64_t end, double* acc, int64_t* eacc,
+                                     const lbm_comp_params* params);
+
+// The coarse refluxing pass after a step of the level (then at `coarse_parity`) of the interface
+// patches slots[i], i in [begin, end), in the fields `f` of a transit buffer, which hold that
+// level only (docs/spec/load_queue.md Q-D7): acc[i][4][64] and eacc[i][64] take what
+// lbm_pool_cpu_comp_reflux with LBM_POOL_REFLUX_COARSE leaves in acc[i][0 .. 4] and eacc[i][0] at
+// home. The patches must be slots of role LBM_POOL_SLOT_REAL with their own 26 neighbours in the
+// buffer, the covered ones of role LBM_POOL_SLOT_COVERED_RING.
+int32_t lbm_pool_cpu_comp_moved_coarse(const lbm_pool_comp_fields* f, int32_t coarse_parity,
+                                       const int64_t* slots, uint64_t begin, uint64_t end,
+                                       double* acc, int64_t* eacc, const lbm_comp_params* params);
 
 // The F move of a regrid (section 14.12), between the derive and the finish, after the move of
 // E, r and A of the same nodes (lbm_pool_move_comp.h): the nodes list[i], i in [begin, end), all
@@ -186,11 +218,13 @@ int32_t lbm_pool_tree_gpu_comp_restrict(lbm_pool_tree_gpu* t, const lbm_pool_com
                                         uint64_t* counter);
 
 // lbm_pool_cpu_comp_reflux over LBM_POOL_LIST_REFLUX[begin, begin + n); acc and eacc (device)
-// hold the n entries.
+// hold the n entries. `at` (device) null: all of them; else the n_at entries at[0 .. n_at), each
+// below n.
 int32_t lbm_pool_tree_gpu_comp_reflux(lbm_pool_tree_gpu* t, const lbm_pool_comp_fields* f,
                                       int32_t pass, int32_t arg, int32_t coarse_parity,
                                       int32_t fine_parity, uint64_t begin, uint64_t n,
-                                      double* acc, int64_t* eacc,
+                                      const uint64_t* at, uint64_t n_at, double* acc,
+                                      int64_t* eacc,
                                       const lbm_comp_params* params, uint32_t n_child,
                                       uint64_t* counter);
 
@@ -238,6 +272,22 @@ int32_t lbm_pool_gpu_comp_pass_range(int32_t device, void* stream, const lbm_poo
                                      int32_t pass, int32_t arg, int32_t parity, uint64_t begin,
                                      uint64_t n, const lbm_comp_params* params,
                                      uint64_t* counter);
+
+// lbm_pool_cpu_comp_moved_fine for the interfaces [0, n) (`ifaces`, `acc` and `eacc` device
+// memory), queued on `stream`. *counter (device) as for the tree's passes.
+int32_t lbm_pool_gpu_comp_moved_fine(int32_t device, void* stream, const lbm_pool_comp_fields* f,
+                                     int32_t sub, int32_t fine_parity,
+                                     const lbm_pool_moved_iface* ifaces, uint64_t n, double* acc,
+                                     int64_t* eacc, const lbm_comp_params* params,
+                                     uint64_t* counter);
+
+// lbm_pool_cpu_comp_moved_coarse for the patches slots[0 .. n) (`slots`, `acc` and `eacc` device
+// memory), queued on `stream`. *counter (device) as for the tree's passes.
+int32_t lbm_pool_gpu_comp_moved_coarse(int32_t device, void* stream,
+                                       const lbm_pool_comp_fields* f, int32_t coarse_parity,
+                                       const int64_t* slots, uint64_t n, double* acc,
+                                       int64_t* eacc, const lbm_comp_params* params,
+                                       uint64_t* counter);
 
 // ------------------------------------------------------------- the wall stages (W4, 14.21)
 //

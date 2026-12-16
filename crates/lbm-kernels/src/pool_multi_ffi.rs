@@ -41,4 +41,16 @@ unsafe extern "C" {
         n: u64,
         packed: *const c_void,
     ) -> i32;
+    pub fn lbm_pool_gpu_rows_queue(
+        device: i32,
+        stream: *mut c_void,
+        base: *mut c_void,
+        row_bytes: u64,
+        n_rows: u64,
+        slots: *const u64,
+        n: u64,
+        packed: *mut c_void,
+        gather: i32,
+        bad: *mut u32,
+    ) -> i32;
 }

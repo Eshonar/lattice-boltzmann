@@ -244,9 +244,6 @@ pub fn host_memory() -> Option<HostMemory> {
 /// it (the layer of one patch on each face of a cube of `n`).
 const CHUNK_FACES: f64 = 6.0;
 
-/// Cell updates of one patch in a window (two steps of its level).
-const WINDOW_UPDATES: f64 = 2.0 * PATCH_CELLS as f64;
-
 /// The ends of the lane of load movement, `(home, buffer)` (C-D62). The buffer is on the
 /// device whose pool holds the fewest slots for its speed: its memory ends before its time
 /// does, so it is the device that waits. The patches that move are those of the device whose
@@ -293,43 +290,67 @@ pub fn transit_slots(n_home: u64, w: f64, sets: u64) -> u64 {
     lo
 }
 
-/// Patches of the home that move in a window before any window was timed (C-D62): the home
-/// (speed `s_home`, `n_home` patches of the finest level) and the buffer's device (`s_buffer`,
-/// `n_buffer` patches of the finest level of its own) end the window together when
-///
-/// ```text
-/// (n_home - X) / s_home = (n_buffer + X) / s_buffer
-/// ```
-///
-/// The rings and the way of the rows are left to the times of the first windows
-/// ([`transit_moved`]).
-pub fn transit_moved_first(n_home: u64, n_buffer: u64, s_home: f64, s_buffer: f64) -> u64 {
-    if !(s_home > 0.0 && s_buffer > 0.0) {
-        return 0;
-    }
-    let x = (n_home as f64 / s_home - n_buffer as f64 / s_buffer) / (1.0 / s_home + 1.0 / s_buffer);
-    if x > 0.0 { (x.round() as u64).min(n_home) } else { 0 }
+/// What a patch costs the thread of a transit buffer in a window, in seconds, as measured when
+/// the run starts (`docs/spec/load_queue.md` Q-D10). Windows of two steps and of one have costs
+/// of their own: the passes take half as long in the second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitCost {
+    /// Every patch loaded: its rows packed in host memory and sent.
+    pub up: f64,
+    /// Every patch whose rows come back: the passes the thread waits for, its rows back and in
+    /// their places.
+    pub down: f64,
 }
 
-/// Patches of the home that move in a window, from the windows timed since the last plan
-/// (C-D62): with `moved` patches in a window the home's own passes took `open` seconds and the
-/// buffer's thread `busy` seconds. Both end together where the home's time, which falls by
-/// `WINDOW_UPDATES / s_home` for every patch that leaves, meets the buffer's, which grows by
-/// `busy / moved`: one step of Newton's method from the windows that were timed. `s_home` is
-/// the home's speed in cell updates per second; `None` (speeds given as shares) takes the
-/// home's time for a patch from the windows, `open` over the patches that stayed.
-pub fn transit_moved(moved: f64, open: f64, busy: f64, s_home: Option<f64>, n_home: u64) -> u64 {
-    if !(moved > 0.0 && open.is_finite() && busy.is_finite()) {
+/// Patches loaded for every patch a chunk of a buffer of `slots` slots computes, before a plan
+/// says it (the model of [`transit_slots`]).
+pub fn transit_loaded(slots: u64) -> f64 {
+    1.0 + CHUNK_FACES / (slots.max(1) as f64).cbrt()
+}
+
+/// The two ends of a window of load movement (`docs/spec/load_queue.md` Q-D10).
+#[derive(Clone, Copy, Debug)]
+pub struct TransitEnds {
+    /// Steps of the level in the window: two on the finest level, one on the others (Q-D7).
+    pub steps: usize,
+    /// Real patches of the level of the home and of the buffer's device.
+    pub n_home: u64,
+    pub n_buffer: u64,
+    /// Their speeds in cell updates per second (or their shares, without `cost`).
+    pub s_home: f64,
+    pub s_buffer: f64,
+    /// Patches the home computes again beside those that move (the plan's rings).
+    pub ring: u64,
+    /// For every patch that moves: patches loaded, ghosts and covered patches whose rows come
+    /// back with it, and patches computed in the buffer for others alone.
+    pub loaded: f64,
+    pub back: f64,
+    pub twice: f64,
+    /// What the buffer's thread takes for them; `None`: the passes at the speed `s_buffer`
+    /// alone.
+    pub cost: Option<TransitCost>,
+}
+
+/// Patches of the home that move in a window: the home and the buffer's device end it
+/// together when
+///
+/// ```text
+/// (n_home - X + ring) w / s_home
+///     = n_buffer w / s_buffer + X (loaded up + (1 + back) down + twice w / s_buffer)
+/// ```
+///
+/// with `w` the cell updates of a patch in a window. Everything in it is known before the
+/// step: the patch list, the plan, and the values measured when the run starts. No time of a
+/// step enters (user decision 2026-12-16).
+pub fn transit_share(e: &TransitEnds) -> u64 {
+    if !(e.s_home > 0.0 && e.s_buffer > 0.0) {
         return 0;
     }
-    let stayed = n_home as f64 - moved;
-    let home = match s_home {
-        Some(s) if s > 0.0 => WINDOW_UPDATES / s,
-        _ if stayed >= 1.0 => open / stayed,
-        _ => busy / moved,
-    };
-    let x = moved + (open - busy) / (home + busy / moved);
-    if x > 0.0 { (x.round() as u64).min(n_home) } else { 0 }
+    let w = (e.steps * PATCH_CELLS) as f64;
+    let (home, own) = (w / e.s_home, w / e.s_buffer);
+    let moved = e.cost.map_or(own, |c| e.loaded * c.up + (1.0 + e.back) * c.down) + e.twice * own;
+    let x = ((e.n_home + e.ring) as f64 * home - e.n_buffer as f64 * own) / (home + moved);
+    if x > 0.0 { (x.round() as u64).min(e.n_home) } else { 0 }
 }
 // ==================== load movement: end
 
@@ -568,28 +589,69 @@ mod tests {
     }
 
     #[test]
-    fn transit_moved_meets_both_ends() {
-        // the first plan: both ends take as long
-        let x = transit_moved_first(300_000, 547_000, 4.3e6, 37.3e6);
+    fn transit_share_meets_both_ends() {
+        let e = TransitEnds {
+            steps: 2,
+            n_home: 300_000,
+            n_buffer: 547_000,
+            s_home: 4.3e6,
+            s_buffer: 37.3e6,
+            ring: 0,
+            loaded: 1.0,
+            back: 0.0,
+            twice: 0.0,
+            cost: None,
+        };
+        // speeds alone: both ends take as long
+        let x = transit_share(&e);
         let (a, t) = ((300_000 - x) as f64 / 4.3e6, (547_000 + x) as f64 / 37.3e6);
         assert!((a - t).abs() < 1e-5 * a, "{x}: {a} {t}");
-        assert_eq!(transit_moved_first(1000, 100_000, 1.0, 10.0), 0);
-        assert_eq!(transit_moved_first(1000, 0, 1.0, 0.0), 0);
-        assert_eq!(transit_moved_first(1000, 0, 1.0, 1e30), 1000);
-        // timed windows: a home of 128 / s seconds a patch and a buffer of r seconds a patch
-        // meet in one step when both are linear
-        let (s, r, n) = (4.3e6, 12e-6, 300_000u64);
-        let home = |x: f64| 128.0 / s * (n as f64 - x);
-        let mut x = 100_000.0;
-        let first = x;
-        x = transit_moved(x, home(x), r * x, Some(s), n) as f64;
-        assert!((home(x) - r * x).abs() < 1e-4 * home(x), "{x}");
-        // the same from the windows alone (speeds given as shares)
-        let y = transit_moved(first, home(first), r * first, None, n) as f64;
-        assert!((y - x).abs() <= 1.0, "{y} {x}");
-        // nothing timed, all of the home at most
-        assert_eq!(transit_moved(0.0, 1.0, 0.0, Some(s), n), 0);
-        assert_eq!(transit_moved(10.0, 100.0, 1e-9, Some(s), 50), 50);
+        let e0 = TransitEnds {
+            n_home: 1000,
+            n_buffer: 0,
+            s_home: 1.0,
+            s_buffer: 1e30,
+            ..e
+        };
+        assert_eq!(transit_share(&e0), 1000);
+        assert_eq!(transit_share(&TransitEnds { s_buffer: 0.0, ..e0 }), 0);
+        assert_eq!(transit_share(&TransitEnds { n_buffer: 100_000, s_buffer: 10.0, ..e0 }), 0);
+        // with the ways of the rows and the rings
+        let cost = TransitCost { up: 1.8e-6, down: 3.1e-6 };
+        let e = TransitEnds {
+            steps: 2,
+            n_home: 800_000,
+            n_buffer: 250_000,
+            s_home: 4.8e6,
+            s_buffer: 56e6,
+            ring: 15_000,
+            loaded: 1.7,
+            back: 0.0,
+            twice: 0.0,
+            cost: Some(cost),
+        };
+        let x = transit_share(&e);
+        let home = (800_000 - x + 15_000) as f64 * 128.0 / 4.8e6;
+        let buffer = 250_000.0 * 128.0 / 56e6 + x as f64 * (1.7 * 1.8e-6 + 3.1e-6);
+        assert!(x > 0 && x < 800_000 && (home - buffer).abs() < 1e-4 * home, "{x}: {home} {buffer}");
+        // dearer ways: fewer patches move
+        let dear = TransitCost { up: 3.6e-6, ..cost };
+        assert!(transit_share(&TransitEnds { cost: Some(dear), ..e }) < x);
+        // a window of one step, with rows of ghosts and covered patches and patches computed twice
+        let e = TransitEnds {
+            steps: 1,
+            n_home: 140_000,
+            n_buffer: 40_000,
+            ring: 4_000,
+            back: 0.5,
+            twice: 0.25,
+            ..e
+        };
+        let x = transit_share(&e);
+        let home = (140_000 - x + 4_000) as f64 * 64.0 / 4.8e6;
+        let buffer = 40_000.0 * 64.0 / 56e6 + x as f64 * (1.7 * 1.8e-6 + 1.5 * 3.1e-6 + 0.25 * 64.0 / 56e6);
+        assert!(x > 0 && x < 140_000 && (home - buffer).abs() < 1e-4 * home, "{x}: {home} {buffer}");
+        assert!((transit_loaded(27_000) - 1.2).abs() < 1e-12);
     }
     // ==================== load movement: end
 }

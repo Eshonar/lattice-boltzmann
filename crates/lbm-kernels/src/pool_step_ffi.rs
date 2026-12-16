@@ -17,6 +17,9 @@ pub const LBM_POOL_SLOT_COVERED: u8 = 3;
 pub const LBM_POOL_SLOT_RING: u8 = 4;
 /// A patch another buffer computes in the window: the passes skip it.
 pub const LBM_POOL_SLOT_AWAY: u8 = 5;
+/// A covered patch in a transit buffer (`docs/spec/load_queue.md` Q-D8): covered for the
+/// refluxing, valid to the depths of `LBM_POOL_SLOT_RING` for the passes.
+pub const LBM_POOL_SLOT_COVERED_RING: u8 = 6;
 // ==================== load movement: end
 
 pub const LBM_POOL_REFLUX_COARSE: i32 = 0;

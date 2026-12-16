@@ -10,6 +10,7 @@
 mod common;
 
 use std::path::Path;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use lbm_geom::io::stl::write_stl_binary;
 use lbm_geom::{shapes, vec3};
@@ -30,6 +31,18 @@ fn gpu_present() -> bool {
         println!("  (no GPU: the GPU sets are skipped)");
     }
     present
+}
+
+/// The times of the steps and the free memory of a GPU belong to the whole process: a test that
+/// reads them holds this lock [`alone`], every other test [`beside`] the others.
+static PROCESS: RwLock<()> = RwLock::new(());
+
+fn beside() -> RwLockReadGuard<'static, ()> {
+    PROCESS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn alone() -> RwLockWriteGuard<'static, ()> {
+    PROCESS.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// SplitMix64, for the shares.
@@ -289,6 +302,7 @@ fn against_one(config: &Config, dir: &Path, steps: u64, seed: u64, what: &str) {
 /// devices; a node this machine does not have is refused at the start.
 #[test]
 fn cpu_nodes_make_one_cpu_device_per_node() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_numa");
     let text = wave_text(&dir.join("o"), 1000, "[devices]\ncpu_nodes = [0, 0]\n");
     let config = Config::from_toml_str(&text).expect("valid case");
@@ -331,6 +345,7 @@ fn cpu_nodes_make_one_cpu_device_per_node() {
 
 #[test]
 fn p_t1_open_boundaries_and_regrids_on_several_devices_give_the_bits_of_one() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t1");
     let text = wave_text(&dir.join("o"), 1000, "");
     let int = Config::from_toml_str(&text).expect("valid case");
@@ -341,6 +356,7 @@ fn p_t1_open_boundaries_and_regrids_on_several_devices_give_the_bits_of_one() {
 
 #[test]
 fn p_t2_bodies_on_several_devices_give_the_bits_of_one() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t2");
     for max_level in [1u8, 2] {
         let config = sphere_case(&dir, max_level);
@@ -356,6 +372,7 @@ fn p_t2_bodies_on_several_devices_give_the_bits_of_one() {
 /// kept runs kept them at some regrids, and the runs whose cuts moved made them anew at others.
 #[test]
 fn p_t13_kept_walls_give_the_bits_of_walls_made_anew() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t13");
     let config = sphere_case(&dir, 2);
     let steps = 12;
@@ -439,6 +456,7 @@ fn checkpoints_move(config: &Config, dir: &Path, steps: u64, at: u64, what: &str
 
 #[test]
 fn p_t3_checkpoints_move_between_device_counts() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t3");
     let config = Config::from_toml_str(&wave_text(&dir.join("o"), 1000, "")).expect("valid case");
     checkpoints_move(&config, &dir, 24, 13, "wave");
@@ -468,6 +486,7 @@ duration = {:e}",
 /// between device counts and the run goes on with the bits of the run in one piece.
 #[test]
 fn p_t5_a_body_force_on_several_devices_and_through_checkpoints() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t5");
     let config = ramped_wave(&dir);
     against_one(&config, &dir, 12, 31, "wave with a ramp of the free stream, int64");
@@ -478,6 +497,7 @@ fn p_t5_a_body_force_on_several_devices_and_through_checkpoints() {
 
 #[test]
 fn p_t4_lbm_run_takes_the_gpu_and_the_cpu_together() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t4");
     let output = dir.join("out");
     let path = dir.join("case.toml");
@@ -509,6 +529,7 @@ fn p_t4_lbm_run_takes_the_gpu_and_the_cpu_together() {
 /// A matched layer runs on one device (C-D27): several are refused with a reason.
 #[test]
 fn a_matched_layer_on_several_devices_is_refused() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_pml");
     let text = wave_text(&dir.join("o"), 1000, "").replace("kind = \"sponge\"\nthickness = 0.04\nattenuation = 1.25", "kind = \"pml\"\nthickness = 0.04\nattenuation = 0.6");
     let config = Config::from_toml_str(&text).expect("valid case");
@@ -587,6 +608,7 @@ fn pools_against_one(config: &Config, dir: &Path, steps: u64, what: &str) {
 /// with the open boundaries and with bodies.
 #[test]
 fn p_t6_pools_of_fixed_size_give_the_bits_of_one_device() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t6");
     let wave = Config::from_toml_str(&wave_text(&dir.join("o"), 1000, "")).expect("valid case");
     pools_against_one(&wave, &dir, 24, "wave, int64");
@@ -602,6 +624,7 @@ fn p_t6_pools_of_fixed_size_give_the_bits_of_one_device() {
 /// `a_regrid_that_fits_no_placement_holds_the_mesh`).
 #[test]
 fn p_t7_pools_too_small_lower_the_budget_or_hold_the_mesh() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t7");
     let config = Config::from_toml_str(&wave_text(&dir.join("o"), 1000, "")).expect("valid case");
     let devices = vec![PoolDevice::Cpu; 2];
@@ -641,6 +664,7 @@ fn p_t7_pools_too_small_lower_the_budget_or_hold_the_mesh() {
 /// pools with the bits of the run in one piece (C-D42, C-D51: the patches are placed anew).
 #[test]
 fn p_t8_a_checkpoint_of_fixed_pools_continues_on_other_pools() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t8");
     let config = Config::from_toml_str(&wave_text(&dir.join("o"), 1000, "")).expect("valid case");
     let (steps, at) = (24u64, 13u64);
@@ -782,6 +806,7 @@ fn files_against_one(config: &Config, dir: &Path, devices: &[PoolDevice], shares
 /// written), through regrids that move the cuts, with open boundaries and with bodies.
 #[test]
 fn p_t9_the_files_of_several_devices_are_those_of_one_at_every_step() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t9");
     let wave = Config::from_toml_str(&wave_text(&dir.join("o"), 1000, "")).expect("valid case");
     files_against_one(&wave, &dir, &[PoolDevice::Cpu; 2], &[0.62, 0.38], 14, "wave, two CPUs");
@@ -807,12 +832,11 @@ const LANES: [(usize, usize, u64, Option<u64>); 4] = [
     (1, 0, 512, None),
 ];
 
-/// As [`advance`], with the step times read before every regrid as `lbm run` reads them (the
-/// next plan of the lane takes them, C-D62). Adds the patches the lane moved in a window of
-/// every step to `moved`.
+/// As [`advance`], with the step times read before every regrid as `lbm run` reads them.
+/// Adds the patches the lane moved in a window of every level in every step to `moved`.
 fn advance_lane(pool: &mut CompPoolRun, config: &Config, steps: u64, out: &mut Vec<Record>, moved: &mut u64) {
     for _ in 0..steps {
-        *moved += pool.transit_plan().expect("a lane")[0];
+        *moved += pool.transit_levels().expect("a lane").iter().map(|v| v[0]).sum::<u64>();
         pool.step().expect("step");
         if pool.step_count() % 4 == 0 {
             if let Some(line) = pool.step_times() {
@@ -827,19 +851,21 @@ fn advance_lane(pool: &mut CompPoolRun, config: &Config, steps: u64, out: &mut V
 
 /// P-T10 (`amr_pool.md` 14.40): the run of `config` with a lane of load movement on every
 /// device set against one device, the same record after every step through the regrids.
-/// Returns the patches moved, summed over the windows' plans of all steps and runs.
-fn lanes_against_one(config: &Config, dir: &Path, steps: u64, seed: u64, what: &str) -> u64 {
+/// Returns the patches moved, summed over the windows' plans of all steps and runs, and those of
+/// the first plans below the finest level (`docs/spec/load_queue.md` Q-D7).
+fn lanes_against_one(config: &Config, dir: &Path, steps: u64, seed: u64, what: &str) -> [u64; 2] {
     let mut one = one_device(config, dir);
     let mut want = Vec::new();
     advance(&mut one, config, steps, &mut want);
     println!("  {what}, one device: real patches per level {:?} after {steps} steps", one.real_patches());
     let mut rng = Rng(seed);
-    let mut all = 0u64;
+    let mut all = [0u64; 2];
     for (name, devices, shares) in device_sets(&mut rng) {
         for (home, buffer, slots, at_most) in LANES {
             let mut run = CompPoolRun::new_on(config, &devices, Some(&shares), Some(2), dir).expect("devices");
             let line = run.set_transit(home, buffer, slots, at_most).expect("lane").expect("a lane");
             println!("    {line}");
+            all[1] += run.transit_levels().expect("a lane").iter().rev().skip(1).map(|v| v[0]).sum::<u64>();
             let (mut got, mut moved) = (Vec::new(), 0u64);
             advance_lane(&mut run, config, steps, &mut got, &mut moved);
             for (k, (a, b)) in got.iter().zip(&want).enumerate() {
@@ -848,7 +874,7 @@ fn lanes_against_one(config: &Config, dir: &Path, steps: u64, seed: u64, what: &
             println!(
                 "  {what}, {name} (shares {shares:.3?}), lane {home} to {buffer} of {slots} slots (at most {at_most:?}): {moved} patches moved in the plans of {steps} steps, the bits of one device"
             );
-            all += moved;
+            all[0] += moved;
         }
     }
     all
@@ -856,23 +882,32 @@ fn lanes_against_one(config: &Config, dir: &Path, steps: u64, seed: u64, what: &
 
 #[test]
 fn p_t10_load_movement_gives_the_bits_of_one_device() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t10");
     let text = wave_text(&dir.join("o"), 1000, "");
     let int = Config::from_toml_str(&text).expect("valid case");
-    let mut moved = lanes_against_one(&int, &dir, 16, 41, "wave, int64, load movement");
+    let mut moved = [0u64; 2];
+    let mut add = |v: [u64; 2]| {
+        moved[0] += v[0];
+        moved[1] += v[1];
+    };
+    add(lanes_against_one(&int, &dir, 16, 41, "wave, int64, load movement"));
     let fp = Config::from_toml_str(&fp64_wave(&text)).expect("valid case");
-    moved += lanes_against_one(&fp, &dir, 8, 42, "wave, fp64, load movement");
+    add(lanes_against_one(&fp, &dir, 8, 42, "wave, fp64, load movement"));
     // a body force in every step: the two steps of a window take the forces of their steps
-    moved += lanes_against_one(&ramped_wave(&dir), &dir, 12, 43, "wave with a ramp of the free stream, load movement");
+    add(lanes_against_one(&ramped_wave(&dir), &dir, 12, 43, "wave with a ramp of the free stream, load movement"));
     // bodies: the patches at the walls stay at home
-    moved += lanes_against_one(&sphere_case(&dir, 2), &dir, 8, 44, "sphere, int64, load movement");
-    assert!(moved > 0, "no patch moved in any run");
+    add(lanes_against_one(&sphere_case(&dir, 2), &dir, 8, 44, "sphere, int64, load movement"));
+    println!("  {} patches moved, {} below the finest level in the first plans", moved[0], moved[1]);
+    assert!(moved[0] > 0, "no patch moved in any run");
+    assert!(moved[1] > 0, "no patch below the finest level moved in any run");
 }
 
 /// P-T11: a checkpoint written with a lane continues without one and the other way round,
 /// with the bits of the run in one piece.
 #[test]
 fn p_t11_checkpoints_with_load_movement() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t11");
     let config = ramped_wave(&dir);
     let (steps, at) = (14u64, 7u64);
@@ -922,6 +957,7 @@ fn p_t11_checkpoints_with_load_movement() {
 /// speeds first, then by the windows timed before every regrid). The bits of one device.
 #[test]
 fn p_t12_the_rule_of_load_movement_on_pools_of_fixed_size() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t12");
     let config = Config::from_toml_str(&wave_text(&dir.join("o"), 1000, "")).expect("valid case");
     let steps = 24u64;
@@ -961,6 +997,7 @@ fn p_t12_the_rule_of_load_movement_on_pools_of_fixed_size() {
 /// through a buffer on the GPU.
 #[test]
 fn p_t16_rows_that_wait_outside_the_pool() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t16");
     let config = Config::from_toml_str(&wave_text(&dir.join("o"), 1000, "")).expect("valid case");
     let steps = 24u64;
@@ -972,6 +1009,7 @@ fn p_t16_rows_that_wait_outside_the_pool() {
     // the home's pool: the patches it comes to hold, old and new of a regrid at once, and
     // few slots more
     let home_slots: u64 = std::env::var("P_T16_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(HOME_SLOTS_T16);
+    let buffer_slots: u64 = std::env::var("P_T16_BUFFER").ok().and_then(|v| v.parse().ok()).unwrap_or(BUFFER_SLOTS_T16);
     let mut sets = vec![("two CPUs".to_string(), vec![PoolDevice::Cpu; 2])];
     if gpu_present() {
         sets.push(("GPU + CPU".to_string(), vec![PoolDevice::Gpu(0), PoolDevice::Cpu]));
@@ -990,7 +1028,7 @@ fn p_t16_rows_that_wait_outside_the_pool() {
             };
             let mut run = CompPoolRun::new_placed(&config, &devices, placing, Some(2), &dir).expect("devices");
             // every patch that may move is asked for, whatever the windows' times say
-            run.set_transit(1, 0, 256, Some(u64::MAX)).expect("lane").expect("a lane");
+            run.set_transit(1, 0, buffer_slots, Some(u64::MAX)).expect("lane").expect("a lane");
             let line = run.set_transit_side(side).expect("lane").expect("a lane");
             println!("    {line}");
             let (mut got, mut moved, mut outside, mut most) = (Vec::new(), 0u64, 0u64, 0u64);
@@ -1021,6 +1059,9 @@ fn p_t16_rows_that_wait_outside_the_pool() {
 
 /// Slots of the home's pool in P-T16.
 const HOME_SLOTS_T16: u64 = 6500;
+/// Slots of the buffer in P-T16: the fewer, the more chunks a window has and the more results
+/// wait for the chunks after theirs.
+const BUFFER_SLOTS_T16: u64 = 128;
 // ==================== side rows: end
 
 // ==================== own exchange peers: begin (amr_pool.md 14.45, C-D75)
@@ -1031,6 +1072,7 @@ const HOME_SLOTS_T16: u64 = 6500;
 /// through regrids; two CPUs, and the GPU with the CPU.
 #[test]
 fn p_t14_devices_without_wall_rows_for_each_other_give_the_bits_of_one_device() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t14");
     let config = sphere_case(&dir, 2);
     let steps = 12usize;
@@ -1083,6 +1125,7 @@ fn p_t14_devices_without_wall_rows_for_each_other_give_the_bits_of_one_device() 
 /// with the CPU.
 #[test]
 fn p_t15_by_the_pools_the_levels_above_0_stay_on_one_device_and_give_its_bits() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t15");
     let mut config = sphere_case(&dir, 2);
     let steps = 12usize;
@@ -1139,6 +1182,7 @@ fn p_t15_by_the_pools_the_levels_above_0_stay_on_one_device_and_give_its_bits() 
 /// bits of one device.
 #[test]
 fn p_t17_speeds_that_follow_the_steps_give_the_bits_of_one_device() {
+    let _alone = alone();
     let dir = fresh_dir("comp_pool_devices_t17");
     let mut config = sphere_case(&dir, 2);
     config.devices.balance.enabled = true;
@@ -1188,9 +1232,65 @@ fn p_t17_speeds_that_follow_the_steps_give_the_bits_of_one_device() {
 /// the cuts of two levels; every step has the bits of one device on every device set.
 #[test]
 fn p_t18_every_level_by_itself_gives_the_bits_of_one_device() {
+    let _beside = beside();
     let dir = fresh_dir("comp_pool_devices_t18");
     let mut config = sphere_case(&dir, 2);
     config.devices.fine_levels = lbm_io::config::FineLevels::Levels;
     against_one(&config, &dir, 12, 0x18, "every level by itself");
 }
 // ==================== every level by itself: end
+
+// ==================== start benchmark: begin (docs/spec/load_queue.md, Q-D10)
+/// P-T19 (`docs/spec/load_queue.md` Q-D10): a GPU whose memory ends before its time does, with
+/// the CPU as the home of a lane of load movement. The run measures the speeds and the ways of
+/// the buffer when it starts and prints them in the form of the case file; a run with that
+/// text in its case file measures nothing, and refuses a list of the wrong length. Both have
+/// the bits of one device at every step.
+#[test]
+fn p_t19_the_start_benchmark_and_its_values_in_the_case_file() {
+    let _alone = alone();
+    if !gpu_present() {
+        println!("  no GPU: skipped");
+        return;
+    }
+    let dir = fresh_dir("comp_pool_devices_t19");
+    // a GPU pool of a part of the patches
+    let gb = std::env::var("P_T19_GB").unwrap_or_else(|_| "0.06".into());
+    let memory = format!("[devices.balance]\nenabled = false\ngpu_memory_gb = {gb}\nhost_memory_gb = 8.0\n");
+    let text = wave_text(&dir.join("o"), 1000, "") + &memory;
+    let config = Config::from_toml_str(&text).expect("valid case");
+    let steps = 12u64;
+    let mut one = one_device(&config, &dir);
+    let mut want = Vec::new();
+    advance(&mut one, &config, steps, &mut want);
+    let devices = [PoolDevice::Gpu(0), PoolDevice::Cpu];
+    let mut run = CompPoolRun::new_on(&config, &devices, None, Some(4), &dir).expect("measured");
+    let notes = run.take_notes().join("\n");
+    println!("{notes}");
+    assert!(notes.contains("transit buffer on a box of"), "no benchmark of the buffer");
+    let at = notes.find("[devices.benchmark]").expect("the values in the form of the case file");
+    let values: String = notes[at..].lines().take(7).map(|l| format!("{l}\n")).collect();
+    let check = |run: &mut CompPoolRun, what: &str| {
+        let (mut got, mut moved) = (Vec::new(), 0u64);
+        advance_lane(run, &config, steps, &mut got, &mut moved);
+        for (k, (a, b)) in got.iter().zip(&want).enumerate() {
+            same(a, b, &format!("{what}, step {}", k + 1));
+        }
+        println!("  {what}: {moved} patches moved in the plans of {steps} steps, the bits of one device");
+        moved
+    };
+    assert!(check(&mut run, "measured at the start") > 0, "no patch moved");
+    drop(run);
+    let given = Config::from_toml_str(&(text.clone() + &values)).expect("the printed values are a valid section");
+    let mut run = CompPoolRun::new_on(&given, &devices, None, Some(4), &dir).expect("given");
+    let notes = run.take_notes().join("\n");
+    assert!(!notes.contains("transit buffer on a box of") && !notes.contains("speeds on a box of one level"), "measured again:\n{notes}");
+    assert!(notes.contains(&values), "other values than those given:\n{notes}");
+    assert!(check(&mut run, "given in the case file") > 0, "no patch moved");
+    drop(run);
+    let short = text + "[devices.benchmark]\nenabled = false\nspeeds = [50.0]\n";
+    let short = Config::from_toml_str(&short).expect("valid");
+    let error = CompPoolRun::new_on(&short, &devices, None, Some(4), &dir).err().expect("one speed for two devices").to_string();
+    assert!(error.contains("devices.benchmark.speeds has 1 values for the 2 devices"), "{error}");
+}
+// ==================== start benchmark: end

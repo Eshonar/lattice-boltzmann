@@ -1275,9 +1275,7 @@ impl crate::comp_step::CompStepExec for CpuTree {
             .collect();
         f.count = 0;
         // the roles of a window were those of the old patch list (14.40)
-        f.window = None;
-        f.window_on = false;
-        f.window_lists.clear();
+        f.windows = crate::comp_step::Windows::none();
         Ok(())
     }
 
@@ -1303,13 +1301,13 @@ impl crate::comp_step::CompStepExec for CpuTree {
         // leave some threads without work and the others with as much as before: the ranges
         // are those of the patches that stay. The kernel skips a slot that is away, so the
         // bits are the same with either list.
-        if f.window_on {
-            let w = match &f.window {
-                Some(w) if w.len() as u64 == raw.0.n_slots => w,
-                _ => return Err(KernelError::invalid(format!("{who}: a window without roles for the fields' slots"))),
-            };
+        if let Some(open) = f.windows.open() {
+            if open.role.len() as u64 != raw.0.n_slots {
+                return Err(KernelError::invalid(format!("{who}: a window without roles for the fields' slots")));
+            }
+            let w = &open.role;
             raw.0.slot_role = w.as_ptr();
-            let kept = f.window_lists.entry((begin, n)).or_insert_with(|| {
+            let kept = open.lists.entry((begin, n)).or_insert_with(|| {
                 // SAFETY: the span was checked above: `n` entries from `begin`.
                 let all = unsafe { std::slice::from_raw_parts(list.get(), n as usize) };
                 all.iter()
@@ -1447,10 +1445,23 @@ impl crate::comp_step::CompStepExec for CpuTree {
         let acc = Shared::new(f.acc[pair].as_mut_ptr());
         let eacc = Shared::new(f.eacc[pair].as_mut_ptr());
         let p = Ptr(*prm);
+        // inside a window the interfaces a transit buffer counts are left out, from a list of
+        // the others, so that the ranges of the threads are those of the work that stays
+        let fine = pass == lbm_kernels::pool_step_ffi::LBM_POOL_REFLUX_FINE;
+        let (at, n) = match f.windows.of_sums(pass, pair).and_then(|w| if fine { w.fine.as_ref() } else { w.coarse.as_ref() }) {
+            Some(kept) => {
+                if kept.last().is_some_and(|&i| i >= n) {
+                    return Err(KernelError::invalid(format!("{who}: the interfaces of the window are not those of {n} patches")));
+                }
+                (Ptr(kept.as_ptr()), kept.len() as u64)
+            }
+            _ => (Ptr(std::ptr::null()), n),
+        };
         run(n, self.step_split(), |_, b, e| {
             let (r, q) = (raw.get(), p.get());
             // SAFETY: the node arrays, a list of n interface nodes and accumulators for them;
-            // each range writes its own accumulators or its own coarse patches.
+            // each range writes its own accumulators or its own coarse patches (the entries of
+            // `at` are distinct).
             check(unsafe {
                 lbm_kernels::pool_comp_step_ffi::lbm_pool_cpu_comp_reflux(
                     tree.raw(),
@@ -1460,6 +1471,7 @@ impl crate::comp_step::CompStepExec for CpuTree {
                     coarse_parity as i32,
                     fine_parity as i32,
                     nodes.get(),
+                    at.get(),
                     b,
                     e,
                     acc.get(),
@@ -1491,19 +1503,43 @@ impl crate::comp_step::CompStepExec for CpuTree {
     }
 
     // ==================== load movement: begin (amr_pool.md 14.40)
-    fn comp_window_roles(&mut self, f: &mut Self::CompStepFields, ring: &[u64], away: &[u64]) -> Result<(), KernelError> {
-        f.window_on = false;
-        f.window_lists.clear();
-        f.window = crate::transit::window_roles(&f.role, ring, away, "CpuTree::comp_window_roles")?;
+    fn comp_window_roles(&mut self, f: &mut Self::CompStepFields, roles: Option<&crate::transit::WindowRoles>) -> Result<(), KernelError> {
+        let who = "CpuTree::comp_window_roles";
+        let Some(roles) = roles else {
+            f.windows = crate::comp_step::Windows::none();
+            return Ok(());
+        };
+        let acc = &f.acc;
+        let n_of = |pair: usize| acc.get(pair).map_or(0, |a| crate::comp_step::acc_patches(a.len()));
+        let (fine, coarse) = roles.ifaces_kept(n_of, who)?;
+        let w = roles.slot_roles(&f.role, who)?.map(|role| crate::comp_step::HostWindow {
+            role,
+            lists: Default::default(),
+            fine,
+            coarse,
+        });
+        f.windows.set(roles.level, w);
         Ok(())
     }
 
-    fn comp_window(&mut self, f: &mut Self::CompStepFields, on: bool) -> Result<(), KernelError> {
-        if on && f.window.is_none() {
-            return Err(KernelError::invalid("CpuTree::comp_window: no roles of a window (a prepare dropped them)"));
-        }
-        f.window_on = on;
-        Ok(())
+    fn comp_iface_access(&mut self, f: &mut Self::CompStepFields, pair: usize) -> Result<crate::transit::RowsAccess, KernelError> {
+        let (Some(acc), Some(eacc)) = (f.acc.get_mut(pair), f.eacc.get_mut(pair)) else {
+            return Err(KernelError::invalid(format!("CpuTree::comp_iface_access: no accumulators for pair {pair}")));
+        };
+        let n = crate::comp_step::acc_patches(acc.len());
+        let row = |base: *mut std::ffi::c_void, k: usize| crate::multi::HostRows {
+            base,
+            row_bytes: crate::transit::ACC_BYTES[k] as u64,
+            n_rows: 2 * n,
+        };
+        Ok(crate::transit::RowsAccess::host(&[
+            row(acc.as_mut_ptr() as *mut _, 0),
+            row(eacc.as_mut_ptr() as *mut _, 1),
+        ]))
+    }
+
+    fn comp_window(&mut self, f: &mut Self::CompStepFields, at: crate::comp_step::WindowAt) -> Result<(), KernelError> {
+        f.windows.at(at, "CpuTree::comp_window")
     }
 
     fn comp_rows_access(

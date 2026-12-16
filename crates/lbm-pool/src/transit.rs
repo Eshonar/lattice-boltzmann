@@ -1,6 +1,7 @@
-//! Load movement (`docs/spec/amr_pool.md` 14.40): patches of the finest level leave the device
-//! that owns them (their home) for the two sub-steps between two steps of the level above (a
-//! window), are computed in a buffer of another device (the transit buffer) and come back.
+//! Load movement (`docs/spec/amr_pool.md` 14.40): patches of a level leave the device that owns
+//! them (their home) for a window, are computed in a buffer of another device (the transit
+//! buffer) and come back. A window of the finest level is the two sub-steps between two steps of
+//! the level above, a window of another level one step of it (`docs/spec/load_queue.md` Q-D7).
 //! The home keeps every patch in its own slots; only the rows of the patches of one chunk are
 //! in the buffer at a time.
 //!
@@ -9,6 +10,14 @@
 //! compute a ring cell only as deep as its inputs are valid (`pool_comp_step.h`, the role
 //! `LBM_POOL_SLOT_RING`). At home the moved patches next to patches that stay are that ring
 //! for the home's own cells, the others are skipped (`LBM_POOL_SLOT_AWAY`).
+//!
+//! A patch at the edge of its level moves too (`docs/spec/load_queue.md` Q-D2): its ghosts are
+//! loaded with it, and the fine refluxing passes of the interface patches around it run in the
+//! buffer. The sums of one interface patch are made by one chunk as a whole, which computes
+//! every real patch they read; the patches of other chunks among these are computed twice. In a
+//! window of one step the rows of ghosts and covered patches come back too, each made whole by
+//! one chunk in the same way, and the coarse refluxing pass of the moved interface patches runs in
+//! the buffer (Q-D7).
 //!
 //! * [`plan`]: which patches move, in which chunks, and where each row comes from and goes;
 //! * [`TransitExec`]: the buffer, on a CPU ([`CpuTransit`]) or a GPU ([`GpuTransit`]);
@@ -20,14 +29,18 @@ use std::time::Instant;
 
 use lbm_kernels::comp::CompParams;
 use lbm_kernels::pool_comp_step_ffi as cffi;
-use lbm_kernels::pool_step_ffi::{LBM_POOL_SLOT_AWAY, LBM_POOL_SLOT_REAL, LBM_POOL_SLOT_RING};
+pub use lbm_kernels::pool_comp_step_ffi::LbmPoolMovedIface as MovedIface;
+use lbm_kernels::pool_step_ffi::{
+    LBM_POOL_SLOT_AWAY, LBM_POOL_SLOT_COVERED, LBM_POOL_SLOT_COVERED_RING, LBM_POOL_SLOT_GHOST, LBM_POOL_SLOT_REAL, LBM_POOL_SLOT_RING,
+};
 use lbm_kernels::{KernelError, check};
 
 use crate::comp_step::{CELLS, CompMultiStep, CompRows, CompStepExec, CompStepFields, GpuCompStepFields, M_ROWS};
 use crate::devbuf::DeviceBuf;
 use crate::multi::{DevRows, HostRows};
 use crate::split::{Shared, Split, run};
-use crate::tree::{List, Table};
+use crate::step::Reflux;
+use crate::tree::{List, Pool, Table};
 
 /// Kernel neighbour entries of one slot.
 const NBR: usize = 27;
@@ -146,6 +159,20 @@ pub struct TransitTimes {
     pub load: f64,
     pub compute: f64,
     pub back: f64,
+    /// The windows of every level.
+    pub levels: Vec<LevelTimes>,
+}
+
+/// The windows of one level in [`TransitTimes`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LevelTimes {
+    pub windows: u64,
+    /// Patches computed in the buffer and patches loaded, summed over the windows.
+    pub moved: u64,
+    pub loaded: u64,
+    /// The home's thread: [`TransitTimes::open`] and [`TransitTimes::wait`] of these windows.
+    pub open: f64,
+    pub wait: f64,
 }
 
 impl TransitTimes {
@@ -163,7 +190,20 @@ impl TransitTimes {
         load: 0.0,
         compute: 0.0,
         back: 0.0,
+        levels: Vec::new(),
     };
+
+    pub(crate) fn level(&mut self, l: usize, o: &LevelTimes) {
+        if self.levels.len() <= l {
+            self.levels.resize(l + 1, LevelTimes::default());
+        }
+        let t = &mut self.levels[l];
+        t.windows += o.windows;
+        t.moved += o.moved;
+        t.loaded += o.loaded;
+        t.open += o.open;
+        t.wait += o.wait;
+    }
 
     pub(crate) fn add(&mut self, o: &TransitTimes) {
         self.windows += o.windows;
@@ -179,32 +219,88 @@ impl TransitTimes {
         self.load += o.load;
         self.compute += o.compute;
         self.back += o.back;
+        for (l, t) in o.levels.iter().enumerate() {
+            self.level(l, t);
+        }
     }
 }
 
 // ==================== window roles
 
-/// The roles of a window: `role` with the slots `ring` as `LBM_POOL_SLOT_RING` and the slots
-/// `away` as `LBM_POOL_SLOT_AWAY`; None when both are empty. Every listed slot must be a real
-/// patch's, listed once.
-pub(crate) fn window_roles(role: &[u8], ring: &[u64], away: &[u64], who: &str) -> Result<Option<Vec<u8>>, KernelError> {
-    if ring.is_empty() && away.is_empty() {
-        return Ok(None);
-    }
-    let mut w = role.to_vec();
-    for (list, v) in [(ring, LBM_POOL_SLOT_RING), (away, LBM_POOL_SLOT_AWAY)] {
-        for &s in list {
-            match w.get_mut(s as usize) {
-                Some(r) if *r == LBM_POOL_SLOT_REAL => *r = v,
-                Some(r) => {
-                    return Err(KernelError::invalid(format!("{who}: slot {s} has role {} (a moved patch is a real patch, listed once)", *r)));
+/// What a window of load movement changes in the passes of the home, for the windows of one
+/// level.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowRoles<'a> {
+    /// The level whose patches move.
+    pub level: usize,
+    /// Moved patches next to a patch that stays: `LBM_POOL_SLOT_RING`.
+    pub ring: &'a [u64],
+    /// The other moved patches: `LBM_POOL_SLOT_AWAY`.
+    pub away: &'a [u64],
+    /// Ghost and covered patches no patch that stays reads: `LBM_POOL_SLOT_AWAY`.
+    pub idle: &'a [u64],
+    /// The interface patches of the pair of levels `level - 1` and `level` (entries of the
+    /// home's span of `List::Reflux`, each once) whose fine refluxing passes the buffer runs.
+    pub fine: &'a [u64],
+    /// Those of the pair `level` and `level + 1` whose coarse refluxing pass the buffer runs
+    /// (`docs/spec/load_queue.md` Q-D7).
+    pub coarse: &'a [u64],
+}
+
+impl WindowRoles<'_> {
+    /// `role` with the window's roles; None when no slot has one. Every slot must be listed
+    /// once, of a real patch in `ring` and `away`, of a ghost or covered patch in `idle`.
+    pub(crate) fn slot_roles(&self, role: &[u8], who: &str) -> Result<Option<Vec<u8>>, KernelError> {
+        if self.ring.is_empty() && self.away.is_empty() && self.idle.is_empty() {
+            return Ok(None);
+        }
+        let mut w = role.to_vec();
+        for (list, was, v) in [
+            (self.ring, &[LBM_POOL_SLOT_REAL][..], LBM_POOL_SLOT_RING),
+            (self.away, &[LBM_POOL_SLOT_REAL][..], LBM_POOL_SLOT_AWAY),
+            (self.idle, &[LBM_POOL_SLOT_GHOST, LBM_POOL_SLOT_COVERED][..], LBM_POOL_SLOT_AWAY),
+        ] {
+            for &s in list {
+                match w.get_mut(s as usize) {
+                    Some(r) if was.contains(r) => *r = v,
+                    Some(r) => {
+                        return Err(KernelError::invalid(format!(
+                            "{who}: slot {s} has role {}, not one of {was:?} (a slot of a window is listed once)",
+                            *r
+                        )));
+                    }
+                    None => return Err(KernelError::invalid(format!("{who}: slot {s} outside {} slots", role.len()))),
                 }
-                None => return Err(KernelError::invalid(format!("{who}: slot {s} outside {} slots", role.len()))),
             }
         }
+        Ok(Some(w))
     }
-    Ok(Some(w))
+
+    /// The interface patches whose fine passes and those whose coarse passes stay at home, when
+    /// pair `k` has `n_of(k)` of them; None when that is all of them.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn ifaces_kept(&self, n_of: impl Fn(usize) -> u64, who: &str) -> Result<(Option<Vec<u64>>, Option<Vec<u64>>), KernelError> {
+        let kept = |gone: &[u64], pair: usize| -> Result<Option<Vec<u64>>, KernelError> {
+            if gone.is_empty() {
+                return Ok(None);
+            }
+            let n = n_of(pair);
+            let mut away = vec![false; n as usize];
+            for &i in gone {
+                match away.get_mut(i as usize) {
+                    Some(g) if !*g => *g = true,
+                    _ => return Err(KernelError::invalid(format!("{who}: interface patch {i} twice or outside the {n} of pair {pair}"))),
+                }
+            }
+            Ok(Some((0..n).filter(|&i| !away[i as usize]).collect()))
+        };
+        Ok((kept(self.fine, self.level.saturating_sub(1))?, kept(self.coarse, self.level)?))
+    }
 }
+
+/// The bytes of the rows of [`CompStepExec::comp_iface_access`]: mass and momentum, energy of
+/// the coarse or of the fine refluxing passes of one interface patch.
+pub const ACC_BYTES: [usize; 2] = [4 * CELLS * 8, CELLS * 8];
 
 // ==================== the home's rows
 
@@ -292,10 +388,16 @@ impl RowsAccess {
     /// The access with the side rows of a lane: a place `SIDE | i` in the lists of the calls
     /// is side row `i` of `side`. Only for rows of [`DOWN_ROWS`] (or the first of them) in
     /// host memory.
-    pub(crate) fn with_side(mut self, side: Option<&SideRows>) -> Result<Self, KernelError> {
+    ///
+    /// The memory serves the plans of several levels, one after the other: `kept` and `held` are
+    /// the rows of the plan in use, its kept ones first.
+    pub(crate) fn with_side(mut self, side: Option<&SideRows>, kept: u64, held: u64) -> Result<Self, KernelError> {
         let who = "RowsAccess::with_side";
-        let Some(s) = side else {
+        if kept + held == 0 {
             return Ok(self);
+        }
+        let Some(s) = side.filter(|s| held <= s.held && kept + held <= s.kept + s.held) else {
+            return Err(KernelError::invalid(format!("{who}: no memory for {kept} kept rows and {held} held results")));
         };
         if self.device.is_some() {
             return Err(KernelError::invalid(format!("{who}: side rows are host memory, the rows are those of a device")));
@@ -306,8 +408,8 @@ impl RowsAccess {
         }
         self.side = Some(Side {
             base: std::array::from_fn(|k| s.bufs.get(k).map_or(std::ptr::null_mut(), |b| b.ptr)),
-            kept: s.kept,
-            rows: s.kept + s.held,
+            kept,
+            rows: kept + held,
         });
         Ok(self)
     }
@@ -677,17 +779,33 @@ fn outside(kept: usize, held: usize, free: usize) -> (usize, usize) {
 
 // ==================== the plan
 
-/// What [`plan`] needs of the home: the real patches of one level it owns.
+/// What [`plan`] needs of the home: the patches of one level it owns and the interface patches
+/// around them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransitInputs {
-    /// The slots of the patches, in the order of the patch list (Morton order).
+    /// The slots of the patches, each part in the order of the patch list (Morton order): the
+    /// real ones (`n_real`), the ghosts (`n_ghost`), then the covered ones.
     pub slots: Vec<u64>,
+    pub n_real: usize,
+    pub n_ghost: usize,
     /// Their kernel neighbour rows, `[n][27]` slots (-1: none).
     pub nbr: Vec<i64>,
     /// Their slot origins, `[n][3]`.
     pub origin: Vec<i32>,
-    /// The patch has no bit of the wall mask and every cell is fluid.
+    /// The patch has no bit of the wall mask, every cell is fluid, and no stage of a hook
+    /// touches it ([`TransitInputs::not_plain`]).
     pub plain: Vec<bool>,
+    /// The interface patches of the level above whose refluxing passes the home runs, in the
+    /// order of its accumulators, with the slots of their ghost children at home. Empty without
+    /// refluxing.
+    pub ifaces: Vec<MovedIface>,
+    /// The interface patches of this level, those next to a covered one, in the order of the
+    /// home's accumulators of the pair with the level below: their places in `slots`. Empty
+    /// without refluxing.
+    pub coarse: Vec<u32>,
+    /// Steps of the level in one window: two for the finest level below another one, one for the
+    /// others (`docs/spec/load_queue.md` Q-D7).
+    pub steps: usize,
     /// The slots of the home's fields that hold no patch, in ascending order: where rows wait
     /// during a window (14.40.7).
     pub free: Vec<u64>,
@@ -696,37 +814,58 @@ pub struct TransitInputs {
     pub sa: bool,
 }
 
+impl TransitInputs {
+    /// Marks the patches in `slots` (those a hook's stages touch, `CompDeviceHook::touched`).
+    pub fn not_plain(&mut self, slots: &[u64]) {
+        if slots.is_empty() {
+            return;
+        }
+        let touched: std::collections::HashSet<u64> = slots.iter().copied().collect();
+        for (p, s) in self.plain.iter_mut().zip(&self.slots) {
+            *p &= !touched.contains(s);
+        }
+    }
+}
+
 /// The inputs of [`plan`] for level `l` of a device, after its queued passes.
 pub fn inputs<E: CompStepExec>(ex: &mut E, f: &mut E::CompStepFields, ms: &CompMultiStep, l: usize) -> Result<TransitInputs, KernelError> {
     let who = "transit::inputs";
     let Some(own) = ms.own_ranges().get(l) else {
         return Err(KernelError::invalid(format!("{who}: no level {l}")));
     };
+    let finer = l + 1 < ms.own_ranges().len();
+    let steps = if l > 0 && !finer { 2 } else { 1 };
     let [b, e] = own[0];
     if e <= b {
         return Ok(TransitInputs {
+            steps,
             sa: ms.sa(),
             ..TransitInputs::default()
         });
     }
-    let slots = ex.get_list(List::PatchSlots, b, e - b)?;
-    let (lo, hi) = (*slots.iter().min().unwrap(), *slots.iter().max().unwrap());
-    // the rows of the slot range the patches lie in
-    let rows = ex.get_table(Table::Nbr, lo * NBR as u64, (hi - lo + 1) * NBR as u64)?;
+    let mut slots = ex.get_list(List::PatchSlots, b, e - b)?;
+    let n_real = slots.len();
+    let [gb, ge] = own[1];
+    if ge > gb {
+        slots.extend(ex.get_list(List::PatchSlots, gb, ge - gb)?);
+    }
+    let n_ghost = slots.len() - n_real;
+    let [cb, ce] = own[2];
+    if ce > cb {
+        slots.extend(ex.get_list(List::PatchSlots, cb, ce - cb)?);
+    }
+    let rows = SlotTable::nbr(ex, &slots)?;
     let mut nbr = Vec::with_capacity(slots.len() * NBR);
     for &s in &slots {
-        let at = (s - lo) as usize * NBR;
-        nbr.extend_from_slice(&rows[at..at + NBR]);
+        nbr.extend_from_slice(rows.row(s));
     }
     drop(rows);
-    // origins: int32 triples, two values to a table entry
-    let (e0, e1) = (lo * 3 / 2, (hi * 3 + 3).div_ceil(2));
-    let o = crate::tree::origins_of(&ex.get_table(Table::Origin, e0, e1 - e0)?);
+    let origins = SlotTable::origin(ex, &slots)?;
     let mut origin = Vec::with_capacity(slots.len() * 3);
     for &s in &slots {
-        let at = (s * 3 - e0 * 2) as usize;
-        origin.extend_from_slice(&o[at..at + 3]);
+        origin.extend_from_slice(origins.row(s));
     }
+    drop(origins);
     let mask = ex.comp_mask(f)?;
     let flags = ex.comp_gather(f, &[CompRows::Flags], &slots)?;
     let plain = slots
@@ -734,52 +873,269 @@ pub fn inputs<E: CompStepExec>(ex: &mut E, f: &mut E::CompStepFields, ms: &CompM
         .enumerate()
         .map(|(i, &s)| mask.get(s as usize).is_none_or(|&w| w == 0) && flags[i * CELLS..(i + 1) * CELLS].iter().all(|&x| x == 0))
         .collect();
+    let reflux = ms.reflux() != Reflux::Off;
+    let ifaces = if l > 0 && reflux { iface_inputs(ex, f, ms, l)? } else { Vec::new() };
+    let coarse = if finer && reflux { iface_places(ex, ms, l)? } else { Vec::new() };
     let free = ex.comp_free_slots(f)?;
     Ok(TransitInputs {
         slots,
+        n_real,
+        n_ghost,
         nbr,
         origin,
         plain,
+        ifaces,
+        coarse,
+        steps,
         free,
         sa: ms.sa(),
     })
 }
 
-/// One load of the transit buffer: patches whose two sub-steps it computes (owned), and the
-/// patches around them (the ring).
+/// The interface patches of the levels `k` and `k + 1` whose refluxing passes the device runs, in
+/// the order of its accumulators: their places among its real patches of level `k`.
+fn iface_places<E: CompStepExec>(ex: &mut E, ms: &CompMultiStep, k: usize) -> Result<Vec<u32>, KernelError> {
+    let (at, n) = ms.iface_span(k);
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    // the list is a part of the device's real patches of the level, in order
+    let nodes = ex.get_list(List::Reflux, at, n)?;
+    let [b, e] = ms.own_ranges()[k][0];
+    let patches = ex.get_list(List::Patches, b, e - b)?;
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut i = 0;
+    for &node in &nodes {
+        while i < patches.len() && patches[i] != node {
+            i += 1;
+        }
+        if i == patches.len() {
+            return Err(KernelError::invalid(format!(
+                "transit::iface_places: interface node {node} is no patch of level {k} this device holds"
+            )));
+        }
+        out.push(i as u32);
+    }
+    Ok(out)
+}
+
+/// Rows of `W` values of a table by slot, for a range of slots.
+struct SlotTable<T, const W: usize> {
+    first: u64,
+    rows: Vec<T>,
+}
+
+impl<T, const W: usize> SlotTable<T, W> {
+    fn row(&self, s: u64) -> &[T] {
+        let at = (s - self.first) as usize * W;
+        &self.rows[at..at + W]
+    }
+}
+
+impl SlotTable<i64, NBR> {
+    /// The kernel neighbour rows of the slot range the slots lie in.
+    fn nbr<E: CompStepExec>(ex: &mut E, slots: &[u64]) -> Result<Self, KernelError> {
+        let (lo, hi) = span(slots);
+        Ok(SlotTable {
+            first: lo,
+            rows: ex.get_table(Table::Nbr, lo * NBR as u64, (hi - lo) * NBR as u64)?,
+        })
+    }
+}
+
+impl SlotTable<i32, 3> {
+    /// The slot origins of the slot range the slots lie in (int32 triples, two values to a
+    /// table entry).
+    fn origin<E: CompStepExec>(ex: &mut E, slots: &[u64]) -> Result<Self, KernelError> {
+        let (lo, hi) = span(slots);
+        let (e0, e1) = (lo * 3 / 2, (hi * 3).div_ceil(2));
+        let mut rows = crate::tree::origins_of(&ex.get_table(Table::Origin, e0, e1 - e0)?);
+        rows.drain(..(lo * 3 - e0 * 2) as usize);
+        Ok(SlotTable { first: lo, rows })
+    }
+}
+
+/// The range `[lo, hi)` the slots lie in.
+fn span(slots: &[u64]) -> (u64, u64) {
+    match (slots.iter().min(), slots.iter().max()) {
+        (Some(&lo), Some(&hi)) => (lo, hi + 1),
+        _ => (0, 0),
+    }
+}
+
+/// Per kernel neighbour entry: the cells of a patch with a cell of that neighbour patch among
+/// their 26 neighbours, bit c for cell c.
+fn near_cells() -> [u64; NBR] {
+    let mut near = [0u64; NBR];
+    for c in 0..CELLS as i32 {
+        let (x, y, z) = (c & 3, (c >> 2) & 3, c >> 4);
+        for d in 0..NBR as i32 {
+            let to = [x + d % 3 - 1, y + (d / 3) % 3 - 1, z + d / 9 - 1].map(|v| v.div_euclid(4) + 1);
+            near[(to[0] + 3 * to[1] + 9 * to[2]) as usize] |= 1u64 << c;
+        }
+    }
+    near
+}
+
+/// The kernel neighbour entries of the patches across the faces -x, +x, -y, +y, -z, +z.
+const FACE: [usize; 6] = [12, 14, 10, 16, 4, 22];
+
+/// The interface patches of the levels `l - 1` and `l` whose refluxing passes the device runs
+/// ([`TransitInputs::ifaces`]).
+fn iface_inputs<E: CompStepExec>(ex: &mut E, f: &mut E::CompStepFields, ms: &CompMultiStep, l: usize) -> Result<Vec<MovedIface>, KernelError> {
+    let who = "transit::iface_inputs";
+    if ms.iface_span(l - 1).1 == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = ex.capacity(Pool::Slots)?;
+    // their slots
+    let places = iface_places(ex, ms, l - 1)?;
+    let [b, e] = ms.own_ranges()[l - 1][0];
+    let patch_slots = ex.get_list(List::PatchSlots, b, e - b)?;
+    let mut slots = Vec::with_capacity(places.len());
+    for &i in &places {
+        match patch_slots.get(i as usize) {
+            Some(&s) if s < cap => slots.push(s),
+            _ => return Err(KernelError::invalid(format!("{who}: interface patch {i} of level {} has no slot", l - 1))),
+        }
+    }
+    drop(patch_slots);
+    // the covered patches of that level, of every device: those that have a slot here
+    let r = ms.derived().ranges[l - 1];
+    let mut covered = vec![false; cap as usize];
+    for s in ex.get_list(List::PatchSlots, r[2], r[3] - r[2])? {
+        if let Some(c) = covered.get_mut(s as usize) {
+            *c = true;
+        }
+    }
+    // the ghost children, by the place of their parent
+    let none = MovedIface {
+        kids: [-1; 8],
+        ..MovedIface::default()
+    };
+    let mut out = vec![none; slots.len()];
+    let origins = SlotTable::<i32, 3>::origin(ex, &slots)?;
+    let place = |t: &SlotTable<i32, 3>, s: u64| -> [i32; 3] { std::array::from_fn(|a| t.row(s)[a]) };
+    let by_origin: std::collections::HashMap<[i32; 3], usize> = slots.iter().enumerate().map(|(i, &s)| (place(&origins, s), i)).collect();
+    if by_origin.len() != slots.len() {
+        return Err(KernelError::invalid(format!("{who}: two interface patches at one place")));
+    }
+    let g = ms.derived().ranges[l];
+    let ghosts: Vec<u64> = ex.get_list(List::PatchSlots, g[1], g[2] - g[1])?.into_iter().filter(|&s| s < cap).collect();
+    if !ghosts.is_empty() {
+        let origins = SlotTable::<i32, 3>::origin(ex, &ghosts)?;
+        for &s in &ghosts {
+            let o = place(&origins, s);
+            if let Some(&i) = by_origin.get(&o.map(|x| x >> 1)) {
+                out[i].kids[((o[0] & 1) + 2 * (o[1] & 1) + 4 * (o[2] & 1)) as usize] = s as i64;
+            }
+        }
+    }
+    // what the passes read of the coarse level: the cells near covered ones and the faces
+    // between a fluid cell and a fluid covered one
+    let rows = SlotTable::<i64, NBR>::nbr(ex, &slots)?;
+    let is_covered = |s: i64| s >= 0 && covered.get(s as usize).copied().unwrap_or(false);
+    let mut read: Vec<u64> = slots.clone();
+    for &s in &slots {
+        read.extend(FACE.iter().map(|&k| rows.row(s)[k]).filter(|&p| is_covered(p)).map(|p| p as u64));
+    }
+    read.sort_unstable();
+    read.dedup();
+    let flags = ex.comp_gather(f, &[CompRows::Flags], &read)?;
+    let fluid = |s: u64| -> Result<u64, KernelError> {
+        let p = read
+            .binary_search(&s)
+            .map_err(|_| KernelError::invalid(format!("{who}: no flags of slot {s}")))?;
+        Ok((0..CELLS).filter(|&c| flags[p * CELLS + c] == 0).fold(0, |m, c| m | (1u64 << c)))
+    };
+    let near = near_cells();
+    for (it, &s) in out.iter_mut().zip(&slots) {
+        let row = rows.row(s);
+        for k in (0..NBR).filter(|&k| k != NBR / 2 && is_covered(row[k])) {
+            it.near_covered |= near[k];
+        }
+        let own = fluid(s)?;
+        for (face, &k) in FACE.iter().enumerate() {
+            if !is_covered(row[k]) {
+                continue;
+            }
+            let there = fluid(row[k] as u64)?;
+            let step = [1usize, 4, 16][face / 2];
+            for c in (0..CELLS).filter(|&c| (own >> c) & 1 == 1) {
+                // the cell across the face lies at the other end of the axis in its patch
+                let across = match (face % 2 == 1, (c / step) % 4) {
+                    (true, 3) => c - 3 * step,
+                    (false, 0) => c + 3 * step,
+                    _ => continue,
+                };
+                it.face_covered[face] |= ((there >> across) & 1) << c;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One load of the transit buffer: patches whose steps it computes (owned), and the patches
+/// around them (the ring, the covered ones and the ghosts).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chunk {
-    /// The home's slots of the chunk's patches, in the order of the buffer's slots: the owned
-    /// patches whose results go back at once (`n_direct`), the owned patches whose results
-    /// wait for the end of the window (up to `n_owned`), then the ring.
+    /// The home's slots of the chunk's patches, in the order of the buffer's slots: the patches
+    /// whose results go back at once (`n_direct`), those whose results wait for the end of the
+    /// window (up to `n_owned`), the real patches computed for the results of others only, whose
+    /// own results are dropped (up to `n_calc`), the ring (up to `n_real`), then the covered
+    /// patches and the ghosts.
     pub slots: Vec<u64>,
     pub n_direct: usize,
     pub n_owned: usize,
+    pub n_calc: usize,
+    pub n_real: usize,
+    /// The real patches among the first `n_owned`; the others are ghosts and covered patches
+    /// (a window of one step, `docs/spec/load_queue.md` Q-D7).
+    pub n_moved: usize,
+    /// The roles of the buffer's slots (`LBM_POOL_SLOT_*`).
+    pub roles: Vec<u8>,
     /// Where each patch's rows come from at the load: its slot, or the place that keeps its
     /// rows of the start of the window (a free slot of the home, or a side row: [`SIDE`]).
     pub src: Vec<u64>,
-    /// Where the results of the owned patches go: their slots (the first `n_direct`), or the
-    /// places where they wait for the end of the window (free slots of the home, or side
+    /// Where the results of the first `n_owned` patches go: their slots (the first `n_direct`),
+    /// or the places where they wait for the end of the window (free slots of the home, or side
     /// rows).
     pub dst: Vec<u64>,
-    /// The kernel neighbour rows in the buffer, `[n][27]` (-1: outside the chunk and its ring).
+    /// The kernel neighbour rows in the buffer, `[n][27]` (-1: not loaded).
     pub nbr: Vec<i64>,
     /// The slot origins, `[n][3]`.
     pub origin: Vec<i32>,
+    /// The interface patches whose fine refluxing passes run in the buffer, with the buffer's
+    /// slots of their ghost children, and the rows of [`CompStepExec::comp_iface_access`] that
+    /// take their sums.
+    pub ifaces: Vec<MovedIface>,
+    pub acc_rows: Vec<u64>,
+    /// The buffer's slots of the moved interface patches of the pair with the level below, whose
+    /// coarse refluxing pass runs in the buffer, and the rows that take their sums.
+    pub coarse: Vec<i64>,
+    pub coarse_rows: Vec<u64>,
 }
 
 impl Chunk {
-    /// Patches loaded: owned and ring.
+    /// Patches loaded: owned, computed twice, ring, covered and ghosts.
     pub fn n(&self) -> usize {
         self.slots.len()
     }
 }
 
-/// The load movement of one home for the windows of one patch list.
+/// The interface patches one set of a transit buffer of `capacity` slots takes, those of the
+/// pair with the level above and those of the pair with the level below together.
+pub fn iface_capacity(capacity: u64) -> u64 {
+    capacity / 2
+}
+
+/// The load movement of one home for the windows of one level of one patch list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransitPlan {
-    /// The level whose patches move: the finest of the tree.
+    /// The level whose patches move.
     pub level: usize,
+    /// Steps of the level in one window ([`TransitInputs::steps`]).
+    pub steps: usize,
     /// The rows that move.
     pub rows: TransitRows,
     pub chunks: Vec<Chunk>,
@@ -788,6 +1144,14 @@ pub struct TransitPlan {
     pub ring: Vec<u64>,
     /// The home's slots that are `LBM_POOL_SLOT_AWAY` in a window: the other moved patches.
     pub away: Vec<u64>,
+    /// The home's ghosts and covered patches that are `LBM_POOL_SLOT_AWAY` in a window: no patch
+    /// that stays reads them.
+    pub ghosts: Vec<u64>,
+    /// The interface patches of the pair with the level above whose fine refluxing passes the
+    /// buffer runs (entries of the home's span of `List::Reflux`).
+    pub ifaces: Vec<u64>,
+    /// Those of the pair with the level below whose coarse refluxing pass the buffer runs.
+    pub coarse: Vec<u64>,
     /// The home's slots whose rows of [`UP_ROWS`] are kept at the start of a window: the home's
     /// passes change them before the last chunk that reads them is loaded.
     pub snapshot: Vec<u64>,
@@ -818,12 +1182,36 @@ pub struct TransitPlan {
 }
 
 impl TransitPlan {
-    /// Patches computed in the buffer in every window.
+    /// Real patches computed in the buffer in every window.
     pub fn moved(&self) -> u64 {
-        self.chunks.iter().map(|c| c.n_owned as u64).sum()
+        self.chunks.iter().map(|c| c.n_moved as u64).sum()
     }
 
-    /// Patches loaded in every window (owned and rings).
+    /// Ghosts and covered patches whose rows come back from the buffer in every window.
+    pub fn back(&self) -> u64 {
+        self.chunks.iter().map(|c| (c.n_owned - c.n_moved) as u64).sum()
+    }
+
+    /// Patches computed in the buffer in every window whose results are dropped: for the sums
+    /// of an interface patch, or the rows of a ghost or covered patch, next to which another
+    /// chunk or the home has patches too.
+    pub fn twice(&self) -> u64 {
+        self.chunks.iter().map(|c| (c.n_calc - c.n_owned) as u64).sum()
+    }
+
+    /// What the windows change in the passes of the home.
+    pub fn roles(&self) -> WindowRoles<'_> {
+        WindowRoles {
+            level: self.level,
+            ring: &self.ring,
+            away: &self.away,
+            idle: &self.ghosts,
+            fine: &self.ifaces,
+            coarse: &self.coarse,
+        }
+    }
+
+    /// Patches loaded in every window (owned, computed twice, rings, covered and ghosts).
     pub fn loaded(&self) -> u64 {
         self.chunks.iter().map(|c| c.n() as u64).sum()
     }
@@ -853,30 +1241,50 @@ impl TransitPlan {
 
 const NONE: u32 = u32::MAX;
 
+/// Real patches that one chunk computes together, because what it gives back needs all of them:
+/// the sums of an interface patch of the level above (the real patches next to its ghost
+/// children), in a window of one step with the rows of these ghosts, or the rows of a covered
+/// patch (the real patches next to it).
+struct Group {
+    members: Vec<u32>,
+    /// The ghosts or the covered patch whose rows come back.
+    back: Vec<u32>,
+}
+
 /// The patches that move and their chunks, before the rows are laid out.
 struct Cut {
-    /// The chunk of every patch that moves (`NONE`: it stays).
+    /// The chunk of every patch that moves, and of every ghost or covered patch whose rows come
+    /// back (`NONE`: it stays).
     chunk_of: Vec<u32>,
-    /// The last chunk that took the patch into its ring (or met it as a neighbour before it
-    /// took the patch itself).
+    /// The last chunk that loads the patch, for whatever reason (`NONE`: none).
     stamp: Vec<u32>,
+    /// Per chunk, the patches it moves, the ghosts and covered patches it gives back, and all it
+    /// loads.
     owned: Vec<Vec<usize>>,
-    rings: Vec<Vec<usize>>,
-    /// Moved patches next to a patch that stays: the home's ring.
+    back: Vec<Vec<usize>>,
+    loads: Vec<Vec<usize>>,
+    /// The chunk of every group (`NONE`: the home computes its members).
+    group_of: Vec<u32>,
+    /// Patches with results of the buffer next to a patch that stays: the home computes on them
+    /// too (of the moved patches its ring).
     border: Vec<bool>,
+    /// Ghosts and covered patches next to no patch that stays: the home's passes skip them.
+    idle: Vec<bool>,
+    n_real: usize,
 }
 
 impl Cut {
-    /// The home's passes change the border and the ring patches that stay: their rows of the
-    /// start of the window are kept.
+    /// The home's passes change the border and the patches that stay, the ghosts and covered
+    /// patches next to them too: their rows of the start of the window are kept when a chunk
+    /// loads them.
     fn kept(&self, i: usize) -> bool {
-        if self.chunk_of[i] != NONE { self.border[i] } else { self.stamp[i] != NONE }
+        if i < self.n_real && self.chunk_of[i] != NONE { self.border[i] } else { self.stamp[i] != NONE && !self.idle[i] }
     }
 
     /// Results wait when the home still computes on the patch (border), or when a later chunk
-    /// reads its rows of the start of the window (it is in that chunk's ring).
+    /// loads its rows of the start of the window.
     fn held(&self, i: usize) -> bool {
-        self.chunk_of[i] != NONE && (self.border[i] || (self.stamp[i] != NONE && self.stamp[i] > self.chunk_of[i]))
+        self.chunk_of[i] != NONE && (self.border[i] || self.stamp[i] > self.chunk_of[i])
     }
 
     fn moved(&self) -> u64 {
@@ -906,11 +1314,26 @@ impl Cut {
 /// a buffer of `capacity` slots with their rings. `barred`: slots of the home that take part
 /// in an exchange of the level inside a window.
 ///
-/// A patch may move when it and its 26 neighbours are real patches of the level that the home
-/// owns, distinct, without a bit of the wall mask and with fluid cells only, and it is not
-/// barred: then nothing but the passes of the level touches the cells within four cells of
-/// it during a window (14.40). The patches are taken in Morton order; the results do not
-/// depend on which are taken.
+/// A patch is whole when it and its 26 neighbours are patches of the level that the home owns
+/// (the neighbours real, ghost or covered), without a bit of the wall mask, with fluid cells
+/// only and touched by no stage of a hook (the open boundaries' bands): then nothing but the passes of the level touches the cells within four cells of it
+/// during a window (14.40), and a buffer can compute it. A neighbour may be there twice, or be
+/// the patch itself (a periodic span of one or two patches). A whole patch may move when it is
+/// not barred and every [`Group`] it is in is one the buffer can take: the home owns the ghosts
+/// and covered patches of the group, and all its members are whole (`docs/spec/load_queue.md`
+/// Q-D2, Q-D7). The patches are taken in Morton order; the results do not depend on which are
+/// taken.
+///
+/// A group goes to the first chunk that takes a patch of it. That chunk computes all the real
+/// patches of the group: the sums of an interface patch are made in one place in one order, so
+/// they are those of the home, and the cells of a ghost or covered patch that the passes of the
+/// level compute are all computed there.
+///
+/// In a window of one step the home takes back the rows of ghosts and covered patches too: the
+/// ghosts are filled for two steps, and after a step that starts at parity 0 the populations
+/// that enter a real patch lie in the rows of the patch they come from, which the restriction
+/// does not write (Q-D7). A ghost no interface patch of the home has, and a barred one, keep the
+/// real patches next to them at home.
 ///
 /// The rows that wait during a window (those kept at its start, the results held to its end)
 /// lie in the free slots `inp.free` of the home's own fields, one slot each (14.40.7), and
@@ -919,17 +1342,20 @@ impl Cut {
 pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, max_moved: u64, side_bytes: u64) -> Result<TransitPlan, KernelError> {
     let who = "transit::plan";
     let n = inp.slots.len();
-    if inp.nbr.len() != n * NBR || inp.origin.len() != n * 3 || inp.plain.len() != n {
+    if inp.nbr.len() != n * NBR || inp.origin.len() != n * 3 || inp.plain.len() != n || inp.n_real + inp.n_ghost > n {
         return Err(KernelError::invalid(format!("{who}: the inputs do not match {n} patches")));
     }
     let kind = TransitRows { sa: inp.sa };
+    // a window of one step of the level
+    let one = inp.steps != 2;
     let mut out = TransitPlan {
         level,
+        steps: if one { 1 } else { 2 },
         rows: kind,
-        candidates: n as u64,
+        candidates: inp.n_real as u64,
         ..TransitPlan::default()
     };
-    if n == 0 {
+    if inp.n_real == 0 {
         return Ok(out);
     }
     let top = *inp.slots.iter().max().unwrap() as usize + 1;
@@ -957,90 +1383,205 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
             }
         }
     }
-    let eligible: Vec<bool> = (0..n)
-        .map(|i| {
-            if !inp.plain[i] || bar[i] {
-                return false;
-            }
-            let mut seen = [usize::MAX; NBR];
-            for k in 0..NBR {
-                let Some(j) = nb(i, k) else { return false };
-                if !inp.plain[j] || (k == NBR / 2) != (j == i) || seen[..k].contains(&j) {
-                    return false;
-                }
-                seen[k] = j;
-            }
-            true
-        })
+    let n_real = inp.n_real;
+    let covered_from = n_real + inp.n_ghost;
+    let whole: Vec<bool> = (0..n_real)
+        .map(|i| inp.plain[i] && nb(i, NBR / 2) == Some(i) && (0..NBR).all(|k| nb(i, k).is_some_and(|j| inp.plain[j])))
         .collect();
+    // the real patches next to ghost or covered patch g into `list`; false when one of its
+    // neighbours is a patch of another device
+    let next_to = |g: usize, list: &mut Vec<u32>| -> bool {
+        let mut own = true;
+        for k in 0..NBR {
+            match nb(g, k) {
+                Some(j) if j < n_real => list.push(j as u32),
+                Some(_) => {}
+                None => own = own && inp.nbr[g * NBR + k] < 0,
+            }
+        }
+        own
+    };
+    // the groups: those of the interface patches of the level above first, entry by entry
+    let n_ifaces = inp.ifaces.len();
+    let mut groups: Vec<Group> = Vec::with_capacity(n_ifaces);
+    let mut groups_of: Vec<Vec<u32>> = vec![Vec::new(); n_real];
+    let mut fixed = vec![false; n_real];
+    let mut add_group = |groups: &mut Vec<Group>, mut members: Vec<u32>, back: Vec<u32>, ok: bool| {
+        members.sort_unstable();
+        members.dedup();
+        let ok = ok && members.iter().all(|&j| whole[j as usize]);
+        for &j in &members {
+            fixed[j as usize] |= !ok;
+            groups_of[j as usize].push(groups.len() as u32);
+        }
+        groups.push(Group { members, back });
+    };
+    let mut has_parent = vec![false; inp.n_ghost];
+    for it in &inp.ifaces {
+        let mut list: Vec<u32> = Vec::new();
+        let mut back = Vec::new();
+        let mut ok = true;
+        for &kid in it.kids.iter().filter(|&&k| k >= 0) {
+            match ix.get(kid as usize) {
+                Some(&g) if g != NONE && (n_real..covered_from).contains(&(g as usize)) => {
+                    ok &= next_to(g as usize, &mut list);
+                    has_parent[g as usize - n_real] = true;
+                    if one {
+                        back.push(g);
+                    }
+                }
+                // a ghost of another device
+                _ => ok = false,
+            }
+        }
+        add_group(&mut groups, list, back, ok);
+    }
+    if one {
+        for (g, &barred) in bar.iter().enumerate().take(n).skip(covered_from) {
+            let mut list = Vec::new();
+            let own = next_to(g, &mut list);
+            if !list.is_empty() {
+                add_group(&mut groups, list, vec![g as u32], own && !barred);
+            }
+        }
+        // a ghost whose rows no chunk gives back, and one whose rows go to another device in the
+        // window
+        let mut list = Vec::new();
+        for g in (n_real..covered_from).filter(|&g| bar[g] || !has_parent[g - n_real]) {
+            list.clear();
+            next_to(g, &mut list);
+            for &j in &list {
+                fixed[j as usize] = true;
+            }
+        }
+    }
+    let eligible: Vec<bool> = (0..n_real).map(|i| whole[i] && !bar[i] && !fixed[i]).collect();
+    // the entry of a real patch among the interface patches of the pair with the level below
+    let mut coarse_of = vec![NONE; if one && !inp.coarse.is_empty() { n_real } else { 0 }];
+    if one {
+        for (e, &i) in inp.coarse.iter().enumerate() {
+            match coarse_of.get_mut(i as usize) {
+                Some(c) if *c == NONE => *c = e as u32,
+                _ => return Err(KernelError::invalid(format!("{who}: interface patch {e} is patch {i} of {n_real}, or that patch twice"))),
+            }
+        }
+    }
+    let coarse_entry = |i: usize| coarse_of.get(i).copied().filter(|&e| e != NONE);
     out.eligible = eligible.iter().filter(|&&e| e).count() as u64;
     out.free = inp.free.len() as u64;
     let cap = capacity.min(usize::MAX as u64) as usize;
-    if cap < NBR || max_moved == 0 || out.eligible == 0 {
+    let iface_cap = iface_capacity(capacity) as usize;
+    if max_moved == 0 || out.eligible == 0 {
         return Ok(out);
     }
     if let Some(&s) = inp.free.iter().find(|&&s| ix.get(s as usize).is_some_and(|&j| j != NONE)) {
         return Err(KernelError::invalid(format!("{who}: slot {s} holds a patch and is listed as free")));
     }
 
-    // chunks: eligible patches in order while the chunk and its ring fit the buffer
+    // chunks: eligible patches in order while what they need fits the buffer
     let make = |max_moved: u64| -> Cut {
         let mut chunk_of = vec![NONE; n];
         let mut stamp = vec![NONE; n];
+        // the last chunk that loads the patch with all its neighbours
+        let mut calc = vec![NONE; n_real];
+        let mut group_of = vec![NONE; groups.len()];
         let mut owned: Vec<Vec<usize>> = Vec::new();
-        let mut rings: Vec<Vec<usize>> = Vec::new();
-        let (mut cur, mut cur_ring): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
-        let mut ring_count = 0usize;
+        let mut back: Vec<Vec<usize>> = Vec::new();
+        let mut loads: Vec<Vec<usize>> = Vec::new();
+        let (mut cur, mut cur_back, mut cur_load): (Vec<usize>, Vec<usize>, Vec<usize>) = Default::default();
+        let mut cur_ifaces = 0usize;
         let mut c = 0u32;
         let mut moved = 0u64;
-        for i in (0..n).filter(|&i| eligible[i]) {
+        // what one patch adds to the chunk, with the marks it changes, to take it back
+        let mut was_stamp: Vec<(usize, u32)> = Vec::new();
+        let mut was_calc: Vec<(usize, u32)> = Vec::new();
+        let mut fresh: Vec<usize> = Vec::new();
+        for i in (0..n_real).filter(|&i| eligible[i]) {
             if moved >= max_moved {
                 break;
             }
             loop {
-                let fresh = (0..NBR)
-                    .filter(|&k| k != NBR / 2)
-                    .filter(|&k| {
-                        let j = nb(i, k).expect("an eligible patch has its neighbours");
-                        chunk_of[j] != c && stamp[j] != c
-                    })
-                    .count();
-                let was_ring = stamp[i] == c;
-                if cur.len() + 1 + ring_count + fresh - was_ring as usize <= cap {
-                    for k in (0..NBR).filter(|&k| k != NBR / 2) {
-                        let j = nb(i, k).expect("an eligible patch has its neighbours");
-                        if chunk_of[j] != c && stamp[j] != c {
-                            stamp[j] = c;
-                            cur_ring.push(j);
+                was_stamp.clear();
+                was_calc.clear();
+                fresh.clear();
+                fresh.extend(groups_of[i].iter().map(|&e| e as usize).filter(|&e| group_of[e] == NONE));
+                let of_groups = fresh.iter().flat_map(|&e| groups[e].members.iter().map(|&j| j as usize));
+                for j in std::iter::once(i).chain(of_groups) {
+                    if calc[j] == c {
+                        continue;
+                    }
+                    was_calc.push((j, calc[j]));
+                    calc[j] = c;
+                    for k in 0..NBR {
+                        let p = nb(j, k).expect("a whole patch has its neighbours");
+                        if stamp[p] != c {
+                            was_stamp.push((p, stamp[p]));
+                            stamp[p] = c;
                         }
                     }
-                    ring_count = ring_count + fresh - was_ring as usize;
+                }
+                let ifaces = fresh.iter().filter(|&&e| e < n_ifaces).count() + coarse_entry(i).is_some() as usize;
+                if cur_load.len() + was_stamp.len() <= cap && cur_ifaces + ifaces <= iface_cap {
+                    cur_load.extend(was_stamp.iter().map(|&(p, _)| p));
+                    cur_ifaces += ifaces;
+                    for &e in &fresh {
+                        group_of[e] = c;
+                        // (a ghost that is not loaded is next to no real patch)
+                        for p in groups[e].back.iter().map(|&p| p as usize).filter(|&p| stamp[p] == c) {
+                            chunk_of[p] = c;
+                            cur_back.push(p);
+                        }
+                    }
                     chunk_of[i] = c;
                     cur.push(i);
                     moved += 1;
                     break;
                 }
-                // cap >= 27: one patch and its ring always fit an empty chunk
-                debug_assert!(!cur.is_empty());
+                for &(p, v) in &was_stamp {
+                    stamp[p] = v;
+                }
+                for &(j, v) in &was_calc {
+                    calc[j] = v;
+                }
+                if cur.is_empty() {
+                    // a patch whose groups do not fit an empty buffer stays
+                    break;
+                }
                 owned.push(std::mem::take(&mut cur));
-                rings.push(cur_ring.drain(..).filter(|&j| chunk_of[j] != c).collect());
-                ring_count = 0;
+                back.push(std::mem::take(&mut cur_back));
+                loads.push(std::mem::take(&mut cur_load));
+                cur_ifaces = 0;
                 c += 1;
             }
         }
         if !cur.is_empty() {
             owned.push(cur);
-            rings.push(cur_ring.into_iter().filter(|&j| chunk_of[j] != c).collect());
+            back.push(cur_back);
+            loads.push(cur_load);
         }
-        let border = (0..n)
-            .map(|i| chunk_of[i] != NONE && (0..NBR).any(|k| nb(i, k).is_none_or(|j| chunk_of[j] == NONE)))
+        // whether a neighbour of patch i is a real patch that stays (a patch of another device
+        // does)
+        let stays = |i: usize| {
+            (0..NBR).any(|k| match nb(i, k) {
+                Some(j) => j < n_real && chunk_of[j] == NONE,
+                None => inp.nbr[i * NBR + k] >= 0,
+            })
+        };
+        let border = (0..n).map(|i| chunk_of[i] != NONE && ((i >= n_real && bar[i]) || stays(i))).collect();
+        // (a covered patch next to no real patch stays as it is)
+        let idle = (0..n)
+            .map(|i| i >= n_real && !bar[i] && !stays(i) && (i < covered_from || (0..NBR).any(|k| nb(i, k).is_some_and(|j| j < n_real))))
             .collect();
         Cut {
             chunk_of,
             stamp,
             owned,
-            rings,
+            back,
+            loads,
+            group_of,
             border,
+            idle,
+            n_real,
         }
     };
     let free = inp.free.len();
@@ -1069,7 +1610,11 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
         }
     }
     let owned = std::mem::take(&mut cut.owned);
-    let rings = std::mem::take(&mut cut.rings);
+    let back = std::mem::take(&mut cut.back);
+    let loads = std::mem::take(&mut cut.loads);
+    if owned.is_empty() {
+        return Ok(out);
+    }
 
     // the places of the rows that wait (14.50): the held results take the free slots first,
     // the kept rows the next ones; the rest are side rows, the kept ones first
@@ -1089,34 +1634,96 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
         }
     }
     for i in 0..n {
-        if cut.chunk_of[i] != NONE {
+        if i < n_real && cut.chunk_of[i] != NONE {
             if cut.border[i] { &mut out.ring } else { &mut out.away }.push(inp.slots[i]);
+        } else if cut.idle[i] {
+            out.ghosts.push(inp.slots[i]);
+        }
+    }
+    let mut chunk_groups: Vec<Vec<usize>> = vec![Vec::new(); owned.len()];
+    for (e, &c) in cut.group_of.iter().enumerate() {
+        if c != NONE {
+            chunk_groups[c as usize].push(e);
+            if e < n_ifaces {
+                out.ifaces.push(e as u64);
+            }
         }
     }
     let mut at_chunk = vec![NONE; n];
     let mut at_pos = vec![0u32; n];
-    for (ci, (own, mut ring)) in owned.into_iter().zip(rings).enumerate() {
-        ring.sort_unstable();
-        let direct: Vec<usize> = own.iter().copied().filter(|&i| !cut.held(i)).collect();
-        let wait: Vec<usize> = own.iter().copied().filter(|&i| cut.held(i)).collect();
-        let (n_direct, n_owned) = (direct.len(), own.len());
-        let order: Vec<usize> = direct.into_iter().chain(wait).chain(ring).collect();
+    // the last chunk that computes the patch for a group
+    let mut calc = vec![NONE; n];
+    let covered = |i: usize| i >= covered_from;
+    for (ci, (((own, mut give), mut load), of_chunk)) in owned.into_iter().zip(back).zip(loads).zip(chunk_groups).enumerate() {
+        let c = ci as u32;
+        load.sort_unstable();
+        give.sort_unstable();
+        for &j in of_chunk.iter().flat_map(|&e| &groups[e].members) {
+            calc[j as usize] = c;
+        }
+        // the parts in an order that keeps the patches the macroscopic pass synchronises (all but
+        // the ghosts) in few runs
+        let mut order: Vec<usize> = Vec::with_capacity(load.len());
+        order.extend(own.iter().copied().filter(|&i| !cut.held(i)));
+        order.extend(give.iter().copied().filter(|&i| !cut.held(i) && covered(i)));
+        order.extend(give.iter().copied().filter(|&i| !cut.held(i) && !covered(i)));
+        let n_direct = order.len();
+        order.extend(give.iter().copied().filter(|&i| cut.held(i) && !covered(i)));
+        order.extend(give.iter().copied().filter(|&i| cut.held(i) && covered(i)));
+        order.extend(own.iter().copied().filter(|&i| cut.held(i)));
+        let n_owned = order.len();
+        let others = || load.iter().copied().filter(|&i| cut.chunk_of[i] != c);
+        order.extend(others().filter(|&i| i < n_real && calc[i] == c));
+        let n_calc = order.len();
+        order.extend(others().filter(|&i| i < n_real && calc[i] != c));
+        let n_in = order.len();
+        order.extend(others().filter(|&i| covered(i)));
+        order.extend(others().filter(|&i| i >= n_real && !covered(i)));
         for (p, &i) in order.iter().enumerate() {
-            at_chunk[i] = ci as u32;
+            at_chunk[i] = c;
             at_pos[i] = p as u32;
         }
         let mut ch = Chunk {
             n_direct,
             n_owned,
+            n_calc,
+            n_real: n_in,
+            n_moved: own.len(),
             ..Chunk::default()
         };
-        for &i in &order {
+        for e in of_chunk.into_iter().filter(|&e| e < n_ifaces) {
+            let it = &inp.ifaces[e];
+            ch.ifaces.push(MovedIface {
+                // a ghost child that is not loaded is next to no real patch
+                kids: it.kids.map(|s| match ix.get(s.max(0) as usize) {
+                    Some(&g) if s >= 0 && g != NONE && at_chunk[g as usize] == c => at_pos[g as usize] as i64,
+                    _ => -1,
+                }),
+                ..*it
+            });
+            ch.acc_rows.push(2 * e as u64 + 1);
+        }
+        for (p, &i) in order.iter().enumerate() {
             ch.slots.push(inp.slots[i]);
+            ch.roles.push(if covered(i) {
+                LBM_POOL_SLOT_COVERED_RING
+            } else if i >= n_real {
+                LBM_POOL_SLOT_GHOST
+            } else if p < n_calc {
+                LBM_POOL_SLOT_REAL
+            } else {
+                LBM_POOL_SLOT_RING
+            });
+            if let Some(e) = coarse_entry(i).filter(|_| p < n_owned) {
+                ch.coarse.push(p as i64);
+                ch.coarse_rows.push(2 * e as u64);
+                out.coarse.push(e as u64);
+            }
             ch.src.push(if snap[i] != NONE { out.kept_at[snap[i] as usize] } else { inp.slots[i] });
             ch.origin.extend_from_slice(&inp.origin[i * 3..i * 3 + 3]);
             for k in 0..NBR {
                 ch.nbr.push(match nb(i, k) {
-                    Some(j) if at_chunk[j] == ci as u32 => at_pos[j] as i64,
+                    Some(j) if at_chunk[j] == c => at_pos[j] as i64,
                     _ => -1,
                 });
             }
@@ -1130,20 +1737,104 @@ pub fn plan(level: usize, inp: &TransitInputs, barred: &[u64], capacity: u64, ma
         }
         out.chunks.push(ch);
     }
+    out.coarse.sort_unstable();
     Ok(out)
 }
 
 // ==================== the buffer
 
 // ==================== async load movement: begin (amr_pool.md 14.42, C-D69)
-/// The passes of a sub-step of a window in order, `(pass, arg)`: the buffer runs them at
-/// parity 0 and then at parity 1.
-const WINDOW_PASSES: [(i32, i32); 4] = [
-    (cffi::LBM_POOL_COMP_MACRO, 1),
-    (cffi::LBM_POOL_COMP_COLLIDE, 0),
-    (cffi::LBM_POOL_COMP_FLUX, 0),
-    (cffi::LBM_POOL_COMP_ENERGY, 0),
-];
+/// One pass of a step of a window over slots of the buffer.
+#[derive(Clone, Copy)]
+struct WindowPass {
+    pass: i32,
+    arg: i32,
+    begin: u64,
+    n: u64,
+}
+
+/// The passes of one step of a window in order: the buffer runs them at the parity of the step,
+/// each time followed by the fine refluxing pass of the chunk's interface patches
+/// (`lbm_pool_cpu_comp_moved_fine`), as in the schedule. The macroscopic pass synchronises A and E
+/// of the real and covered patches, not of the ghosts (amr_pool.md 14.3, C-D2), as
+/// [`CompMultiStep::run`] does at home.
+fn window_passes(chunk: &Chunk) -> Vec<WindowPass> {
+    let n = chunk.n() as u64;
+    let mut out: Vec<WindowPass> = Vec::new();
+    for (i, &r) in chunk.roles.iter().enumerate() {
+        let sync = (r != LBM_POOL_SLOT_GHOST) as i32;
+        match out.last_mut() {
+            Some(w) if w.arg == sync => w.n += 1,
+            _ => out.push(WindowPass {
+                pass: cffi::LBM_POOL_COMP_MACRO,
+                arg: sync,
+                begin: i as u64,
+                n: 1,
+            }),
+        }
+    }
+    for pass in [cffi::LBM_POOL_COMP_COLLIDE, cffi::LBM_POOL_COMP_FLUX, cffi::LBM_POOL_COMP_ENERGY] {
+        out.push(WindowPass { pass, arg: 0, begin: 0, n });
+    }
+    out
+}
+
+/// The steps of the level in one window.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowSteps {
+    /// The parity of the level at the start of the window (0 for two steps).
+    pub parity: u8,
+    /// One step or two.
+    pub n: usize,
+    /// The parameters of the steps ([`CompMultiStep::window_params`]).
+    pub prm: [CompParams; 2],
+}
+
+impl WindowSteps {
+    /// The parity and the parameters of every step. Of a level above 0 the parity is the number
+    /// of the step in the step of the level above.
+    fn each(&self) -> impl Iterator<Item = (u8, CompParams)> + '_ {
+        (0..self.n).map(|k| (self.parity ^ k as u8, self.prm[k]))
+    }
+
+    /// The parity of the level after the window.
+    fn after(&self) -> u8 {
+        self.parity ^ (self.n & 1) as u8
+    }
+
+    /// The fine refluxing pass goes on from the sums of the window before: the second step of the
+    /// level in a window of its own.
+    fn carries(&self) -> bool {
+        self.n == 1 && self.parity == 1
+    }
+
+    fn check(&self, who: &str) -> Result<(), KernelError> {
+        if !matches!((self.n, self.parity), (1, 0 | 1) | (2, 0)) {
+            return Err(KernelError::invalid(format!("{who}: a window of {} steps from parity {}", self.n, self.parity)));
+        }
+        Ok(())
+    }
+}
+
+/// What a chunk gives back.
+pub struct ChunkOut<'a> {
+    /// The rows [`DOWN_ROWS`] of its first [`Chunk::n_owned`] patches, packed buffer after
+    /// buffer.
+    pub rows: &'a [u8],
+    /// The sums of its interface patches: the rows of [`ACC_BYTES`], in the order of
+    /// [`Chunk::ifaces`], then those of [`Chunk::coarse`].
+    pub acc: [&'a [u8]; 2],
+    /// The range record of its passes.
+    pub range: u32,
+}
+
+/// Host memory for what a chunk takes into the buffer ([`TransitExec::stage`]).
+pub struct Staged<'a> {
+    /// The rows of its patches, packed buffer after buffer ([`UP_ROWS`]).
+    pub rows: &'a mut [u8],
+    /// The sums of its interface patches [`Chunk::ifaces`] so far, the rows of [`ACC_BYTES`].
+    pub acc: [&'a mut [u8]; 2],
+}
 
 /// A transit buffer: fields on some device that take the rows of chunks, run the passes of the
 /// level on them and give the results back. It has [`TransitExec::depth`] sets of fields of
@@ -1156,18 +1847,19 @@ pub trait TransitExec: Send {
     fn depth(&self) -> usize;
     /// The rows the buffer carries: those of the home's run.
     fn rows(&self) -> TransitRows;
-    /// Host memory of `bytes` bytes for the rows of the next chunk of set `at`, packed buffer
-    /// after buffer ([`UP_ROWS`]), until that chunk's [`TransitExec::launch`]. What
+    /// Host memory for `bytes` bytes of rows and the sums of `n_acc` interface patches of the
+    /// next chunk of set `at`, until that chunk's [`TransitExec::launch`]. What
     /// [`TransitExec::finish`] returned for the set is no longer valid.
-    fn stage(&mut self, at: usize, bytes: usize) -> Result<&mut [u8], KernelError>;
+    fn stage(&mut self, at: usize, bytes: usize, n_acc: usize) -> Result<Staged<'_>, KernelError>;
     /// Set `at` takes `chunk`: the chunk's tables and the staged rows of its patches into the
-    /// slots `[0, n)` (the owned patches real, the ring `LBM_POOL_SLOT_RING`), the passes of
-    /// the two sub-steps `prm` ([`WINDOW_PASSES`] at parity 0, then at parity 1), the rows
-    /// [`DOWN_ROWS`] of the owned patches on their way back. A GPU only queues the work.
-    fn launch(&mut self, at: usize, chunk: &Chunk, prm: &[CompParams; 2]) -> Result<(), KernelError>;
-    /// The end of the last launch of set `at`: the rows [`DOWN_ROWS`] of its owned patches,
-    /// packed buffer after buffer, and the range record of its passes.
-    fn finish(&mut self, at: usize) -> Result<(&[u8], u32), KernelError>;
+    /// slots `[0, n)` with the roles [`Chunk::roles`], the passes of the steps `win`
+    /// ([`window_passes`]), the fine refluxing pass after each (from the staged sums when the
+    /// window is the second step of its level), the coarse one after the last, the rows
+    /// [`DOWN_ROWS`] of the first [`Chunk::n_owned`] patches and the sums of the interface patches
+    /// on their way back. A GPU only queues the work.
+    fn launch(&mut self, at: usize, chunk: &Chunk, win: &WindowSteps) -> Result<(), KernelError>;
+    /// The end of the last launch of set `at` and its results.
+    fn finish(&mut self, at: usize) -> Result<ChunkOut<'_>, KernelError>;
 }
 // ==================== async load movement: end
 
@@ -1183,20 +1875,27 @@ fn bytes_of_mut<T: Copy>(v: &mut [T]) -> &mut [u8] {
 
 fn check_chunk(chunk: &Chunk, cap: u64, who: &str) -> Result<usize, KernelError> {
     let n = chunk.n();
-    if n as u64 > cap || chunk.n_owned > n || chunk.n_direct > chunk.n_owned || chunk.nbr.len() != n * NBR || chunk.origin.len() != n * 3 {
+    let ordered = chunk.n_direct <= chunk.n_owned && chunk.n_owned <= chunk.n_calc && chunk.n_calc <= chunk.n_real && chunk.n_real <= n;
+    if n as u64 > cap || !ordered || chunk.nbr.len() != n * NBR || chunk.origin.len() != n * 3 || chunk.roles.len() != n {
         return Err(KernelError::invalid(format!(
-            "{who}: a chunk of {n} patches ({} owned) and {} table rows in a buffer of {cap} slots",
+            "{who}: a chunk of {n} patches ({} owned, {} computed, {} real), {} table rows and {} roles in a buffer of {cap} slots",
             chunk.n_owned,
-            chunk.nbr.len() / NBR
+            chunk.n_calc,
+            chunk.n_real,
+            chunk.nbr.len() / NBR,
+            chunk.roles.len()
+        )));
+    }
+    let (ni, nc) = (chunk.ifaces.len(), chunk.coarse.len());
+    if (ni + nc) as u64 > iface_capacity(cap) || chunk.acc_rows.len() != ni || chunk.coarse_rows.len() != nc {
+        return Err(KernelError::invalid(format!(
+            "{who}: a chunk of {ni} + {nc} interface patches with {} + {} places for sums in a buffer of {}",
+            chunk.acc_rows.len(),
+            chunk.coarse_rows.len(),
+            iface_capacity(cap)
         )));
     }
     Ok(n)
-}
-
-fn chunk_roles(chunk: &Chunk) -> Vec<u8> {
-    let mut r = vec![LBM_POOL_SLOT_RING; chunk.n()];
-    r[..chunk.n_owned].fill(LBM_POOL_SLOT_REAL);
-    r
 }
 
 /// A view of fields that the ranges of one pass share (raw pointers inside).
@@ -1215,11 +1914,14 @@ pub struct CpuTransit {
     origin: Vec<i64>,
     split: Split,
     stage: Vec<u8>,
+    /// The sums of the interface patches of a chunk.
+    acc: Vec<f64>,
+    eacc: Vec<i64>,
     cap: u64,
     rows: TransitRows,
-    /// The bytes of the rows of the last launch in `stage` and its range record, until
-    /// [`TransitExec::finish`].
-    done: Option<(usize, u32)>,
+    /// The bytes of the rows of the last launch in `stage`, its interface patches and its range
+    /// record, until [`TransitExec::finish`].
+    done: Option<(usize, usize, u32)>,
 }
 
 /// Buffer `k` of the rows `kind` in the fields of a buffer in host memory.
@@ -1262,6 +1964,8 @@ impl CpuTransit {
             origin: vec![0; crate::tree::origin_entries(capacity) as usize],
             split,
             stage: Vec::new(),
+            acc: vec![0.0; iface_capacity(capacity) as usize * ACC_BYTES[0] / 8],
+            eacc: vec![0; iface_capacity(capacity) as usize * ACC_BYTES[1] / 8],
             cap: capacity,
             done: None,
         }
@@ -1274,14 +1978,49 @@ impl CpuTransit {
         Ok(())
     }
 
-    fn pass(&mut self, pass: i32, arg: i32, parity: u8, n: u64, prm: &CompParams) -> Result<(), KernelError> {
+    fn pass(&mut self, w: WindowPass, parity: u8, prm: &CompParams) -> Result<(), KernelError> {
         let who = "CpuTransit::pass";
         let view = PassView(self.f.raw(&self.nbr, &self.origin, who)?, *prm);
-        run(n, self.split, |_, b, e| {
+        run(w.n, self.split, |_, b, e| {
             let v = view;
             // SAFETY: fields of `cap` slots with their own neighbour table, whose entries are
-            // slots of the buffer or -1; no slot list: the slots [b, e) themselves.
-            check(unsafe { cffi::lbm_pool_cpu_comp_pass(&v.0, pass, arg, parity as i32, std::ptr::null(), b, e, &v.1) })
+            // slots of the buffer or -1; no slot list: the slots themselves.
+            check(unsafe { cffi::lbm_pool_cpu_comp_pass(&v.0, w.pass, w.arg, parity as i32, std::ptr::null(), w.begin + b, w.begin + e, &v.1) })
+        })?;
+        Ok(())
+    }
+
+    /// The fine refluxing pass after step `sub` of the level in the step of the level above.
+    fn fine(&mut self, ifaces: &[MovedIface], sub: u8, prm: &CompParams) -> Result<(), KernelError> {
+        if ifaces.is_empty() {
+            return Ok(());
+        }
+        let view = PassView(self.f.raw(&self.nbr, &self.origin, "CpuTransit::fine")?, *prm);
+        let (acc, eacc) = (Shared::new(self.acc.as_mut_ptr()), Shared::new(self.eacc.as_mut_ptr()));
+        run(ifaces.len() as u64, self.split, |_, b, e| {
+            let v = view;
+            // SAFETY: as in `pass`; accumulators for `iface_capacity(cap)` interface patches, no
+            // fewer than the list has (`check_chunk`), and each range writes its own.
+            check(unsafe {
+                cffi::lbm_pool_cpu_comp_moved_fine(&v.0, sub as i32, 1 - sub as i32, ifaces.as_ptr(), b, e, acc.get(), eacc.get(), &v.1)
+            })
+        })?;
+        Ok(())
+    }
+
+    /// The coarse refluxing pass of the interface patches `slots` after the window, the level then
+    /// at `parity`; their sums behind those of the first `first` interface patches.
+    fn coarse(&mut self, slots: &[i64], first: usize, parity: u8, prm: &CompParams) -> Result<(), KernelError> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let view = PassView(self.f.raw(&self.nbr, &self.origin, "CpuTransit::coarse")?, *prm);
+        let acc = Shared::new(self.acc[first * ACC_BYTES[0] / 8..].as_mut_ptr());
+        let eacc = Shared::new(self.eacc[first * ACC_BYTES[1] / 8..].as_mut_ptr());
+        run(slots.len() as u64, self.split, |_, b, e| {
+            let v = view;
+            // SAFETY: as in `fine`.
+            check(unsafe { cffi::lbm_pool_cpu_comp_moved_coarse(&v.0, parity as i32, slots.as_ptr(), b, e, acc.get(), eacc.get(), &v.1) })
         })?;
         Ok(())
     }
@@ -1300,18 +2039,29 @@ impl TransitExec for CpuTransit {
         self.rows
     }
 
-    fn stage(&mut self, at: usize, bytes: usize) -> Result<&mut [u8], KernelError> {
-        self.set(at, "CpuTransit::stage")?;
+    fn stage(&mut self, at: usize, bytes: usize, n_acc: usize) -> Result<Staged<'_>, KernelError> {
+        let who = "CpuTransit::stage";
+        self.set(at, who)?;
         self.done = None;
+        if n_acc as u64 > iface_capacity(self.cap) {
+            return Err(KernelError::invalid(format!("{who}: the sums of {n_acc} interface patches in a buffer of {}", iface_capacity(self.cap))));
+        }
         if self.stage.len() < bytes {
             self.stage.resize(bytes, 0);
         }
-        Ok(&mut self.stage[..bytes])
+        Ok(Staged {
+            rows: &mut self.stage[..bytes],
+            acc: [
+                &mut bytes_of_mut(&mut self.acc)[..n_acc * ACC_BYTES[0]],
+                &mut bytes_of_mut(&mut self.eacc)[..n_acc * ACC_BYTES[1]],
+            ],
+        })
     }
 
-    fn launch(&mut self, at: usize, chunk: &Chunk, prm: &[CompParams; 2]) -> Result<(), KernelError> {
+    fn launch(&mut self, at: usize, chunk: &Chunk, win: &WindowSteps) -> Result<(), KernelError> {
         let who = "CpuTransit::launch";
         self.set(at, who)?;
+        win.check(who)?;
         let n = check_chunk(chunk, self.cap, who)?;
         let kind = self.rows;
         if self.stage.len() < n * kind.up_bytes() {
@@ -1321,7 +2071,7 @@ impl TransitExec for CpuTransit {
         self.nbr[..n * NBR].copy_from_slice(&chunk.nbr);
         bytes_of_mut(&mut self.origin)[..n * 12].copy_from_slice(bytes_of(&chunk.origin));
         self.f.role.fill(0);
-        self.f.role[..n].copy_from_slice(&chunk_roles(chunk));
+        self.f.role[..n].copy_from_slice(&chunk.roles);
         let o = offsets(kind, n);
         let threads = self.split.threads;
         // the large buffers (F, M) on the threads
@@ -1335,12 +2085,15 @@ impl TransitExec for CpuTransit {
             }
         }
         self.f.range = 0;
-        // the two sub-steps
-        for (parity, p) in [(0u8, &prm[0]), (1, &prm[1])] {
-            for (pass, arg) in WINDOW_PASSES {
-                self.pass(pass, arg, parity, n as u64, p)?;
+        // the steps
+        let passes = window_passes(chunk);
+        for (parity, p) in win.each() {
+            for &w in &passes {
+                self.pass(w, parity, &p)?;
             }
+            self.fine(&chunk.ifaces, parity, &p)?;
         }
+        self.coarse(&chunk.coarse, chunk.ifaces.len(), win.after(), &win.prm[0])?;
         // the owned patches out
         let no = chunk.n_owned;
         let o = offsets(kind, no);
@@ -1356,27 +2109,36 @@ impl TransitExec for CpuTransit {
                 dst.copy_from_slice(src);
             }
         }
-        self.done = Some((bytes, std::mem::take(&mut self.f.range)));
+        self.done = Some((bytes, chunk.ifaces.len() + chunk.coarse.len(), std::mem::take(&mut self.f.range)));
         Ok(())
     }
 
-    fn finish(&mut self, at: usize) -> Result<(&[u8], u32), KernelError> {
+    fn finish(&mut self, at: usize) -> Result<ChunkOut<'_>, KernelError> {
         let who = "CpuTransit::finish";
         self.set(at, who)?;
-        let (bytes, range) = self.done.take().ok_or_else(|| KernelError::invalid(format!("{who}: no chunk was launched")))?;
-        Ok((&self.stage[..bytes], range))
+        let (bytes, ni, range) = self.done.take().ok_or_else(|| KernelError::invalid(format!("{who}: no chunk was launched")))?;
+        Ok(ChunkOut {
+            rows: &self.stage[..bytes],
+            acc: [
+                &bytes_of(&self.acc)[..ni * ACC_BYTES[0]],
+                &bytes_of(&self.eacc)[..ni * ACC_BYTES[1]],
+            ],
+            range,
+        })
     }
 }
 
 // ==================== async load movement: begin (amr_pool.md 14.42, C-D69)
 /// Where the parts of the page-locked memory of a set of `cap` slots lie: the rows of a chunk
 /// (at 0, those of [`UP_ROWS`] on the way in and of [`DOWN_ROWS`] on the way out), its tables
-/// (neighbours, origins, roles), the counter and the range record of its passes, and zeros
-/// that clear them.
+/// (neighbours, origins, interface patches, roles), the sums of its interface patches, the
+/// counter and the range record of its passes, and zeros that clear them.
 #[derive(Clone, Copy)]
 struct HostLayout {
     nbr: usize,
     origin: usize,
+    ifaces: usize,
+    acc: [usize; 2],
     role: usize,
     counter: usize,
     range: usize,
@@ -1389,13 +2151,19 @@ impl HostLayout {
         let up8 = |x: usize| x.div_ceil(8) * 8;
         let nbr = cap * rows.down_bytes();
         let origin = nbr + cap * NBR * 8;
-        let role = origin + up8(cap * 12);
+        let ifaces = origin + up8(cap * 12);
+        let n_ifaces = iface_capacity(cap as u64) as usize;
+        let acc = ifaces + n_ifaces * std::mem::size_of::<MovedIface>();
+        let eacc = acc + n_ifaces * ACC_BYTES[0];
+        let role = eacc + n_ifaces * ACC_BYTES[1];
         let counter = role + up8(cap);
         let range = counter + 8;
         let zero = range + 8;
         HostLayout {
             nbr,
             origin,
+            ifaces,
+            acc: [acc, eacc],
             role,
             counter,
             range,
@@ -1412,10 +2180,13 @@ struct GpuSet {
     f: GpuCompStepFields,
     nbr: DeviceBuf,
     origin: DeviceBuf,
+    /// The interface patches of a chunk and their sums ([`ACC_BYTES`]).
+    ifaces: DeviceBuf,
+    acc: [DeviceBuf; 2],
     stream: *mut c_void,
     host: *mut u8,
-    /// The owned patches of a launch not finished yet.
-    pending: Option<usize>,
+    /// The owned patches and the interface patches of a launch not finished yet.
+    pending: Option<(usize, usize)>,
 }
 
 impl GpuSet {
@@ -1427,6 +2198,10 @@ impl GpuSet {
         }
         let nbr = DeviceBuf::filled(device, (cap * NBR).max(1), -1i64)?;
         let origin = DeviceBuf::filled(device, (cap * 3).max(1), 0i32)?;
+        let n_ifaces = iface_capacity(capacity) as usize;
+        let words = |bytes: usize| DeviceBuf::filled(device, (n_ifaces * bytes / 8).max(1), 0u64);
+        let ifaces = words(std::mem::size_of::<MovedIface>())?;
+        let acc = [words(ACC_BYTES[0])?, words(ACC_BYTES[1])?];
         let mut stream = std::ptr::null_mut();
         // SAFETY: valid out pointer.
         check(unsafe { cffi::lbm_pool_gpu_stream_new(device, &mut stream) })?;
@@ -1444,6 +2219,8 @@ impl GpuSet {
             f,
             nbr,
             origin,
+            ifaces,
+            acc,
             stream,
             host: host as *mut u8,
             pending: None,
@@ -1513,11 +2290,15 @@ unsafe impl Send for GpuTransit {}
 impl GpuTransit {
     /// Sets of fields: one runs a chunk while the buffer's thread empties and fills the other.
     pub const SETS: usize = 2;
+    /// Bytes of the interface patches and their sums per slot of one set
+    /// ([`iface_capacity`]: one interface patch to two slots).
+    const IFACE_BYTES: usize = (std::mem::size_of::<MovedIface>() + ACC_BYTES[0] + ACC_BYTES[1]) / 2;
+
     /// Device bytes of one slot of one set (fields and tables); with the Spalart-Allmaras
     /// model `nu~` and the wall distance too.
     pub fn set_device_bytes(rows: TransitRows) -> u64 {
         let sa = if rows.sa { CELLS * (8 + 4) } else { 0 };
-        (Q * CELLS * 8 + M_ROWS * CELLS * 8 + 3 * CELLS * 8 + CELLS * (8 + 8 + 4 + 1) + 2 + NBR * 8 + 12 + sa) as u64
+        (Q * CELLS * 8 + M_ROWS * CELLS * 8 + 3 * CELLS * 8 + CELLS * (8 + 8 + 4 + 1) + 2 + NBR * 8 + 12 + sa + Self::IFACE_BYTES) as u64
     }
 
     /// Device bytes of one slot of the buffer: every set.
@@ -1527,7 +2308,7 @@ impl GpuTransit {
 
     /// Page-locked host bytes of one slot of the buffer: the rows and tables of every set.
     pub fn host_bytes(rows: TransitRows) -> u64 {
-        Self::SETS as u64 * (rows.down_bytes() + NBR * 8 + 12 + 1) as u64
+        Self::SETS as u64 * (rows.down_bytes() + NBR * 8 + 12 + 1 + Self::IFACE_BYTES) as u64
     }
 
     /// A buffer of [`GpuTransit::SETS`] sets of `capacity` slots on `device`.
@@ -1574,33 +2355,52 @@ impl TransitExec for GpuTransit {
         self.rows
     }
 
-    fn stage(&mut self, at: usize, bytes: usize) -> Result<&mut [u8], KernelError> {
-        let rows = self.lay.nbr;
-        let set = self.set(at, true, "GpuTransit::stage")?;
-        if bytes > rows {
-            return Err(KernelError::invalid(format!("GpuTransit::stage: {bytes} bytes, {rows} page-locked for rows")));
+    fn stage(&mut self, at: usize, bytes: usize, n_acc: usize) -> Result<Staged<'_>, KernelError> {
+        let who = "GpuTransit::stage";
+        let (lay, most) = (self.lay, iface_capacity(self.cap) as usize);
+        let set = self.set(at, true, who)?;
+        if bytes > lay.nbr || n_acc > most {
+            return Err(KernelError::invalid(format!(
+                "{who}: {bytes} bytes and the sums of {n_acc} interface patches, {} and {most} page-locked",
+                lay.nbr
+            )));
         }
-        // SAFETY: the rows of the set's page-locked memory; no copy of its stream is queued.
-        Ok(unsafe { std::slice::from_raw_parts_mut(set.host, bytes) })
+        // SAFETY: the rows and the sums of the set's page-locked memory, three parts that do not
+        // overlap (`HostLayout`); no copy of its stream is queued.
+        unsafe {
+            Ok(Staged {
+                rows: std::slice::from_raw_parts_mut(set.host, bytes),
+                acc: std::array::from_fn(|k| std::slice::from_raw_parts_mut(set.host.add(lay.acc[k]), n_acc * ACC_BYTES[k])),
+            })
+        }
     }
 
-    fn launch(&mut self, at: usize, chunk: &Chunk, prm: &[CompParams; 2]) -> Result<(), KernelError> {
+    fn launch(&mut self, at: usize, chunk: &Chunk, win: &WindowSteps) -> Result<(), KernelError> {
         let who = "GpuTransit::launch";
+        win.check(who)?;
         let n = check_chunk(chunk, self.cap, who)?;
         let (lay, device, kind) = (self.lay, self.device, self.rows);
         let set = self.set(at, true, who)?;
-        // the tables into the page-locked memory (no copy of the stream is queued)
+        let (ni, nc) = (chunk.ifaces.len(), chunk.coarse.len());
+        let (iface_bytes, coarse_bytes) = (ni * std::mem::size_of::<MovedIface>(), nc * 8);
+        // the tables into the page-locked memory (no copy of the stream is queued): the slots of
+        // the coarse pass behind the interface patches of the fine one, in the room of as many
+        // more (`check_chunk`)
         {
             // SAFETY: the set's page-locked memory of `lay.bytes` bytes.
             let host = unsafe { std::slice::from_raw_parts_mut(set.host, lay.bytes) };
             host[lay.nbr..lay.nbr + n * NBR * 8].copy_from_slice(bytes_of(&chunk.nbr));
             host[lay.origin..lay.origin + n * 12].copy_from_slice(bytes_of(&chunk.origin));
-            host[lay.role..lay.role + n].copy_from_slice(&chunk_roles(chunk));
+            host[lay.role..lay.role + n].copy_from_slice(&chunk.roles);
+            let tables = &mut host[lay.ifaces..lay.ifaces + iface_bytes + coarse_bytes];
+            tables[..iface_bytes].copy_from_slice(bytes_of(&chunk.ifaces));
+            tables[iface_bytes..].copy_from_slice(bytes_of(&chunk.coarse));
         }
-        // in: tables, cleared counters, rows
+        // in: tables, cleared counters, rows, the sums the fine pass goes on from
         set.copy(set.nbr.ptr(), lay.nbr, n * NBR * 8, true)?;
         set.copy(set.origin.ptr(), lay.origin, n * 12, true)?;
         set.copy(set.f.role.ptr(), lay.role, n, true)?;
+        set.copy(set.ifaces.ptr(), lay.ifaces, iface_bytes + coarse_bytes, true)?;
         set.copy(set.f.counter.ptr(), lay.zero, 8, true)?;
         set.copy(set.f.range.ptr(), lay.zero, 4, true)?;
         let bufs = set.row_bufs(kind)?;
@@ -1608,34 +2408,78 @@ impl TransitExec for GpuTransit {
         for (k, &rb) in kind.row_bytes().iter().enumerate().take(kind.up()) {
             set.copy(bufs[k], o[k], n * rb, true)?;
         }
-        // the two sub-steps
+        if win.carries() {
+            for (k, &rb) in ACC_BYTES.iter().enumerate() {
+                set.copy(set.acc[k].ptr(), lay.acc[k], ni * rb, true)?;
+            }
+        }
+        // the steps
         let mut raw = set.f.raw();
         raw.nbr = set.nbr.ptr() as *const i64;
         raw.origin = set.origin.ptr() as *const i32;
-        for (parity, p) in [(0i32, &prm[0]), (1, &prm[1])] {
-            for (pass, arg) in WINDOW_PASSES {
+        let passes = window_passes(chunk);
+        let counter = set.f.counter.ptr() as *mut u64;
+        for (parity, p) in win.each() {
+            let parity = parity as i32;
+            for w in &passes {
                 // SAFETY: device fields of `cap` slots with their own tables on this device; the
                 // pass is queued on the set's stream after the copies in.
-                check(unsafe { cffi::lbm_pool_gpu_comp_pass_range(device, set.stream, &raw, pass, arg, parity, 0, n as u64, p, set.f.counter.ptr() as *mut u64) })?;
+                check(unsafe { cffi::lbm_pool_gpu_comp_pass_range(device, set.stream, &raw, w.pass, w.arg, parity, w.begin, w.n, &p, counter) })?;
             }
+            // SAFETY: as above, with the set's interface patches and their sums (no more than
+            // `iface_capacity(cap)`: `check_chunk`).
+            check(unsafe {
+                cffi::lbm_pool_gpu_comp_moved_fine(
+                    device,
+                    set.stream,
+                    &raw,
+                    parity,
+                    1 - parity,
+                    set.ifaces.ptr() as *const MovedIface,
+                    ni as u64,
+                    set.acc[0].ptr() as *mut f64,
+                    set.acc[1].ptr() as *mut i64,
+                    &p,
+                    counter,
+                )
+            })?;
         }
-        // out: the owned patches' rows, the counters
+        // SAFETY: as above: the slots behind the interface patches of the fine pass and the sums
+        // behind theirs.
+        check(unsafe {
+            cffi::lbm_pool_gpu_comp_moved_coarse(
+                device,
+                set.stream,
+                &raw,
+                win.after() as i32,
+                (set.ifaces.ptr() as *const u8).add(iface_bytes) as *const i64,
+                nc as u64,
+                (set.acc[0].ptr() as *mut u8).add(ni * ACC_BYTES[0]) as *mut f64,
+                (set.acc[1].ptr() as *mut u8).add(ni * ACC_BYTES[1]) as *mut i64,
+                &win.prm[0],
+                counter,
+            )
+        })?;
+        // out: the owned patches' rows, the sums, the counters
         let no = chunk.n_owned;
         let o = offsets(kind, no);
         for (k, &rb) in kind.row_bytes().iter().enumerate() {
             set.copy(bufs[k], o[k], no * rb, false)?;
         }
+        for (k, &rb) in ACC_BYTES.iter().enumerate() {
+            set.copy(set.acc[k].ptr(), lay.acc[k], (ni + nc) * rb, false)?;
+        }
         set.copy(set.f.counter.ptr(), lay.counter, 8, false)?;
         set.copy(set.f.range.ptr(), lay.range, 4, false)?;
-        set.pending = Some(no);
+        set.pending = Some((no, ni + nc));
         Ok(())
     }
 
-    fn finish(&mut self, at: usize) -> Result<(&[u8], u32), KernelError> {
+    fn finish(&mut self, at: usize) -> Result<ChunkOut<'_>, KernelError> {
         let who = "GpuTransit::finish";
         let (lay, kind) = (self.lay, self.rows);
         let set = self.set(at, false, who)?;
-        let no = set.pending.take().ok_or_else(|| KernelError::invalid(format!("{who}: set {at} runs no chunk")))?;
+        let (no, ni) = set.pending.take().ok_or_else(|| KernelError::invalid(format!("{who}: set {at} runs no chunk")))?;
         // SAFETY: the set's stream.
         check(unsafe { cffi::lbm_pool_gpu_stream_sync(set.device, set.stream) })?;
         // SAFETY: the set's page-locked memory; the copies into it are done.
@@ -1645,7 +2489,11 @@ impl TransitExec for GpuTransit {
             return Err(KernelError::invalid(format!("{who}: {} elements read or wrote outside the fields", count >> 40)));
         }
         let range = u32::from_ne_bytes(host[lay.range..lay.range + 4].try_into().expect("4 bytes"));
-        Ok((&host[..offsets(kind, no)[kind.down()]], range))
+        Ok(ChunkOut {
+            rows: &host[..offsets(kind, no)[kind.down()]],
+            acc: std::array::from_fn(|k| &host[lay.acc[k]..lay.acc[k] + ni * ACC_BYTES[k]]),
+            range,
+        })
     }
 }
 // ==================== async load movement: end
@@ -1656,8 +2504,13 @@ impl TransitExec for GpuTransit {
 pub(crate) struct WindowJob {
     /// The home's rows of [`DOWN_ROWS`].
     pub access: RowsAccess,
-    /// The parameters of the two sub-steps.
-    pub prm: [CompParams; 2],
+    /// The home's accumulators of the pair with the level above, whose fine passes the buffer
+    /// runs, and of the pair with the level below, whose coarse pass it runs
+    /// ([`CompStepExec::comp_iface_access`]); None for a plan without interface patches there.
+    pub fine: Option<RowsAccess>,
+    pub coarse: Option<RowsAccess>,
+    /// The steps of the window.
+    pub win: WindowSteps,
 }
 
 /// The rows [`UP_ROWS`] of the plan's snapshot slots into the places that keep them (the
@@ -1687,9 +2540,11 @@ pub(crate) unsafe fn commit(access: &RowsAccess, plan: &TransitPlan, threads: us
 }
 
 /// One window of the buffer's thread: every chunk loaded (its rows from the home's slots, or
-/// from the free slots that keep them where the home's passes change them), stepped twice and
+/// from the free slots that keep them where the home's passes change them), stepped and
 /// unloaded; the results go straight back into the patches' slots, or into free slots where
-/// the home or a later chunk still needs the old rows. Returns the range record of the passes.
+/// the home or a later chunk still needs the old rows. The sums of a chunk's interface patches
+/// go into the home's accumulators, whose passes leave these patches out. Returns the range
+/// record of the passes.
 ///
 /// The chunks go through the buffer's sets in turn (C-D69): chunk `i` runs in set `i % depth`,
 /// and while it runs this thread puts back the rows of the chunk before it and packs those of
@@ -1701,8 +2556,10 @@ pub(crate) unsafe fn commit(access: &RowsAccess, plan: &TransitPlan, threads: us
 ///
 /// # Safety
 /// The home's thread runs only the passes of the window meanwhile, with the plan's window
-/// roles: it does not touch the slots [`TransitPlan::away`] or a free slot, and of the others
-/// this thread reads only the kept rows. The fields of the access are alive and keep their
+/// roles: it does not touch the slots [`TransitPlan::away`] and [`TransitPlan::ghosts`], a free
+/// slot, the accumulators of the fine passes of [`TransitPlan::ifaces`] or those of the coarse
+/// passes of [`TransitPlan::coarse`], and of the other slots this thread reads only the kept
+/// rows. The fields of the access are alive and keep their
 /// size, and their free slots are those of the plan (no derive since).
 pub(crate) unsafe fn window_work(
     exec: &mut dyn TransitExec,
@@ -1719,6 +2576,16 @@ pub(crate) unsafe fn window_work(
             exec.rows(),
             job.access.kind()
         )));
+    }
+    if (!plan.ifaces.is_empty() && job.fine.is_none()) || (!plan.coarse.is_empty() && job.coarse.is_none()) {
+        return Err(KernelError::invalid(format!(
+            "{who}: no accumulators for {} and {} interface patches",
+            plan.ifaces.len(),
+            plan.coarse.len()
+        )));
+    }
+    if job.win.n != plan.steps {
+        return Err(KernelError::invalid(format!("{who}: a window of {} steps for a plan of {}", job.win.n, plan.steps)));
     }
     for c in &plan.chunks {
         if c.src.len() != c.n() || c.dst.len() != c.n_owned {
@@ -1744,15 +2611,24 @@ pub(crate) unsafe fn window_work(
         let at = i % depth;
         let no = chunk.n_owned;
         let t0 = Instant::now();
-        let (rows, r) = exec.finish(at)?;
-        range |= r;
+        let out = exec.finish(at)?;
+        range |= out.range;
         let t1 = Instant::now();
         // SAFETY: the caller's: slots that are away and that no later chunk reads, or free
         // slots.
-        unsafe { job.access.scatter_packed(kind.down(), &chunk.dst, rows, split)? };
+        unsafe { job.access.scatter_packed(kind.down(), &chunk.dst, out.rows, split)? };
+        for (k, rows) in out.acc.iter().enumerate() {
+            let (fine, coarse) = rows.split_at(chunk.ifaces.len() * ACC_BYTES[k]);
+            for (acc, at, rows) in [(&job.fine, &chunk.acc_rows, fine), (&job.coarse, &chunk.coarse_rows, coarse)] {
+                if let Some(acc) = acc.as_ref().filter(|_| !at.is_empty()) {
+                    // SAFETY: the caller's: rows of interface patches of this chunk alone.
+                    unsafe { acc.scatter(k, at, rows, split)? };
+                }
+            }
+        }
         let t2 = Instant::now();
-        times.moved += no as u64;
-        times.bytes_down += (no * kind.down_bytes()) as u64;
+        times.moved += chunk.n_moved as u64;
+        times.bytes_down += (no * kind.down_bytes() + (chunk.ifaces.len() + chunk.coarse.len()) * (ACC_BYTES[0] + ACC_BYTES[1])) as u64;
         times.compute += (t1 - t0).as_secs_f64();
         times.back += (t2 - t1).as_secs_f64();
         if let Some(next) = chunks.get(i + depth) {
@@ -1779,12 +2655,19 @@ unsafe fn start_chunk(
     let kind = exec.rows();
     let t0 = Instant::now();
     {
-        let stage = exec.stage(at, n * kind.up_bytes())?;
+        let n_acc = if job.win.carries() { chunk.ifaces.len() } else { 0 };
+        let stage = exec.stage(at, n * kind.up_bytes(), n_acc)?;
         // SAFETY: the caller's: rows of slots the home's passes skip, or kept rows.
-        unsafe { job.access.gather_packed(kind.up(), &chunk.src, stage, split)? };
+        unsafe { job.access.gather_packed(kind.up(), &chunk.src, stage.rows, split)? };
+        if let Some(acc) = job.fine.as_ref().filter(|_| n_acc > 0) {
+            for (k, rows) in stage.acc.into_iter().enumerate() {
+                // SAFETY: the caller's: the sums the window before this one gave back.
+                unsafe { acc.gather(k, &chunk.acc_rows, rows, split)? };
+            }
+        }
     }
     let t1 = Instant::now();
-    exec.launch(at, chunk, &job.prm)?;
+    exec.launch(at, chunk, &job.win)?;
     let t2 = Instant::now();
     times.loaded += n as u64;
     times.bytes_up += (n * kind.up_bytes()) as u64;

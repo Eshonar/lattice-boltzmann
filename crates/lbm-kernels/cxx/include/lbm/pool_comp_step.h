@@ -176,10 +176,13 @@ LBM_HD LBM_INLINE int comp_depth(const lbm_pool_comp_fields& f, const nbr_t* nbr
 // runs at parity 1. Its ghost cells then hold valid values only to depth 2.
 //
 // A ring slot of a window of load movement (14.40) is the same in this: it holds the state
-// before the window, valid to depth 4, and the window's second step runs at parity 1.
+// before the window, valid to depth 4, and the window's second step runs at parity 1. In a window
+// of one step at parity 1 (docs/spec/load_queue.md Q-D7) it is valid to depth 4 too, and depth 2
+// is what the real cells need; so it is for the covered patches of a transit buffer.
 LBM_HD LBM_INLINE bool comp_stale_ghost(const lbm_pool_comp_fields& f, size_t s, int parity) {
     return parity == 1 &&
-           (f.slot_role[s] == LBM_POOL_SLOT_GHOST || f.slot_role[s] == LBM_POOL_SLOT_RING);
+           (f.slot_role[s] == LBM_POOL_SLOT_GHOST || f.slot_role[s] == LBM_POOL_SLOT_RING ||
+            f.slot_role[s] == LBM_POOL_SLOT_COVERED_RING);
 }
 
 // ==================== load movement: begin (amr_pool.md 14.40)
@@ -209,6 +212,15 @@ LBM_HD LBM_INLINE bool comp_ring_energy(const lbm_pool_comp_fields& f, const com
     const int reach = comp_ring_reach(parity);
     return reach > 0 && comp_depth(f, v.nbr, s, c) <= reach;
 }
+
+// Whether r is a cell of a ring slot whose energy the pass at `parity` computes: a ghost on its
+// -side keeps the flux of the face between them (a ring patch at the edge of its level,
+// docs/spec/load_queue.md Q-D2).
+LBM_HD LBM_INLINE bool comp_ring_cell(const lbm_pool_comp_fields& f, const comp::View& v,
+                                      comp::CellRef r, int parity) {
+    return comp_slot_ok(f, r.p) && f.slot_role[r.p] == LBM_POOL_SLOT_RING &&
+           comp_ring_energy(f, v, (size_t)r.p, r.c, parity);
+}
 // ==================== load movement: end
 
 // Cell c of slot s in the collision pass of layout L (14.4, C-D1 and C-D20). Valid inputs reach
@@ -236,7 +248,7 @@ LBM_HD LBM_INLINE void comp_collide_at(const lbm_pool_comp_fields& f, const comp
 
 // Cell c of slot s in the flux pass of layout L: its +x, +y, +z faces in a real slot
 // (flux_cell), in a ghost or covered slot only the faces whose +side cell lies in a real slot
-// (14.4).
+// (14.4) or is a cell of a ring slot whose energy the step computes (comp_ring_cell).
 template <int L, class S>
 LBM_HD LBM_INLINE void comp_flux_at(const lbm_pool_comp_fields& f, const comp::View& v,
                                     const S& st, const lbm_comp_params& prm, int parity,
@@ -248,8 +260,9 @@ LBM_HD LBM_INLINE void comp_flux_at(const lbm_pool_comp_fields& f, const comp::V
     for (int axis = 0; axis < 3; ++axis) {
         if (ring) {
             if (!comp_ring_face(f, v, s, c, axis, parity)) continue;
-        } else if (!real && !comp_real(f, comp::along(v, self, axis, 1).p)) {
-            continue;
+        } else if (!real) {
+            const comp::CellRef r = comp::along(v, self, axis, 1);
+            if (!comp_real(f, r.p) && !comp_ring_cell(f, v, r, parity)) continue;
         }
         int64_t x = 0;
         bool ok;
@@ -496,16 +509,18 @@ LBM_HD LBM_INLINE CompInterface comp_interface_of(const TreeView& t,
 
 // Whether coarse cell r lies in a covered slot and is fluid.
 LBM_HD LBM_INLINE bool comp_covered_fluid(const lbm_pool_comp_fields& f, comp::CellRef r) {
-    return comp_slot_ok(f, r.p) && f.slot_role[r.p] == LBM_POOL_SLOT_COVERED &&
+    return comp_slot_ok(f, r.p) &&
+           (f.slot_role[r.p] == LBM_POOL_SLOT_COVERED ||
+            f.slot_role[r.p] == LBM_POOL_SLOT_COVERED_RING) &&
            f.flags[(size_t)r.p * PATCH_CELLS + r.c] == FLAG_FLUID;
 }
 
 // Coarse energy pass of cell c of coarse slot pc (after the coarse buffer swap, with the flux
 // buffer of that step): A_c = the sum over its faces shared with fluid covered cells of the
-// outward coarse flux, ea[0]; A_f = 0, ea[64]. The flux of the face on the -side lies at the
-// covered cell.
-LBM_HD LBM_INLINE void comp_energy_coarse(const lbm_pool_comp_fields& f, const comp::View& v,
-                                          size_t pc, uint32_t c, int64_t* ea) {
+// outward coarse flux. The flux of the face on the -side lies at the covered cell. FLUX_NONE when
+// one is missing.
+LBM_HD LBM_INLINE int64_t comp_energy_coarse_sum(const lbm_pool_comp_fields& f,
+                                                 const comp::View& v, size_t pc, uint32_t c) {
     int64_t sum = 0;
     bool ok = true;
     if (f.flags[pc * PATCH_CELLS + c] == FLAG_FLUID) {
@@ -523,7 +538,13 @@ LBM_HD LBM_INLINE void comp_energy_coarse(const lbm_pool_comp_fields& f, const c
             }
         }
     }
-    ea[0] = ok ? sum : comp::FLUX_NONE;
+    return ok ? sum : comp::FLUX_NONE;
+}
+
+// A_c into ea[0]; A_f = 0, ea[64].
+LBM_HD LBM_INLINE void comp_energy_coarse(const lbm_pool_comp_fields& f, const comp::View& v,
+                                          size_t pc, uint32_t c, int64_t* ea) {
+    ea[0] = comp_energy_coarse_sum(f, v, pc, c);
     ea[PATCH_CELLS] = 0;
 }
 
@@ -533,22 +554,21 @@ LBM_HD LBM_INLINE void comp_energy_coarse(const lbm_pool_comp_fields& f, const c
 // fine cells on the coarse cell's side are its children in ghost slot `gp` (the octant of c in
 // the interface); a fine face on the coarse cell's +side keeps its flux at the child, one on
 // its -side at the real fine cell below it.
-LBM_HD LBM_INLINE void comp_energy_fine(const lbm_pool_comp_fields& f, const comp::View& v,
-                                        size_t pc, const CompInterface& it, uint32_t c,
-                                        int64_t* ea) {
+//
+// comp_energy_fine_sum: the sum of the fine faces of cell c on its faces of `faces` (bit 2 axis
+// for the -side, 2 axis + 1 for the +side), whose children lie in ghost slot gp; false when a
+// flux is missing. It reads only the fine level.
+LBM_HD LBM_INLINE bool comp_energy_fine_sum(const lbm_pool_comp_fields& f, const comp::View& v,
+                                            nbr_t gp, uint32_t c, uint32_t faces,
+                                            int64_t& out) {
     const int cx[3] = {(int)(c & 3u), (int)((c >> 2) & 3u), (int)(c >> 4)};
-    const int oct = (cx[0] >> 1) + 2 * (cx[1] >> 1) + 4 * (cx[2] >> 1);
-    const nbr_t gp = it.kids[oct];
-    if (gp < 0 || f.flags[pc * PATCH_CELLS + c] != FLAG_FLUID) return;
-    if (ea[PATCH_CELLS] == comp::FLUX_NONE) return;
     int64_t sum = 0;
     bool ok = true;
-    const comp::CellRef self{(patch_t)pc, c};
     for (int axis = 0; axis < 3; ++axis) {
         const int b1 = axis == 0 ? 1 : 0;
         const int b2 = axis == 2 ? 1 : 2;
         for (int side = -1; side <= 1; side += 2) {
-            if (!comp_covered_fluid(f, comp::along(v, self, axis, side))) continue;
+            if (((faces >> (2 * axis + (side > 0 ? 1 : 0))) & 1u) == 0u) continue;
             for (int j = 0; j < 4; ++j) {
                 int fc[3];
                 fc[axis] = 2 * (cx[axis] & 1) + (side > 0 ? 1 : 0);
@@ -569,6 +589,28 @@ LBM_HD LBM_INLINE void comp_energy_fine(const lbm_pool_comp_fields& f, const com
             }
         }
     }
+    out = sum;
+    return ok;
+}
+
+LBM_HD LBM_INLINE void comp_energy_fine(const lbm_pool_comp_fields& f, const comp::View& v,
+                                        size_t pc, const CompInterface& it, uint32_t c,
+                                        int64_t* ea) {
+    const int oct = (int)((c & 3u) >> 1) + 2 * (int)(((c >> 2) & 3u) >> 1) + 4 * (int)(c >> 5);
+    const nbr_t gp = it.kids[oct];
+    if (gp < 0 || f.flags[pc * PATCH_CELLS + c] != FLAG_FLUID) return;
+    if (ea[PATCH_CELLS] == comp::FLUX_NONE) return;
+    const comp::CellRef self{(patch_t)pc, c};
+    uint32_t faces = 0u;
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int side = -1; side <= 1; side += 2) {
+            if (comp_covered_fluid(f, comp::along(v, self, axis, side))) {
+                faces |= 1u << (2 * axis + (side > 0 ? 1 : 0));
+            }
+        }
+    }
+    int64_t sum = 0;
+    const bool ok = comp_energy_fine_sum(f, v, gp, c, faces, sum);
     ea[PATCH_CELLS] = ok ? comp::wrap_add(ea[PATCH_CELLS], sum) : comp::FLUX_NONE;
 }
 
@@ -648,6 +690,12 @@ LBM_HD LBM_INLINE void comp_reflux_at(const lbm_pool_comp_fields& f, const nbr_t
         if (energy) comp_energy_coarse(f, v, pc, c, ea + c);
         break;
     case LBM_POOL_REFLUX_FINE:
+        // the first fine step of a coarse one starts the sums: the coarse pass may have run in a
+        // transit buffer, which brings back its own sums alone (docs/spec/load_queue.md Q-D7)
+        if (arg == 0) {
+            for (int k = 4; k < REFLUX_K; ++k) acc[(size_t)k * PATCH_CELLS + c] = 0.0;
+            if (energy) ea[PATCH_CELLS + c] = 0;
+        }
         reflux_fine_cell(rv, st, arg, 0, c);
         if (energy) comp_energy_fine(f, v, pc, it, c, ea + c);
         break;
@@ -656,6 +704,78 @@ LBM_HD LBM_INLINE void comp_reflux_at(const lbm_pool_comp_fields& f, const nbr_t
         break;
     }
 }
+
+// ==================== edge patches in a transit buffer: begin (docs/spec/load_queue.md Q-D2)
+// Whether the ghost patches of `it` are slots of the fields or -1.
+LBM_HD LBM_INLINE bool comp_moved_ok(const lbm_pool_comp_fields& f,
+                                     const lbm_pool_moved_iface& it) {
+    bool ok = true;
+    for (int o = 0; o < CHILDREN; ++o) ok = ok && (it.kids[o] == -1 || comp_slot_ok(f, it.kids[o]));
+    return ok;
+}
+
+// The fine refluxing pass of coarse cell c of interface patch `it` in fields that hold the fine
+// level only (a transit buffer): what comp_reflux_at adds to the accumulators of the cell at
+// home in LBM_POOL_REFLUX_FINE after fine step `sub`, into acc[0..3] and ea[0]. The step `sub`
+// 0 starts them at zero, as the coarse pass does at home, so that after `sub` 1 they are the
+// values the home's own two passes leave. The patches that hold the real cells of the crossings
+// must be LBM_POOL_SLOT_REAL.
+template <class S>
+LBM_HD LBM_INLINE void comp_moved_fine_at(const lbm_pool_comp_fields& f, const nbr_t* nbr,
+                                          const S& st, int sub, int fine_parity, bool energy,
+                                          const lbm_pool_moved_iface& it, double* acc,
+                                          int64_t* ea, uint32_t c) {
+    const int oct = (int)((c & 3u) >> 1) + 2 * (int)(((c >> 2) & 3u) >> 1) + 4 * (int)(c >> 5);
+    const nbr_t gp = it.kids[oct];
+    double sum[4] = {0.0, 0.0, 0.0, 0.0};
+    if (gp >= 0 && ((it.near_covered >> c) & 1u) != 0u) {
+        RefluxView rv{};
+        rv.fine_f = comp_buf(f, fine_parity);
+        rv.fine_flags = f.flags;
+        rv.fine_nbr = nbr;
+        rv.slot_role = f.slot_role;
+        rv.fine_aa_even = comp_aa(f) && fine_parity == 1 ? 1 : 0;
+        reflux_fine_sum(rv, st, sub, (patch_t)gp, c, sum);
+    }
+    double* a = acc + c;
+    for (int k = 0; k < 4; ++k) {
+        const size_t at = (size_t)k * PATCH_CELLS;
+        a[at] = (sub == 0 ? 0.0 : a[at]) + sum[k];
+    }
+    if (!energy) {
+        if (sub == 0) ea[c] = 0;
+        return;
+    }
+    const int64_t was = sub == 0 ? 0 : ea[c];
+    int64_t x = 0;
+    bool ok = was != comp::FLUX_NONE;
+    if (gp >= 0 && ok) {
+        uint32_t faces = 0u;
+        for (int k = 0; k < 6; ++k) faces |= (uint32_t)((it.face_covered[k] >> c) & 1u) << k;
+        ok = comp_energy_fine_sum(f, comp_view(f, nbr, 0), gp, c, faces, x);
+    }
+    ea[c] = ok ? comp::wrap_add(was, x) : comp::FLUX_NONE;
+}
+
+// The coarse refluxing pass of cell c of interface patch pc in fields that hold the coarse level
+// only (a transit buffer, Q-D7): what comp_reflux_at leaves in acc[0..3] and ea[0] of the cell at
+// home in LBM_POOL_REFLUX_COARSE, after the step of that level that ended at `coarse_parity`.
+template <class S>
+LBM_HD LBM_INLINE void comp_moved_coarse_at(const lbm_pool_comp_fields& f, const nbr_t* nbr,
+                                            const S& st, int coarse_parity, bool energy,
+                                            size_t pc, double* acc, int64_t* ea, uint32_t c) {
+    RefluxView rv{};
+    rv.coarse_f = comp_buf(f, coarse_parity);
+    rv.coarse_flags = f.flags;
+    rv.coarse_nbr = nbr;
+    rv.slot_role = f.slot_role;
+    rv.coarse_aa_even = comp_aa(f) && coarse_parity == 1 ? 1 : 0;
+    double sum[4];
+    reflux_coarse_sum(rv, st, pc, c, sum);
+    for (int k = 0; k < 4; ++k) acc[(size_t)k * PATCH_CELLS + c] = sum[k];
+    ea[c] = energy ? comp_energy_coarse_sum(f, comp_view(f, nbr, 0), pc, c) : 0;
+}
+// ==================== edge patches in a transit buffer: end
 
 // ------------------------------------------------------------------ regrid (14.12)
 

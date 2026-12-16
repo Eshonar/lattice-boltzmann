@@ -58,10 +58,14 @@ constexpr int REFLUX_GHOST = 2;
 
 // Entries of RefluxView::slot_role: REFLUX_REAL, REFLUX_GHOST, this, or REFLUX_OTHER.
 constexpr uint8_t REFLUX_SLOT_COVERED = 3;
+// A covered patch in a transit buffer (LBM_POOL_SLOT_COVERED_RING, docs/spec/load_queue.md Q-D8).
+constexpr uint8_t REFLUX_SLOT_COVERED_RING = 6;
 
 // Whether coarse patch p (>= 0) is a covered patch.
 LBM_HD LBM_INLINE bool reflux_covered(const RefluxView& v, patch_t p) {
-    if (v.slot_role) return v.slot_role[p] == REFLUX_SLOT_COVERED;
+    if (v.slot_role) {
+        return v.slot_role[p] == REFLUX_SLOT_COVERED || v.slot_role[p] == REFLUX_SLOT_COVERED_RING;
+    }
     return (uint64_t)p >= v.covered_begin && (uint64_t)p < v.covered_end;
 }
 
@@ -110,14 +114,12 @@ LBM_HD LBM_INLINE size_t reflux_link_at(const RefluxView& v, int q, const Reflux
                           : ((size_t)b.patch * Q + (size_t)q) * PATCH_CELLS + b.cell;
 }
 
-// Coarse pass, after the coarse step's buffer swap and before the covered cells are rebuilt:
-// what cell c of interface patch i received from fluid covered cells (F[C][q] from C - c_q)
-// less what it sent to them (F[C + c_q][q]), mass and momentum, into acc[0..3]. Clears
-// acc[4..7] for the fine passes of the step.
+// What cell c of coarse patch pc received from fluid covered cells (F[C][q] from C - c_q) less
+// what it sent to them (F[C + c_q][q]) in the coarse step just done: mass and momentum
+// sum[0..3]. It reads only the coarse level (`coarse_*`, `slot_role`).
 template <class S>
-LBM_HD LBM_INLINE void reflux_coarse_cell(const RefluxView& v, const S& st, uint64_t i,
-                                          uint32_t c) {
-    const size_t pc = (size_t)v.patches[i];
+LBM_HD LBM_INLINE void reflux_coarse_sum(const RefluxView& v, const S& st, size_t pc, uint32_t c,
+                                         double sum[4]) {
     double m = 0.0, jx = 0.0, jy = 0.0, jz = 0.0;
     if (v.coarse_flags[pc * PATCH_CELLS + c] == FLAG_FLUID) {
         const nbr_t* nb = v.coarse_nbr + pc * NBR;
@@ -155,11 +157,22 @@ LBM_HD LBM_INLINE void reflux_coarse_cell(const RefluxView& v, const S& st, uint
             }
         }
     }
+    sum[0] = m;
+    sum[1] = jx;
+    sum[2] = jy;
+    sum[3] = jz;
+}
+
+// Coarse pass, after the coarse step's buffer swap and before the covered cells are rebuilt:
+// reflux_coarse_sum of cell c of interface patch i into acc[0..3]. Clears acc[4..7] for the fine
+// passes of the step.
+template <class S>
+LBM_HD LBM_INLINE void reflux_coarse_cell(const RefluxView& v, const S& st, uint64_t i,
+                                          uint32_t c) {
+    double sum[4];
+    reflux_coarse_sum(v, st, (size_t)v.patches[i], c, sum);
     double* a = v.acc + (size_t)i * REFLUX_K * PATCH_CELLS + c;
-    a[0 * PATCH_CELLS] = m;
-    a[1 * PATCH_CELLS] = jx;
-    a[2 * PATCH_CELLS] = jy;
-    a[3 * PATCH_CELLS] = jz;
+    for (int k = 0; k < 4; ++k) a[(size_t)k * PATCH_CELLS] = sum[k];
     for (int k = 4; k < REFLUX_K; ++k) a[(size_t)k * PATCH_CELLS] = 0.0;
 }
 
@@ -201,13 +214,14 @@ LBM_HD LBM_INLINE bool reflux_near_covered(const RefluxView& v, size_t pc, uint3
 // steps, a first-order error; charging half of each link in either step leaves the change
 // along c_q, a first-order error for a population that streams. Where the cell before (after)
 // the real cell is not a fluid cell of the level, in (out) is the crossing itself.
+//
+// reflux_fine_sum: those crossings of coarse cell c, whose children lie in ghost patch gp, as
+// mass and momentum sum[0..3]. It reads only the fine level (`fine_*`, `slot_role`), so that a
+// buffer without the coarse level counts them too (docs/spec/load_queue.md Q-D2).
 template <class S>
-LBM_HD LBM_INLINE void reflux_fine_cell(const RefluxView& v, const S& st, int sub, uint64_t i,
-                                        uint32_t c) {
+LBM_HD LBM_INLINE void reflux_fine_sum(const RefluxView& v, const S& st, int sub, patch_t gp,
+                                       uint32_t c, double* sum) {
     const int cx = (int)(c & 3u), cy = (int)((c >> 2) & 3u), cz = (int)(c >> 4);
-    const int oct = (cx >> 1) + 2 * (cy >> 1) + 4 * (cz >> 1);
-    const patch_t gp = v.children[(size_t)i * 8 + (size_t)oct];
-    if (gp < 0 || !reflux_near_covered(v, (size_t)v.patches[i], c)) return;
     double m = 0.0, jx = 0.0, jy = 0.0, jz = 0.0;
     for (int k = 0; k < 8; ++k) {
         const int fx = 2 * (cx & 1) + (k & 1);
@@ -267,11 +281,26 @@ LBM_HD LBM_INLINE void reflux_fine_cell(const RefluxView& v, const S& st, int su
             }
         }
     }
+    sum[0] = m;
+    sum[1] = jx;
+    sum[2] = jy;
+    sum[3] = jz;
+}
+
+// The fine pass of coarse cell c of interface patch i: reflux_fine_sum added to acc[4..7].
+template <class S>
+LBM_HD LBM_INLINE void reflux_fine_cell(const RefluxView& v, const S& st, int sub, uint64_t i,
+                                        uint32_t c) {
+    const int cx = (int)(c & 3u), cy = (int)((c >> 2) & 3u), cz = (int)(c >> 4);
+    const int oct = (cx >> 1) + 2 * (cy >> 1) + 4 * (cz >> 1);
+    const patch_t gp = v.children[(size_t)i * 8 + (size_t)oct];
+    if (gp < 0 || !reflux_near_covered(v, (size_t)v.patches[i], c)) return;
+    double sum[4];
+    reflux_fine_sum(v, st, sub, gp, c, sum);
     double* acc = v.acc + (size_t)i * REFLUX_K * PATCH_CELLS + c;
-    acc[4 * PATCH_CELLS] = acc[4 * PATCH_CELLS] + m;
-    acc[5 * PATCH_CELLS] = acc[5 * PATCH_CELLS] + jx;
-    acc[6 * PATCH_CELLS] = acc[6 * PATCH_CELLS] + jy;
-    acc[7 * PATCH_CELLS] = acc[7 * PATCH_CELLS] + jz;
+    for (int k = 0; k < 4; ++k) {
+        acc[(size_t)(4 + k) * PATCH_CELLS] = acc[(size_t)(4 + k) * PATCH_CELLS] + sum[k];
+    }
 }
 
 // The correction of coarse cell c of interface patch i at the end of the coarse step, after

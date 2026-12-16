@@ -1798,6 +1798,8 @@ pub struct DeviceConfig {
     /// How the patches of the levels above 0 are placed on the devices of a compressible run
     /// on the AMR pool (`docs/spec/amr_pool.md` 14.48, C-D77).
     pub fine_levels: FineLevels,
+    /// `[devices.benchmark]`.
+    pub benchmark: BenchmarkConfig,
     /// `[devices.balance]`.
     pub balance: BalanceConfig,
 }
@@ -1809,6 +1811,7 @@ impl Default for DeviceConfig {
             cpu_nodes: Vec::new(),
             gpus: vec![0],
             fine_levels: FineLevels::Speed,
+            benchmark: BenchmarkConfig::default(),
             balance: BalanceConfig::default(),
         }
     }
@@ -1847,6 +1850,51 @@ pub enum FineLevels {
     /// A patch and the patch that covers it may lie on different devices.
     Levels,
 }
+
+// ==================== start benchmark: begin (docs/spec/load_queue.md, Q-D10)
+/// `[devices.benchmark]`: how fast the devices of a compressible run on the AMR pool compute
+/// and how fast rows go between them (`docs/spec/load_queue.md`, Q-D10). The patches are
+/// shared by these values from the start to the end of the run; no time of a step changes
+/// them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BenchmarkConfig {
+    /// Measure the values when the program starts (some seconds), before the first step. When
+    /// false, those below are used as they are; the log of a run that measured them gives
+    /// them in the form to copy here.
+    pub enabled: bool,
+    /// Million cell updates per second of every device: the GPUs of `devices.gpus` in their
+    /// order, then the CPU (one value per node with `devices.cpu_nodes`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub speeds: Vec<f64>,
+    /// GB/s of rows from host memory into the transit buffer of a GPU (packed on the host and
+    /// sent) in the windows of the finest level, two steps long.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_buffer: Option<f64>,
+    /// GB/s of rows from that buffer back into host memory in these windows: the passes waited
+    /// for, the rows sent and put into their places.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_buffer: Option<f64>,
+    /// The same in the windows of the other levels, one step long. Left out: the values above.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_buffer_one_step: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_buffer_one_step: Option<f64>,
+}
+
+impl Default for BenchmarkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            speeds: Vec::new(),
+            to_buffer: None,
+            from_buffer: None,
+            to_buffer_one_step: None,
+            from_buffer_one_step: None,
+        }
+    }
+}
+// ==================== start benchmark: end
 
 /// `[devices.balance]`: moving patches between the CPU and the GPUs from measured step
 /// times. Every key may change while a run is in progress.

@@ -231,6 +231,8 @@ fn defaults_fill_everything_that_is_not_given() {
     assert!(config.devices.resolved_cpu_threads() >= 1);
     assert!(config.devices.cpu_nodes.is_empty());
     assert_eq!(config.devices.gpus, vec![0]);
+    assert!(config.devices.benchmark.enabled);
+    assert!(config.devices.benchmark.speeds.is_empty());
     let balance = &config.devices.balance;
     assert!(balance.enabled);
     assert_eq!(balance.window, 20);
@@ -373,6 +375,7 @@ fn every_invalid_value_is_reported_at_once() {
            [storage]\nformat = \"fx64\"\n\
            [checkpoint]\nkeep = 0\n\
            [devices]\ngpus = []\n\
+           [devices.benchmark]\nenabled = false\nto_buffer = 0.0\nfrom_buffer_one_step = -1.0\n\
            [devices.balance]\nwindow = 0\ntolerance = -0.1\n\
            [[output.slice]]\nname = \"bad name\"\nplane = \"z\"\nposition = 7.0\nfield = \"velocity\"\n";
     let error = Config::from_toml_str(&text).unwrap_err();
@@ -389,6 +392,9 @@ fn every_invalid_value_is_reported_at_once() {
         "storage.frac_bits",
         "checkpoint.keep",
         "devices.gpus",
+        "devices.benchmark.speeds",
+        "devices.benchmark.to_buffer",
+        "devices.benchmark.from_buffer_one_step",
         "devices.balance.window",
         "devices.balance.tolerance",
         "output.slice[0].name",

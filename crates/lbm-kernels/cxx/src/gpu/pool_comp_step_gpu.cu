@@ -97,10 +97,15 @@ __global__ void restrict_kernel(lbm_pool_comp_fields f, S st, lbm_comp_params fi
 template <class S>
 __global__ void reflux_kernel(lbm_pool_tree_view t, lbm_pool_comp_fields f, S st, int pass,
                               int arg, int cpar, int fpar, bool energy, const uint64_t* nodes,
-                              uint64_t begin, uint64_t n, double* acc, int64_t* eacc,
-                              uint32_t n_child, uint64_t* counter) {
+                              const uint64_t* at, uint64_t begin, uint64_t n, uint64_t n_at,
+                              double* acc, int64_t* eacc, uint32_t n_child, uint64_t* counter) {
     const unsigned c = threadIdx.x;
-    for (uint64_t e = blockIdx.x; e < n; e += gridDim.x) {
+    for (uint64_t k = blockIdx.x; k < n_at; k += gridDim.x) {
+        const uint64_t e = at ? at[k] : k;
+        if (e >= n) {
+            if (c == 0) add(counter, kBad);
+            continue;
+        }
         const lbm::pool::CompInterface it = lbm::pool::comp_interface_of(t, f, nodes[begin + e]);
         if (!it.valid) {
             if (c == 0) add(counter, kBad);
@@ -110,6 +115,38 @@ __global__ void reflux_kernel(lbm_pool_tree_view t, lbm_pool_comp_fields f, S st
         int64_t* ea = eacc + e * (uint64_t)LBM_POOL_COMP_EACC * lbm::PATCH_CELLS;
         lbm::pool::comp_reflux_at(f, f.nbr, st, pass, arg, cpar, fpar, energy, it, a, ea, n_child,
                                   c);
+    }
+}
+
+template <class S>
+__global__ void moved_fine_kernel(lbm_pool_comp_fields f, S st, int sub, int fpar, bool energy,
+                                  const lbm_pool_moved_iface* ifaces, uint64_t n, double* acc,
+                                  int64_t* eacc, uint64_t* counter) {
+    const unsigned c = threadIdx.x;
+    for (uint64_t e = blockIdx.x; e < n; e += gridDim.x) {
+        if (!lbm::pool::comp_moved_ok(f, ifaces[e])) {
+            if (c == 0) add(counter, kBad);
+            continue;
+        }
+        double* a = acc + e * 4u * (uint64_t)lbm::PATCH_CELLS;
+        int64_t* ea = eacc + e * (uint64_t)lbm::PATCH_CELLS;
+        lbm::pool::comp_moved_fine_at(f, f.nbr, st, sub, fpar, energy, ifaces[e], a, ea, c);
+    }
+}
+
+template <class S>
+__global__ void moved_coarse_kernel(lbm_pool_comp_fields f, S st, int cpar, bool energy,
+                                    const int64_t* slots, uint64_t n, double* acc, int64_t* eacc,
+                                    uint64_t* counter) {
+    const unsigned c = threadIdx.x;
+    for (uint64_t e = blockIdx.x; e < n; e += gridDim.x) {
+        if (!lbm::pool::comp_slot_ok(f, slots[e])) {
+            if (c == 0) add(counter, kBad);
+            continue;
+        }
+        double* a = acc + e * 4u * (uint64_t)lbm::PATCH_CELLS;
+        int64_t* ea = eacc + e * (uint64_t)lbm::PATCH_CELLS;
+        lbm::pool::comp_moved_coarse_at(f, f.nbr, st, cpar, energy, (size_t)slots[e], a, ea, c);
     }
 }
 
@@ -405,6 +442,83 @@ extern "C" int32_t lbm_pool_gpu_comp_pass_range(int32_t device, void* stream,
     return launched(who);
 }
 
+extern "C" int32_t lbm_pool_gpu_comp_moved_fine(int32_t device, void* stream,
+                                                const lbm_pool_comp_fields* f, int32_t sub,
+                                                int32_t fine_parity,
+                                                const lbm_pool_moved_iface* ifaces, uint64_t n,
+                                                double* acc, int64_t* eacc,
+                                                const lbm_comp_params* params,
+                                                uint64_t* counter) {
+    const char* who = "lbm_pool_gpu_comp_moved_fine";
+    if (!f || !counter || !stream) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: null argument", who);
+    }
+    if (!f->f[0] || !f->flux || !f->flags || !f->nbr || !f->slot_role) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: a field buffer is null", who);
+    }
+    if (int rc = check_parity(fine_parity, who)) return rc;
+    if (sub != 0 && sub != 1) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: sub step %d", who, sub);
+    }
+    if (int rc = check_comp(params, who)) return rc;
+    if (n == 0) return LBM_OK;
+    if (!ifaces || !acc || !eacc) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: a list or accumulator is null", who);
+    }
+    LBM_CUDA_CHECK(cudaSetDevice(device));
+    const bool energy = lbm::comp::dual(*params);
+    cudaStream_t s = (cudaStream_t)stream;
+    if (params->storage == LBM_STORAGE_INT64) {
+        moved_fine_kernel<<<blocks_for(n), lbm::PATCH_CELLS, 0, s>>>(
+            *f, lbm::pool::CompIntSlots{}, sub, fine_parity, energy, ifaces, n, acc, eacc,
+            counter);
+    } else if (params->storage == LBM_STORAGE_FX64) {
+        moved_fine_kernel<<<blocks_for(n), lbm::PATCH_CELLS, 0, s>>>(
+            *f, lbm::StorageFx64(params->frac), sub, fine_parity, energy, ifaces, n, acc, eacc,
+            counter);
+    } else {
+        moved_fine_kernel<<<blocks_for(n), lbm::PATCH_CELLS, 0, s>>>(
+            *f, lbm::StorageFp64{}, sub, fine_parity, energy, ifaces, n, acc, eacc, counter);
+    }
+    return launched(who);
+}
+
+extern "C" int32_t lbm_pool_gpu_comp_moved_coarse(int32_t device, void* stream,
+                                                  const lbm_pool_comp_fields* f,
+                                                  int32_t coarse_parity, const int64_t* slots,
+                                                  uint64_t n, double* acc, int64_t* eacc,
+                                                  const lbm_comp_params* params,
+                                                  uint64_t* counter) {
+    const char* who = "lbm_pool_gpu_comp_moved_coarse";
+    if (!f || !counter || !stream) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: null argument", who);
+    }
+    if (!f->f[0] || !f->flux || !f->flags || !f->nbr || !f->slot_role) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: a field buffer is null", who);
+    }
+    if (int rc = check_parity(coarse_parity, who)) return rc;
+    if (int rc = check_comp(params, who)) return rc;
+    if (n == 0) return LBM_OK;
+    if (!slots || !acc || !eacc) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: a list or accumulator is null", who);
+    }
+    LBM_CUDA_CHECK(cudaSetDevice(device));
+    const bool energy = lbm::comp::dual(*params);
+    cudaStream_t s = (cudaStream_t)stream;
+    if (params->storage == LBM_STORAGE_INT64) {
+        moved_coarse_kernel<<<blocks_for(n), lbm::PATCH_CELLS, 0, s>>>(
+            *f, lbm::pool::CompIntSlots{}, coarse_parity, energy, slots, n, acc, eacc, counter);
+    } else if (params->storage == LBM_STORAGE_FX64) {
+        moved_coarse_kernel<<<blocks_for(n), lbm::PATCH_CELLS, 0, s>>>(
+            *f, lbm::StorageFx64(params->frac), coarse_parity, energy, slots, n, acc, eacc,
+            counter);
+    } else {
+        moved_coarse_kernel<<<blocks_for(n), lbm::PATCH_CELLS, 0, s>>>(
+            *f, lbm::StorageFp64{}, coarse_parity, energy, slots, n, acc, eacc, counter);
+    }
+    return launched(who);
+}
+
 extern "C" int32_t lbm_pool_tree_gpu_comp_prolong(lbm_pool_tree_gpu* t,
                                                   const lbm_pool_comp_fields* f,
                                                   int32_t fine_parity, uint64_t begin, uint64_t n,
@@ -500,7 +614,8 @@ extern "C" int32_t lbm_pool_tree_gpu_comp_reflux(lbm_pool_tree_gpu* t,
                                                  const lbm_pool_comp_fields* f, int32_t pass,
                                                  int32_t arg, int32_t coarse_parity,
                                                  int32_t fine_parity, uint64_t begin, uint64_t n,
-                                                 double* acc, int64_t* eacc,
+                                                 const uint64_t* at, uint64_t n_at, double* acc,
+                                                 int64_t* eacc,
                                                  const lbm_comp_params* params, uint32_t n_child,
                                                  uint64_t* counter) {
     const char* who = "lbm_pool_tree_gpu_comp_reflux";
@@ -520,22 +635,23 @@ extern "C" int32_t lbm_pool_tree_gpu_comp_reflux(lbm_pool_tree_gpu* t,
     if (int rc = check_comp(params, who)) return rc;
     if (int rc = check_origin(&g, params, who)) return rc;
     if (n_child == 0) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: n_child 0", who);
-    if (n == 0) return LBM_OK;
+    if (!at) n_at = n;
+    if (n == 0 || n_at == 0) return LBM_OK;
     if (!acc || !eacc) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: accumulators are null", who);
     const bool energy = lbm::comp::dual(*params);
     const uint64_t* nodes = p.lists[LBM_POOL_LIST_REFLUX];
     if (params->storage == LBM_STORAGE_INT64) {
-        reflux_kernel<<<blocks_for(n), lbm::PATCH_CELLS, 0, p.stream>>>(
+        reflux_kernel<<<blocks_for(n_at), lbm::PATCH_CELLS, 0, p.stream>>>(
             p.v, g, lbm::pool::CompIntSlots{}, pass, arg, coarse_parity, fine_parity, energy,
-            nodes, begin, n, acc, eacc, n_child, counter);
+            nodes, at, begin, n, n_at, acc, eacc, n_child, counter);
     } else if (params->storage == LBM_STORAGE_FX64) {
-        reflux_kernel<<<blocks_for(n), lbm::PATCH_CELLS, 0, p.stream>>>(
+        reflux_kernel<<<blocks_for(n_at), lbm::PATCH_CELLS, 0, p.stream>>>(
             p.v, g, lbm::StorageFx64(params->frac), pass, arg, coarse_parity, fine_parity, energy,
-            nodes, begin, n, acc, eacc, n_child, counter);
+            nodes, at, begin, n, n_at, acc, eacc, n_child, counter);
     } else {
-        reflux_kernel<<<blocks_for(n), lbm::PATCH_CELLS, 0, p.stream>>>(
-            p.v, g, lbm::StorageFp64{}, pass, arg, coarse_parity, fine_parity, energy, nodes,
-            begin, n, acc, eacc, n_child, counter);
+        reflux_kernel<<<blocks_for(n_at), lbm::PATCH_CELLS, 0, p.stream>>>(
+            p.v, g, lbm::StorageFp64{}, pass, arg, coarse_parity, fine_parity, energy, nodes, at,
+            begin, n, n_at, acc, eacc, n_child, counter);
     }
     return launched(who);
 }

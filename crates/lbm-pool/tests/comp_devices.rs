@@ -8,11 +8,13 @@
 //! compared where each owned cell's next step reads it. On the integer path (14.18, C5e) the
 //! same, and the range records of the devices OR to that of one device: 0, although the copies
 //! no exchange wrote hold poison (14.19, C-D20). With load movement (14.40, T1 to T3) the same:
-//! patches of the finest level computed in a transit buffer hold the bits of one device.
+//! patches of the finest level computed in a transit buffer hold the bits of one device, and those
+//! of every level (T7, `docs/spec/load_queue.md` Q-D7).
 
 use std::collections::{HashMap, HashSet};
 
 use lbm_kernels::comp::{self, CompCellState, CompParams, ENERGY_NONE, level};
+use lbm_kernels::pool_step_ffi::{LBM_POOL_SLOT_COVERED_RING, LBM_POOL_SLOT_GHOST, LBM_POOL_SLOT_REAL, LBM_POOL_SLOT_RING};
 use lbm_kernels::{Storage, cell};
 use lbm_mesh::{AdaptOptions, Domain, PatchKey, Topology, adapt};
 use lbm_pool::comp_devices::{self, CompDevice, CompLinks, CompStepDevice, Lane, NoHook};
@@ -20,7 +22,7 @@ use lbm_pool::comp_step::{CompMultiStep, CompRows, CompStepFields, GpuCompStepFi
 use lbm_pool::data_move::{MoveExec, Moved};
 use lbm_pool::multi::{self, Cuts, NEED_OWN, Placement};
 use lbm_pool::step::{Exchange, Reflux, StepOp};
-use lbm_pool::transit::{CpuTransit, GpuTransit, SIDE, SideRows, TransitExec, TransitRows};
+use lbm_pool::transit::{CpuTransit, GpuTransit, SIDE, SideRows, TransitExec, TransitPlan, TransitRows};
 use lbm_pool::tree::{
     self, DecideOptions, Derived, Forest, Pool, Snapshot, TreeBox, TreeExec, decide, derive, finish, load, restructure,
     snapshot,
@@ -1201,6 +1203,7 @@ fn make_lane_rows(home: usize, buffer: Buffer, capacity: u64, rows: TransitRows)
 /// What the plans of the lanes hold together.
 #[derive(Clone, Copy, Debug, Default)]
 struct Planned {
+    candidates: u64,
     eligible: u64,
     moved: u64,
     loaded: u64,
@@ -1216,10 +1219,22 @@ struct Planned {
     side: u64,
     short: u64,
     mixed: u64,
+    /// Moved patches next to a ghost, patches computed twice, the interface patches whose
+    /// refluxing passes the buffers run, and the ghosts the home leaves out (load_queue.md
+    /// Q-D2).
+    edge: u64,
+    twice: u64,
+    ifaces: u64,
+    idle: u64,
+    /// Windows of one step (Q-D7): the ghosts and covered patches whose rows come back, the
+    /// interface patches whose coarse refluxing pass the buffers run.
+    back: u64,
+    coarse: u64,
 }
 
 impl Planned {
     fn add(&mut self, o: &Planned) {
+        self.candidates += o.candidates;
         self.eligible += o.eligible;
         self.moved += o.moved;
         self.loaded += o.loaded;
@@ -1230,6 +1245,12 @@ impl Planned {
         self.side += o.side;
         self.short += o.short;
         self.mixed += o.mixed;
+        self.edge += o.edge;
+        self.twice += o.twice;
+        self.ifaces += o.ifaces;
+        self.idle += o.idle;
+        self.back += o.back;
+        self.coarse += o.coarse;
     }
 }
 
@@ -1245,19 +1266,99 @@ fn plan_lanes_side(run: &mut Run, lanes: &mut [Lane], max_moved: u64, side_bytes
     let mut sum = Planned::default();
     for lane in lanes.iter_mut() {
         comp_devices::plan_lane(&mut dyns(&mut run.devs), &run.links, lane, max_moved, side_bytes).unwrap();
-        let cap = lane.exec.capacity();
-        let held_bytes = lane.side_bytes();
         let p = lane.plan();
+        assert_eq!(lane.side_bytes(), p.side_bytes(), "{what}: the lane's memory for its side rows");
+        sum.add(&check_plan(p, lane.exec.capacity(), max_moved, side_bytes, what));
+        run.stale_flux[lane.home].extend(p.ring.iter().chain(&p.away).map(|&s| s as usize));
+    }
+    sum
+}
+
+/// Plans every lane for the windows of every level (at most `max_moved[l]` patches of level `l`)
+/// and checks the plans; their counts by level.
+fn plan_levels(run: &mut Run, lanes: &mut [Lane], max_moved: &[u64], side_bytes: u64, what: &str) -> Vec<Planned> {
+    run.stale_flux = vec![HashSet::new(); run.devs.len()];
+    let nl = run.reference.ms.derived().n_levels();
+    let mut sums = vec![Planned::default(); nl];
+    for lane in lanes.iter_mut() {
+        comp_devices::plan_lane_levels(&mut dyns(&mut run.devs), &run.links, lane, &max_moved[..nl], side_bytes).unwrap();
+        assert_eq!(lane.plans().len(), nl, "{what}: plans");
+        // one memory for the side rows of every plan
+        let most = lane.plans().iter().map(|p| p.side_bytes()).max().unwrap();
+        assert!(lane.side_bytes() >= most && lane.side_bytes() <= side_bytes, "{what}: {} bytes of side rows for {most}", lane.side_bytes());
+        for (l, p) in lane.plans().iter().enumerate() {
+            if max_moved[l] == 0 {
+                assert!(p.is_empty(), "{what}: level {l} moves");
+                continue;
+            }
+            assert_eq!((p.level, p.steps), (l, if l + 1 == nl && l > 0 { 2 } else { 1 }), "{what}: windows");
+            sums[l].add(&check_plan(p, lane.exec.capacity(), max_moved[l], side_bytes, &format!("{what}, level {l}")));
+            run.stale_flux[lane.home].extend(p.ring.iter().chain(&p.away).map(|&s| s as usize));
+        }
+    }
+    sums
+}
+
+/// Checks a plan against its buffer of `cap` slots.
+fn check_plan(p: &TransitPlan, cap: u64, max_moved: u64, side_bytes: u64, what: &str) -> Planned {
+    {
         let mut owned = HashSet::new();
+        let mut coarse = Vec::new();
+        let mut sums = Vec::new();
+        let mut edge = 0;
         for (c, ch) in p.chunks.iter().enumerate() {
             assert!(ch.n() as u64 <= cap, "{what}: chunk {c} of {} patches in a buffer of {cap}", ch.n());
             assert!(ch.n_direct <= ch.n_owned && ch.n_owned <= ch.n() && ch.n_owned > 0, "{what}: chunk {c}");
             for &s in &ch.slots[..ch.n_owned] {
                 assert!(owned.insert(s), "{what}: slot {s} moves twice");
             }
-            // every owned patch has its 26 neighbours in the buffer
-            assert!(ch.nbr[..ch.n_owned * Q].iter().all(|&x| x >= 0 && (x as usize) < ch.n()), "{what}: chunk {c}: an owned patch without a neighbour");
+            assert!(ch.n_owned <= ch.n_calc && ch.n_calc <= ch.n_real && ch.n_real <= ch.n(), "{what}: chunk {c}");
+            assert_eq!(ch.roles.len(), ch.n(), "{what}: chunk {c}: roles");
+            let real = |r: u8| r == LBM_POOL_SLOT_REAL || r == LBM_POOL_SLOT_RING;
+            for (i, &r) in ch.roles.iter().enumerate() {
+                let row = &ch.nbr[i * Q..(i + 1) * Q];
+                assert!(row.iter().all(|&x| x < ch.n() as i64), "{what}: chunk {c}: a neighbour outside the buffer");
+                assert!([LBM_POOL_SLOT_REAL, LBM_POOL_SLOT_RING, LBM_POOL_SLOT_GHOST, LBM_POOL_SLOT_COVERED_RING].contains(&r), "{what}: chunk {c}: role {r}");
+                if r == LBM_POOL_SLOT_REAL {
+                    // every computed patch has its 26 neighbours in the buffer
+                    assert!(i < ch.n_calc && row.iter().all(|&x| x >= 0), "{what}: chunk {c}: a computed patch without a neighbour");
+                    edge += (i < ch.n_owned && row.iter().any(|&x| !real(ch.roles[x as usize]))) as u64;
+                } else if i < ch.n_owned {
+                    // the rows of a ghost or covered patch that come back: all that is next to it
+                    // is computed here
+                    assert!(p.steps == 1 && r != LBM_POOL_SLOT_RING, "{what}: chunk {c}: the rows of role {r} come back");
+                    assert!(row.iter().all(|&x| x < 0 || ch.roles[x as usize] != LBM_POOL_SLOT_RING), "{what}: chunk {c}: a patch next to slot {i} is not computed");
+                }
+            }
+            assert_eq!(ch.n_moved, ch.roles[..ch.n_owned].iter().filter(|&&r| r == LBM_POOL_SLOT_REAL).count(), "{what}: chunk {c}: moved patches");
+            assert_eq!(ch.coarse.len(), ch.coarse_rows.len(), "{what}: chunk {c}: places for the sums of the coarse pass");
+            for (&at, &row) in ch.coarse.iter().zip(&ch.coarse_rows) {
+                assert!(row % 2 == 0 && (at as usize) < ch.n_owned && ch.roles[at as usize] == LBM_POOL_SLOT_REAL, "{what}: chunk {c}: the coarse pass of slot {at}");
+                coarse.push(row / 2);
+            }
+            // the interface patches: their ghost children are ghosts, and the real patches next
+            // to these are computed
+            assert_eq!(ch.ifaces.len(), ch.acc_rows.len(), "{what}: chunk {c}: places for the sums");
+            for (it, &row) in ch.ifaces.iter().zip(&ch.acc_rows) {
+                assert!(row % 2 == 1, "{what}: chunk {c}: the sums of the coarse pass at row {row}");
+                sums.push(row / 2);
+                assert!(it.kids.iter().any(|&g| g >= 0), "{what}: chunk {c}: an interface patch without ghosts");
+                for g in it.kids.iter().filter(|&&g| g >= 0).map(|&g| g as usize) {
+                    assert!(ch.roles[g] == LBM_POOL_SLOT_GHOST, "{what}: chunk {c}: the child {g} is no ghost");
+                    assert_eq!(g < ch.n_owned, p.steps == 1, "{what}: chunk {c}: the rows of the child {g}");
+                    assert!(
+                        ch.nbr[g * Q..(g + 1) * Q].iter().all(|&x| x < 0 || ch.roles[x as usize] != LBM_POOL_SLOT_RING),
+                        "{what}: chunk {c}: a patch next to the child {g} is not computed"
+                    );
+                }
+            }
         }
+        // the sums of an interface patch are made by one chunk
+        sums.sort_unstable();
+        assert_eq!(sums, p.ifaces, "{what}: interface patches");
+        coarse.sort_unstable();
+        assert_eq!(coarse, p.coarse, "{what}: interface patches of the coarse pass");
+        assert!(p.steps == 1 || (p.coarse.is_empty() && p.back() == 0), "{what}: two steps");
         assert!(p.moved() <= max_moved && p.moved() <= p.eligible && p.eligible <= p.candidates, "{what}: {} moved of {} eligible", p.moved(), p.eligible);
         assert_eq!(p.ring.len() + p.away.len(), p.moved() as usize, "{what}: window roles");
         // the rows that wait: one free slot or one side row each, none of them a slot of the
@@ -1285,7 +1386,6 @@ fn plan_lanes_side(run: &mut Run, lanes: &mut [Lane], max_moved: u64, side_bytes
         assert_eq!(sh, (p.side_kept..p.side_kept + p.side_held).collect::<Vec<_>>(), "{what}: held side rows");
         assert_eq!(p.side_bytes(), SideRows::bytes_of(p.rows, p.side_kept, p.side_held), "{what}: bytes of the side rows");
         assert!(p.side_bytes() <= side_bytes, "{what}: {} bytes of side rows, {side_bytes} given", p.side_bytes());
-        assert_eq!(held_bytes, p.side_bytes(), "{what}: the lane's memory for its side rows");
         assert!(p.side_rows() == 0 || p.waiting() - p.side_rows() == p.free, "{what}: side rows while {} of {} free slots are used", p.waiting() - p.side_rows(), p.free);
         for (c, ch) in p.chunks.iter().enumerate() {
             assert_eq!((ch.src.len(), ch.dst.len()), (ch.n(), ch.n_owned), "{what}: chunk {c}");
@@ -1293,8 +1393,8 @@ fn plan_lanes_side(run: &mut Run, lanes: &mut [Lane], max_moved: u64, side_bytes
             assert!(ch.dst[ch.n_direct..].iter().all(|s| places.contains(s)), "{what}: chunk {c}: held results");
             assert!(ch.src.iter().zip(&ch.slots).all(|(a, b)| a == b || places.contains(a)), "{what}: chunk {c}: sources");
         }
-        run.stale_flux[lane.home].extend(p.ring.iter().chain(&p.away).map(|&s| s as usize));
-        sum.add(&Planned {
+        Planned {
+            candidates: p.candidates,
             eligible: p.eligible,
             moved: p.moved(),
             loaded: p.loaded(),
@@ -1305,9 +1405,14 @@ fn plan_lanes_side(run: &mut Run, lanes: &mut [Lane], max_moved: u64, side_bytes
             side: p.side_rows(),
             short: p.short as u64,
             mixed: (p.side_rows() > 0 && p.free > 0) as u64,
-        });
+            edge,
+            twice: p.twice(),
+            ifaces: p.ifaces.len() as u64,
+            idle: p.ghosts.len() as u64,
+            back: p.back(),
+            coarse: p.coarse.len() as u64,
+        }
     }
-    sum
 }
 
 fn step_transit_all(run: &mut Run, lanes: &mut [Lane]) {
@@ -1499,7 +1604,8 @@ fn comp_transit_regrid_chain_like_one() {
     let cases = transit_cases();
     let case = &cases[1];
     let mut runs = 0;
-    for (n_dev, with_gpu) in [(1usize, false), (2, gpu)] {
+    let mut edge = 0;
+    for (n_dev, with_gpu, capacity) in [(1usize, false, 96u64), (1, false, 400), (2, gpu, 400)] {
         let setup = Setup {
             storage: Storage::Fx64 { frac: 60 },
             reflux: Reflux::MassMomentum,
@@ -1515,9 +1621,9 @@ fn comp_transit_regrid_chain_like_one() {
         let mut lanes: Vec<Lane> = ks
             .iter()
             .enumerate()
-            .map(|(d, k)| make_lane(d, if with_gpu && matches!(k, Kind::Cpu(_)) { Buffer::Gpu } else { Buffer::Cpu }, 96))
+            .map(|(d, k)| make_lane(d, if with_gpu && matches!(k, Kind::Cpu(_)) { Buffer::Gpu } else { Buffer::Cpu }, capacity))
             .collect();
-        let what = format!("{} chain, devices {ks:?}", case.name);
+        let what = format!("{} chain, devices {ks:?}, buffers of {capacity}", case.name);
         let mut all = plan_lanes(&mut run, &mut lanes, u64::MAX, &what);
         let mut moved = 0;
         for (k, p) in PLAN_AA.iter().enumerate().take(6) {
@@ -1535,10 +1641,313 @@ fn comp_transit_regrid_chain_like_one() {
         assert!(moved > 0, "{what}: no regrid moved a patch");
         assert!(all.moved > 0, "{what}: nothing went through a buffer");
         println!("{what}: {all:?}: bits of one device");
+        edge += all.edge;
         runs += 1;
     }
-    assert_eq!(runs, 2);
+    assert_eq!(runs, 3);
+    assert!(edge > 0, "no patch at the edge of its level moved");
 }
+
+/// T6 (load_queue.md Q-D2): patches at the edge of their level move too, and the fine refluxing
+/// passes of the interface patches next to them run in the buffer. Meshes with ghosts around
+/// the finest level; buffers that hold everything, buffers that take the edge in several
+/// chunks (patches computed twice), and a part of the patches (interface patches shared with
+/// patches that stay); refluxing of mass and momentum, of mass, and none; homes and buffers on
+/// the CPU and on the GPU. Then several devices, whose cuts leave interface patches with ghosts
+/// of two devices. After every level-0 step the bits of one device without load movement, the
+/// covered patches and the coarse patches the sums correct among them.
+#[test]
+fn comp_transit_edge_like_one() {
+    let gpu = gpu_ok();
+    let mut all = Planned::default();
+    let mut runs = 0;
+    let cpu = Kind::Cpu(Split { threads: 5, grain: 1 });
+    let places: &[(Kind, Buffer)] = if gpu {
+        &[
+            (cpu, Buffer::Cpu),
+            (cpu, Buffer::Gpu),
+            (Kind::Gpu, Buffer::Gpu),
+            (Kind::Gpu, Buffer::Cpu),
+        ]
+    } else {
+        &[(cpu, Buffer::Cpu)]
+    };
+    for case in &transit_cases()[1..] {
+        for &(home, buffer) in places {
+            for (int, reflux) in [
+                (false, Reflux::MassMomentum),
+                (true, Reflux::MassMomentum),
+                (true, Reflux::Mass),
+                (true, Reflux::Off),
+            ] {
+                let setup = Setup {
+                    reflux,
+                    ..transit_setup(case, int)
+                };
+                for (capacity, max_moved) in [(4096u64, u64::MAX), (400, u64::MAX), (300, 90)] {
+                    let what = format!("{}, int {int}, {reflux:?}, home {home:?}, {buffer:?} buffer of {capacity}, at most {max_moved}", case.name);
+                    let mut rng = Rng(11);
+                    let cuts = random_cuts(&case.topo, 1, &mut rng);
+                    let mut run = start(case, &[home], &cuts, &setup);
+                    let mut lanes = vec![make_lane(0, buffer, capacity)];
+                    let p = plan_lanes(&mut run, &mut lanes, max_moved, &what);
+                    assert!(p.edge > 0, "{what}: no patch at the edge moves: {p:?}");
+                    assert_eq!(p.ifaces > 0, reflux != Reflux::Off, "{what}: {p:?}");
+                    if capacity == 4096 {
+                        // everything in one chunk, nothing twice, no ghost left to the home
+                        assert_eq!((p.moved, p.chunks, p.twice, p.border), (p.eligible, 1, 0, 0), "{what}: {p:?}");
+                        assert!(p.idle > 0, "{what}: {p:?}");
+                    }
+                    for k in 0..STEPS {
+                        step_transit_all(&mut run, &mut lanes);
+                        check(&mut run, &format!("{what}, step {}", k + 1), true);
+                    }
+                    println!("{what}: {p:?}: bits of one device");
+                    all.add(&p);
+                    runs += 1;
+                }
+            }
+        }
+    }
+    assert!(all.twice > 0 && all.border > 0 && all.chunks > runs, "the plans miss a case: {all:?}");
+    let mut several = Planned::default();
+    for (ci, case) in transit_cases().iter().enumerate().skip(1) {
+        for (n_dev, with_gpu, int) in [(2usize, false, false), (2, gpu, true), (3, gpu, true)] {
+            let setup = transit_setup(case, int);
+            let mut rng = Rng(9103 + 5 * ci as u64 + n_dev as u64);
+            let cuts = random_cuts(&case.topo, n_dev, &mut rng);
+            let ks = kinds(n_dev, with_gpu);
+            let mut run = start(case, &ks, &cuts, &setup);
+            let mut lanes: Vec<Lane> = ks
+                .iter()
+                .enumerate()
+                .map(|(d, k)| {
+                    let buffer = if with_gpu && matches!(k, Kind::Cpu(_)) { Buffer::Gpu } else { Buffer::Cpu };
+                    make_lane(d, buffer, 400)
+                })
+                .collect();
+            let what = format!("{}, int {int}, devices {ks:?}, buffers of 400", case.name);
+            let p = plan_lanes(&mut run, &mut lanes, u64::MAX, &what);
+            for k in 0..STEPS {
+                step_transit_all(&mut run, &mut lanes);
+                check(&mut run, &format!("{what}, step {}", k + 1), true);
+            }
+            println!("{what}: {p:?}: bits of one device");
+            several.add(&p);
+            runs += 1;
+        }
+    }
+    println!("{runs} runs, one device {all:?}, several {several:?}");
+    assert!(several.edge > 0 && several.ifaces > 0, "the plans of several devices miss a case: {several:?}");
+}
+
+/// The meshes of T7: those of the finest level's windows, a box one patch wide (a patch of level
+/// 0 is its own neighbour, one of level 1 has the same neighbour on both sides), and a random one.
+fn level_cases() -> Vec<Case> {
+    let mut v = transit_cases();
+    v.push(Case {
+        name: "one patch wide, 3 levels, 6x5x1",
+        topo: nested([6, 5, 1], &[([1, 1, 0], [5, 4, 1]), ([4, 4, 0], [8, 7, 2])]),
+    });
+    v.extend(cases().into_iter().skip(2));
+    v
+}
+
+/// T7 (load_queue.md Q-D7): patches of every level move. The windows of a level above the finest
+/// are one step of it: the ghosts and the covered patches next to the moved ones come back, the
+/// fine refluxing sums go on from one window to the next, the coarse ones are made in the buffer.
+/// One device, homes and buffers on the CPU and the GPU; buffers that hold everything, buffers
+/// that take a level in several chunks, a part of every level, and one level alone; refluxing of
+/// mass and momentum, of mass, and none. After every level-0 step (odd ones leave level 0 at
+/// parity 1) the bits of one device without load movement, the covered patches among them.
+#[test]
+fn comp_transit_levels_like_one() {
+    let gpu = gpu_ok();
+    let mut all: Vec<Planned> = vec![Planned::default(); 3];
+    let mut runs = 0;
+    let cpu = Kind::Cpu(Split { threads: 5, grain: 1 });
+    let places: &[(Kind, Buffer)] = if gpu {
+        &[
+            (cpu, Buffer::Cpu),
+            (cpu, Buffer::Gpu),
+            (Kind::Gpu, Buffer::Gpu),
+            (Kind::Gpu, Buffer::Cpu),
+        ]
+    } else {
+        &[(cpu, Buffer::Cpu)]
+    };
+    for (ci, case) in level_cases().iter().enumerate() {
+        let nl = case.topo.num_levels();
+        for (pi, &(home, buffer)) in places.iter().enumerate() {
+            for (int, reflux) in [
+                (true, Reflux::MassMomentum),
+                (false, Reflux::MassMomentum),
+                (true, Reflux::Mass),
+                (true, Reflux::Off),
+            ] {
+                // the choices of refluxing on the meshes of the windows of the finest level only,
+                // the last places on the integer path only (time)
+                if (ci >= 3 && reflux != Reflux::MassMomentum) || (pi >= 2 && !int) {
+                    continue;
+                }
+                let setup = Setup {
+                    reflux,
+                    ..transit_setup(case, int)
+                };
+                let mut amounts = vec![(4096u64, vec![u64::MAX; nl]), (400, vec![u64::MAX; nl]), (300, vec![70; nl])];
+                if int && reflux == Reflux::MassMomentum {
+                    amounts.extend((0..nl - 1).map(|l| (400, (0..nl).map(|k| if k == l { u64::MAX } else { 0 }).collect())));
+                }
+                for (capacity, max_moved) in amounts {
+                    let what = format!("{}, int {int}, {reflux:?}, home {home:?}, {buffer:?} buffer of {capacity}, at most {max_moved:?}", case.name);
+                    let mut rng = Rng(11);
+                    let cuts = random_cuts(&case.topo, 1, &mut rng);
+                    let mut run = start(case, &[home], &cuts, &setup);
+                    let mut lanes = vec![make_lane(0, buffer, capacity)];
+                    let p = plan_levels(&mut run, &mut lanes, &max_moved, 0, &what);
+                    for (l, p) in p.iter().enumerate().filter(|&(l, _)| max_moved[l] == u64::MAX && reflux != Reflux::Off) {
+                        // one device owns everything: every patch of the level moves
+                        let n = lanes[0].plans()[l].candidates;
+                        assert_eq!((p.moved, p.eligible, p.border), (n, n, 0), "{what}, level {l}: {p:?}");
+                        if capacity == 4096 {
+                            assert_eq!((p.chunks, p.twice, p.held), ((n > 0) as u64, 0, 0), "{what}, level {l}: {p:?}");
+                        }
+                    }
+                    for k in 0..STEPS {
+                        step_transit_all(&mut run, &mut lanes);
+                        check(&mut run, &format!("{what}, step {}", k + 1), true);
+                    }
+                    println!("{what}: {p:?}: bits of one device");
+                    for (a, p) in all.iter_mut().zip(&p) {
+                        a.add(p);
+                    }
+                    runs += 1;
+                }
+            }
+        }
+    }
+    println!("{runs} runs, by level {all:?}");
+    assert!(runs >= 40, "only {runs} runs");
+    for (l, a) in all.iter().enumerate() {
+        assert!(a.moved > 0 && a.twice > 0 && a.border > 0 && a.held > a.border && a.kept > 0 && a.edge > 0 && a.idle > 0, "the plans of level {l} miss a case: {a:?}");
+        assert_eq!((a.ifaces > 0, a.coarse > 0, a.back > 0), (l > 0, l < 2, l < 2), "level {l}: {a:?}");
+    }
+}
+
+/// T7 on several devices: random cuts on every level, so parents and children, ghosts and covered
+/// patches of a device lie next to patches of another one; a lane for every device. Then pools
+/// without a free slot, whose rows wait in side rows that the plans of all levels share, and
+/// chains of regrids with new plans after each, with the Spalart-Allmaras model too.
+#[test]
+fn comp_transit_levels_devices_like_one() {
+    let gpu = gpu_ok();
+    let mut all: Vec<Planned> = vec![Planned::default(); 3];
+    let mut runs = 0;
+    let lanes_of = |ks: &[Kind], with_gpu: bool, capacity: u64, rows: TransitRows| -> Vec<Lane> {
+        ks.iter()
+            .enumerate()
+            .map(|(d, k)| make_lane_rows(d, if with_gpu && matches!(k, Kind::Cpu(_)) { Buffer::Gpu } else { Buffer::Cpu }, capacity, rows))
+            .collect()
+    };
+    // and a box whose level 0 has patches away from every patch of another device
+    let wide = Case {
+        name: "nested 3 levels, 12x8x6",
+        topo: nested([12, 8, 6], &[([3, 2, 2], [9, 6, 4]), ([9, 6, 5], [14, 10, 7])]),
+    };
+    for (ci, case) in level_cases().iter().chain([&wide]).enumerate() {
+        let nl = case.topo.num_levels();
+        for (n_dev, with_gpu, int, capacity) in [(2usize, false, false, 400u64), (2, gpu, true, 400), (3, gpu, true, 150)] {
+            let setup = transit_setup(case, int);
+            let mut rng = Rng(6007 + 11 * ci as u64 + n_dev as u64);
+            let cuts = random_cuts(&case.topo, n_dev, &mut rng);
+            let ks = kinds(n_dev, with_gpu);
+            let mut run = start(case, &ks, &cuts, &setup);
+            let mut lanes = lanes_of(&ks, with_gpu, capacity, TransitRows::default());
+            let what = format!("{}, int {int}, devices {ks:?}, buffers of {capacity}", case.name);
+            let p = plan_levels(&mut run, &mut lanes, &vec![u64::MAX; nl], 0, &what);
+            for k in 0..STEPS {
+                step_transit_all(&mut run, &mut lanes);
+                check(&mut run, &format!("{what}, step {}", k + 1), true);
+            }
+            println!("{what}: {p:?}: bits of one device");
+            for (a, p) in all.iter_mut().zip(&p) {
+                a.add(p);
+            }
+            runs += 1;
+        }
+    }
+    println!("{runs} runs on several devices, by level {all:?}");
+    assert!(all.iter().all(|a| a.moved > 0 && a.eligible < a.candidates), "the plans of several devices miss a case: {all:?}");
+    // pools without a free slot: all the side rows the plans ask for, and a third of them
+    let mut side = [0u64; 2];
+    for case in &level_cases()[2..4] {
+        let nl = case.topo.num_levels();
+        let setup = transit_setup(case, true);
+        let ks = [Kind::Cpu(Split { threads: 5, grain: 1 })];
+        let mut most = 0;
+        for mode in 0..2 {
+            let mut rng = Rng(7001);
+            let cuts = random_cuts(&case.topo, 1, &mut rng);
+            let mut run = start(case, &ks, &cuts, &setup);
+            for dev in &mut run.devs {
+                on!(dev, |d| d.ex.fix_slots(true));
+            }
+            let mut lanes = vec![make_lane(0, if gpu { Buffer::Gpu } else { Buffer::Cpu }, 130)];
+            let side_bytes = [u64::MAX, most / 3][mode];
+            let what = format!("{}, a pool without free slots, {side_bytes} bytes of side rows", case.name);
+            let p = plan_levels(&mut run, &mut lanes, &vec![u64::MAX; nl], side_bytes, &what);
+            most = most.max(lanes[0].side_bytes());
+            for k in 0..STEPS {
+                step_transit_all(&mut run, &mut lanes);
+                check(&mut run, &format!("{what}, step {}", k + 1), true);
+            }
+            println!("{what}: {} bytes held, {p:?}: bits of one device", lanes[0].side_bytes());
+            side[mode] += p.iter().map(|p| p.side).sum::<u64>();
+            runs += 1;
+        }
+    }
+    assert!(side[0] > side[1] && side[1] > 0, "side rows: {side:?}");
+    // chains of regrids
+    let cases = level_cases();
+    let case = &cases[2];
+    for (n_dev, with_gpu, sa) in [(1usize, false, false), (2, gpu, false), (2, gpu, true)] {
+        let setup = Setup {
+            storage: Storage::Fx64 { frac: 60 },
+            reflux: Reflux::MassMomentum,
+            finest: L_MAX as usize,
+            aa: true,
+            int: true,
+            sa,
+        };
+        let mut rng = Rng(5907 + n_dev as u64);
+        let cuts = random_cuts(&case.topo, n_dev, &mut rng);
+        let ks = if n_dev == 1 { vec![Kind::Cpu(Split { threads: 5, grain: 1 })] } else { kinds(n_dev, with_gpu) };
+        let mut run = start(case, &ks, &cuts, &setup);
+        let mut lanes = lanes_of(&ks, with_gpu, 300, TransitRows { sa });
+        let what = format!("{} chain, model {sa}, devices {ks:?}", case.name);
+        let most = [u64::MAX; L_MAX as usize + 1];
+        plan_levels(&mut run, &mut lanes, &most, 0, &what);
+        let (mut moved, mut through) = (0, 0);
+        for (k, p) in PLAN_AA.iter().enumerate().take(6) {
+            step_transit_all(&mut run, &mut lanes);
+            check(&mut run, &format!("{what}, step {}", k + 1), true);
+            let Some(p) = *p else { continue };
+            let rname = format!("{what}, regrid after step {}", k + 1);
+            moved += regrid(&mut run, &mut rng, p, &rname).patches;
+            // the old plans are of the old patch list
+            let planned = plan_levels(&mut run, &mut lanes, &most, 0, &rname);
+            check(&mut run, &rname, false);
+            let nl = planned.len();
+            through += planned[..nl - 1].iter().map(|p| p.moved).sum::<u64>();
+            println!("{rname}: {planned:?}");
+        }
+        assert!(moved > 0 && through > 0, "{what}: {moved} patches of regrids, {through} above the finest level through a buffer");
+        println!("{what}: bits of one device");
+        runs += 1;
+    }
+    assert!(runs >= 22, "only {runs} runs");
+}
+
 // ------------------------------------------------------------------ the Spalart-Allmaras model (K5)
 
 /// The viscosity of the model's runs (as tests/comp_sa.rs): small, so that `nu~` of up to 23
@@ -1696,7 +2105,7 @@ fn comp_transit_sa_like_one() {
                 continue;
             }
             let setup = sa_setup(case, int);
-            for (capacity, max_moved) in [(4096u64, u64::MAX), (64, u64::MAX), (48, 40)] {
+            for (capacity, max_moved) in [(4096u64, u64::MAX), (400, u64::MAX), (64, u64::MAX), (48, 40)] {
                 let mut rng = Rng(11);
                 let cuts = random_cuts(&case.topo, 1, &mut rng);
                 let ks = [Kind::Cpu(Split { threads: 5, grain: 1 })];
@@ -1720,6 +2129,7 @@ fn comp_transit_sa_like_one() {
         }
     }
     assert!(all.chunks > runs && all.border > 0 && all.held > all.border && all.kept > 0, "the plans of one device miss a case: {all:?}");
+    assert!(all.edge > 0 && all.twice > 0 && all.ifaces > 0, "no patch at the edge of its level moved: {all:?}");
     // several devices, a lane for each
     let mut several = Planned::default();
     for (ci, case) in transit_cases().iter().enumerate() {

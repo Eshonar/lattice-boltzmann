@@ -3360,9 +3360,13 @@ pass는 Rust 쪽이 목록을 스레드에 나눠 주지만 벽 단계에는 범
 #### 14.40.4 lane의 두 끝, B, X (C-D61 ~ C-D63)
 
 손으로 고르는 값이 없다. 셋 다 메모리와 속도, 잰 시간에서 나온다 (`lbm-sim` `comp/pool_place.rs`의 순수 함수
-`transit_ends`, `transit_slots`, `transit_moved_first`, `transit_moved`).
+`transit_ends`, `transit_slots`, `transit_share`).
 
 **C-D62. lane의 두 끝과 옮기는 양: 두 끝이 창을 함께 끝내게 한다.**
+
+(2026-12-16 사용자 결정으로 바뀜, `load_queue.md` Q-D10. 양 X는 시작할 때 한 번 잰 속도와 전송 속도로만 정하고,
+스텝마다 잰 시간으로 고치지 않는다. 아래의 "첫 계획"과 "그 뒤"의 식, 그리고 `transit_moved_first`, `transit_moved`는 그
+전의 기록이다. "어디서 어디로"는 그대로다.)
 
 *어디서 어디로.* 풀의 슬롯 수를 속도로 나눈 값 (cap_d / s_d)이 가장 작은 장치는 제 시간이 차기 전에 메모리가 먼저
 찬다: 기다리는 장치다. 통과 버퍼를 거기 둔다. 그 값이 가장 큰 장치가 집이다. 버퍼를 둘 장치의 풀이 메모리로 묶이지

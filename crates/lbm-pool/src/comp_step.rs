@@ -144,18 +144,115 @@ pub struct CompStepFields {
     /// The wall mask of the wall stages (14.21), one word per slot; empty for none.
     pub(crate) wall_mask: Vec<u64>,
     // ==================== load movement: begin (amr_pool.md 14.40)
-    /// The slot roles the passes of a window of load movement take in place of `role`: the
-    /// moved patches are `LBM_POOL_SLOT_RING` or `LBM_POOL_SLOT_AWAY`. Dropped by every
-    /// prepare.
-    pub(crate) window: Option<Vec<u8>>,
-    /// A window is open: the passes take `window`.
-    pub(crate) window_on: bool,
-    /// The slots of a pass of a window without those that are away, by the span of the patch
-    /// list the pass was asked for (made at its first pass, dropped with `window`): the ranges
-    /// of the threads are those of the patches that stay.
-    pub(crate) window_lists: std::collections::HashMap<(u64, u64), Vec<u64>>,
+    /// The windows of load movement by level. Dropped by every prepare.
+    pub(crate) windows: Windows<HostWindow>,
     // ==================== load movement: end
 }
+
+// ==================== load movement: begin (amr_pool.md 14.40, load_queue.md Q-D7)
+/// The windows of load movement of a device's fields: one per level that has a plan.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Windows<W> {
+    by_level: Vec<Option<W>>,
+    /// The level whose window is open: the passes take its roles.
+    open: Option<usize>,
+    /// Bit l: the sums of the interface patches of level l's plan were made in the buffer since
+    /// its last window began, so the refluxing passes of the home leave these patches out.
+    sums: u64,
+}
+
+impl<W> Windows<W> {
+    pub(crate) const fn none() -> Self {
+        Windows {
+            by_level: Vec::new(),
+            open: None,
+            sums: 0,
+        }
+    }
+
+    pub(crate) fn set(&mut self, level: usize, w: Option<W>) {
+        if self.by_level.len() <= level {
+            self.by_level.resize_with(level + 1, || None);
+        }
+        self.by_level[level] = w;
+        self.sums &= !(1 << level);
+        if self.open == Some(level) {
+            self.open = None;
+        }
+    }
+
+    /// The window that is open.
+    pub(crate) fn open(&mut self) -> Option<&mut W> {
+        self.by_level.get_mut(self.open?)?.as_mut()
+    }
+
+    /// The window whose buffer makes sums the refluxing pass `pass` of pair `pair` would make:
+    /// the fine pass belongs to the finer level of the pair, the coarse pass to the coarser.
+    pub(crate) fn of_sums(&self, pass: i32, pair: usize) -> Option<&W> {
+        let level = match pass {
+            lbm_kernels::pool_step_ffi::LBM_POOL_REFLUX_FINE => pair + 1,
+            lbm_kernels::pool_step_ffi::LBM_POOL_REFLUX_COARSE => pair,
+            _ => return None,
+        };
+        if self.sums >> level & 1 == 0 {
+            return None;
+        }
+        self.by_level.get(level)?.as_ref()
+    }
+
+    pub(crate) fn at(&mut self, at: WindowAt, who: &str) -> Result<(), KernelError> {
+        match at {
+            WindowAt::Open(l) => {
+                if self.by_level.get(l).is_none_or(|w| w.is_none()) {
+                    return Err(KernelError::invalid(format!(
+                        "{who}: no roles of a window of level {l} (a prepare dropped them)"
+                    )));
+                }
+                self.open = Some(l);
+                self.sums |= 1 << l;
+            }
+            WindowAt::Shut => self.open = None,
+            WindowAt::Done => (self.open, self.sums) = (None, 0),
+        }
+        Ok(())
+    }
+}
+
+/// What the windows of one level change in the passes of a home in host memory.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HostWindow {
+    /// The slot roles the passes take in place of `role`: the moved patches are
+    /// `LBM_POOL_SLOT_RING` or `LBM_POOL_SLOT_AWAY`.
+    pub(crate) role: Vec<u8>,
+    /// The slots of a pass without those that are away, by the span of the patch list the pass
+    /// was asked for (made at its first pass): the ranges of the threads are those of the
+    /// patches that stay.
+    pub(crate) lists: std::collections::HashMap<(u64, u64), Vec<u64>>,
+    /// The interface patches whose fine refluxing passes, and those whose coarse passes, stay at
+    /// home, in ascending order (`docs/spec/load_queue.md` Q-D2, Q-D7); None: all of them.
+    pub(crate) fine: Option<Vec<u64>>,
+    pub(crate) coarse: Option<Vec<u64>>,
+}
+
+/// [`HostWindow`] on a device; the interface patches with their number.
+pub(crate) struct DevWindow {
+    pub(crate) role: DeviceBuf,
+    pub(crate) fine: Option<(DeviceBuf, u64)>,
+    pub(crate) coarse: Option<(DeviceBuf, u64)>,
+}
+
+/// A point in the windows of a step ([`CompStepExec::comp_window`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowAt {
+    /// A window of this level opens.
+    Open(usize),
+    /// The open window closes: the passes take the roles of the patch list again. The sums the
+    /// buffer made in the windows of every level so far stay out of the refluxing passes.
+    Shut,
+    /// The step is done: every refluxing pass is the home's again.
+    Done,
+}
+// ==================== load movement: end
 
 impl CompStepFields {
     /// `slots` slots of zeros, all cells fluid, E none.
@@ -181,9 +278,7 @@ impl CompStepFields {
             count: 0,
             range: 0,
             wall_mask: Vec::new(),
-            window: None,
-            window_on: false,
-            window_lists: Default::default(),
+            windows: Windows::none(),
         }
     }
 
@@ -282,9 +377,7 @@ impl CompStepFields {
             self.wall_mask.resize(n, 0);
         }
         // the roles of a window were made for the old slots (14.40)
-        self.window = None;
-        self.window_on = false;
-        self.window_lists.clear();
+        self.windows = Windows::none();
     }
 
     /// The kernels' view of the fields with the tree's kernel rows `nbr` and slot origins
@@ -485,9 +578,8 @@ pub struct GpuCompStepFields {
     /// at the first merge and again when the slots grow.
     pub(crate) all_fluid: Option<DeviceBuf>,
     // ==================== load movement: begin (amr_pool.md 14.40)
-    /// The slot roles of a window of load movement ([`CompStepFields::window`]).
-    pub(crate) window: Option<DeviceBuf>,
-    pub(crate) window_on: bool,
+    /// [`CompStepFields::windows`].
+    pub(crate) windows: Windows<DevWindow>,
     // ==================== load movement: end
 }
 
@@ -516,8 +608,7 @@ impl GpuCompStepFields {
                 Some(DeviceBuf::with(device, &host.wall_mask)?)
             },
             all_fluid: None,
-            window: None,
-            window_on: false,
+            windows: Windows::none(),
         })
     }
 
@@ -539,8 +630,7 @@ impl GpuCompStepFields {
             range: DeviceBuf::with(device, &[0u32])?,
             wall_mask: None,
             all_fluid: None,
-            window: None,
-            window_on: false,
+            windows: Windows::none(),
         })
     }
     // ==================== fixed pools: end
@@ -653,8 +743,7 @@ impl GpuCompStepFields {
         self.range = up.range;
         self.wall_mask = up.wall_mask;
         // the roles of a window were made for the old slots (14.40)
-        self.window = None;
-        self.window_on = false;
+        self.windows = Windows::none();
         Ok(())
     }
 
@@ -827,13 +916,22 @@ pub trait CompStepExec: CompMoveExec {
     ) -> Result<(), KernelError>;
 
     // ==================== load movement: begin (amr_pool.md 14.40)
-    /// The roles of a window of load movement, after the queued passes: the roles of the last
-    /// prepare with the slots `ring` as `LBM_POOL_SLOT_RING` and the slots `away` as
-    /// `LBM_POOL_SLOT_AWAY`. Both empty: none. A prepare drops them.
-    fn comp_window_roles(&mut self, f: &mut Self::CompStepFields, ring: &[u64], away: &[u64]) -> Result<(), KernelError>;
+    /// The roles of the windows of load movement of one level, after the queued passes: the
+    /// roles of the last prepare with the slots `ring` as `LBM_POOL_SLOT_RING` and the slots
+    /// `away` as `LBM_POOL_SLOT_AWAY`. No slots: none. A prepare drops those of every level.
+    /// `ifaces`, `coarse`: the interface patches whose refluxing passes run elsewhere in a window
+    /// ([`crate::transit::WindowRoles`]). `roles` None: no windows of any level.
+    fn comp_window_roles(&mut self, f: &mut Self::CompStepFields, roles: Option<&crate::transit::WindowRoles>) -> Result<(), KernelError>;
     /// Opens or closes a window: while it is open [`CompStepExec::comp_pass`] takes the roles
-    /// of [`CompStepExec::comp_window_roles`]. Opening without them is an error.
-    fn comp_window(&mut self, f: &mut Self::CompStepFields, on: bool) -> Result<(), KernelError>;
+    /// of [`CompStepExec::comp_window_roles`], and from its start to the end of the step the fine
+    /// and the coarse pass of [`CompStepExec::comp_reflux`] leave out its interface patches.
+    /// Opening without roles is an error.
+    fn comp_window(&mut self, f: &mut Self::CompStepFields, at: WindowAt) -> Result<(), KernelError>;
+    /// After the queued passes: the accumulators of the refluxing passes of pair `pair` for the
+    /// transfer thread of a window. Two buffers, mass and momentum (4 x 64 fp64) and energy (64
+    /// int64); of interface patch `i` row `2 i` is that of the coarse pass, row `2 i + 1` that of
+    /// the fine passes ([`crate::transit::ACC_BYTES`]).
+    fn comp_iface_access(&mut self, f: &mut Self::CompStepFields, pair: usize) -> Result<crate::transit::RowsAccess, KernelError>;
     /// After the queued passes: the buffers of `rows` for the transfer thread of a window,
     /// which reads and writes the rows of slots no pass of the window touches
     /// ([`crate::transit::RowsAccess`]). Valid until the fields change their size.
@@ -1148,7 +1246,9 @@ impl CompMultiStep {
         out
     }
 
-    fn iface_span(&self, k: usize) -> (u64, u64) {
+    /// The interface patches of the pair of levels `k` and `k + 1` that this device owns, as
+    /// `(begin, n)` in [`List::Reflux`](crate::tree::List::Reflux).
+    pub(crate) fn iface_span(&self, k: usize) -> (u64, u64) {
         (self.iface[k], self.iface[k + 1] - self.iface[k])
     }
 
@@ -1461,6 +1561,12 @@ fn check_neighbours<E: TreeExec>(ex: &mut E, own: &[[[u64; 2]; 3]], mask: &[u64]
 /// Accumulator sizes of the prepare: mass and momentum, energy.
 pub(crate) fn acc_len(k: u64) -> (usize, usize) {
     (k as usize * REFLUX_K * CELLS, k as usize * EACC * CELLS)
+}
+
+/// The interface patches whose mass and momentum accumulators are `len` values
+/// ([`acc_len`]).
+pub(crate) fn acc_patches(len: usize) -> u64 {
+    (len / (REFLUX_K * CELLS)) as u64
 }
 
 /// Stages a step runs after passes of its schedule (amr_pool.md 14.23, C-D30): the wall

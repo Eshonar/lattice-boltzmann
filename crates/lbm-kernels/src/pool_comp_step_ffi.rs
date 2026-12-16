@@ -50,6 +50,20 @@ pub struct LbmPoolCompFields {
     pub dist: *const f32,
 }
 
+/// One interface patch whose fine refluxing passes a transit buffer runs
+/// (`lbm_pool_moved_iface`, `docs/spec/load_queue.md` Q-D2).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LbmPoolMovedIface {
+    /// Its ghost children in octant order: slots of the buffer, -1 for none.
+    pub kids: [NbrIx; 8],
+    /// Bit c: cell c has a covered cell among its 26 neighbours.
+    pub near_covered: u64,
+    /// Bit c of `[2 axis + (+side)]`: cell c is fluid and the cell across that face is a fluid
+    /// cell of a covered patch.
+    pub face_covered: [u64; 6],
+}
+
 unsafe extern "C" {
     pub fn lbm_pool_cpu_comp_pass(
         f: *const LbmPoolCompFields,
@@ -93,12 +107,34 @@ unsafe extern "C" {
         coarse_parity: i32,
         fine_parity: i32,
         nodes: *const u64,
+        at: *const u64,
         begin: u64,
         end: u64,
         acc: *mut f64,
         eacc: *mut i64,
         params: *const CompParams,
         n_child: u32,
+    ) -> i32;
+    pub fn lbm_pool_cpu_comp_moved_fine(
+        f: *const LbmPoolCompFields,
+        sub: i32,
+        fine_parity: i32,
+        ifaces: *const LbmPoolMovedIface,
+        begin: u64,
+        end: u64,
+        acc: *mut f64,
+        eacc: *mut i64,
+        params: *const CompParams,
+    ) -> i32;
+    pub fn lbm_pool_cpu_comp_moved_coarse(
+        f: *const LbmPoolCompFields,
+        coarse_parity: i32,
+        slots: *const i64,
+        begin: u64,
+        end: u64,
+        acc: *mut f64,
+        eacc: *mut i64,
+        params: *const CompParams,
     ) -> i32;
     pub fn lbm_pool_cpu_comp_move(
         t: *const LbmPoolTreeView,
@@ -167,6 +203,8 @@ unsafe extern "C" {
         fine_parity: i32,
         begin: u64,
         n: u64,
+        at: *const u64,
+        n_at: u64,
         acc: *mut f64,
         eacc: *mut i64,
         params: *const CompParams,
@@ -237,6 +275,31 @@ unsafe extern "C" {
         parity: i32,
         begin: u64,
         n: u64,
+        params: *const CompParams,
+        counter: *mut u64,
+    ) -> i32;
+    pub fn lbm_pool_gpu_comp_moved_fine(
+        device: i32,
+        stream: *mut c_void,
+        f: *const LbmPoolCompFields,
+        sub: i32,
+        fine_parity: i32,
+        ifaces: *const LbmPoolMovedIface,
+        n: u64,
+        acc: *mut f64,
+        eacc: *mut i64,
+        params: *const CompParams,
+        counter: *mut u64,
+    ) -> i32;
+    pub fn lbm_pool_gpu_comp_moved_coarse(
+        device: i32,
+        stream: *mut c_void,
+        f: *const LbmPoolCompFields,
+        coarse_parity: i32,
+        slots: *const i64,
+        n: u64,
+        acc: *mut f64,
+        eacc: *mut i64,
         params: *const CompParams,
         counter: *mut u64,
     ) -> i32;

@@ -53,6 +53,7 @@ pub mod multi;
 pub mod numa;
 pub mod plan;
 mod split;
+mod stage;
 pub mod step;
 pub mod transit;
 pub mod tree;

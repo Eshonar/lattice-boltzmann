@@ -524,15 +524,19 @@ fine_levels = "pools"          # the levels above 0 stay on the faster device wh
                                # after the GPU's speed was measured at half) 52.9 s, the two
                                # devices passing 16 GB a step at the cut through level 6
 
-# The compressible run reads the two memory keys alone (amr_pool.md 14.39, C-D49): the pool of
-# every device is made once from the memory it may take, and Rule P places the patches on the
-# pools by their sizes and the measured speeds at every regrid (C-D56: one cut along the
-# space-filling curve for the levels above 0, so a refined region and its coarser cover stay on
-# one device). The other keys belong to the isothermal run.
+# The compressible run reads the memory keys (amr_pool.md 14.39, C-D49) and `enabled` (14.55,
+# C-D87): the pool of every device is made once from the memory it may take, and Rule P places
+# the patches on the pools by their sizes and the speeds at every regrid (C-D56: one cut along
+# the space-filling curve for the levels above 0, so a refined region and its coarser cover
+# stay on one device). The speeds come from a benchmark at the start: [devices.benchmark] with
+# enabled = true, the default (load_queue.md Q-D10). The log prints what it measured in the form
+# of this file; with enabled = false and those values a run starts without measuring.
 [devices.balance]
 host_memory_gb = 90.0          # memory of the host the run may take, GiB (user decision
                                # 2026-12-07). The GPU has no limit of its own
                                # (gpu_memory_gb): the run takes what is free on it at the start
-enabled = true                                                                                # [runtime]
+enabled = false                # the speeds of the devices are those measured once at the start,    [runtime]
+                               # never from the times of past steps (user decision 2026-12-16,
+                               # docs/spec/load_queue.md; off: amr_pool.md 14.55, C-D87)
 window = 20                                                                                   # [runtime]
 tolerance = 0.1                                                                               # [runtime]

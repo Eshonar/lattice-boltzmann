@@ -19,6 +19,9 @@ pub struct GpuTree {
     slots_fixed: bool,
     /// The sibling groups are a pool of fixed size (amr_pool.md 14.39, C-D49).
     groups_fixed: bool,
+    /// The memory the rows of the exchanges go through, made at the first one
+    /// (`docs/spec/load_queue.md` Q-D11).
+    stage: Option<crate::stage::RowStage>,
 }
 
 // SAFETY: the handle owns its device resources and every library call selects the device for
@@ -39,7 +42,16 @@ impl GpuTree {
             placement: crate::multi::Placement::single(),
             slots_fixed: false,
             groups_fixed: false,
+            stage: None,
         })
+    }
+
+    /// The memory the rows of the exchanges go through (load_queue.md Q-D11).
+    fn stage(&mut self) -> Result<&mut crate::stage::RowStage, KernelError> {
+        if self.stage.is_none() {
+            self.stage = Some(crate::stage::RowStage::new(self.device)?);
+        }
+        self.stage.as_mut().ok_or_else(|| KernelError::invalid("GpuTree: no row stage"))
     }
 
     pub fn device(&self) -> i32 {
@@ -765,7 +777,7 @@ impl crate::step::StepExec for GpuTree {
     fn step_gather(&mut self, f: &mut Self::StepFields, rows: crate::step::Rows, slots: &[u64]) -> Result<Vec<u8>, KernelError> {
         self.step_wait(f)?;
         let b = dev_rows(f, rows);
-        crate::multi::dev_gather(self.device, &[b], slots)
+        self.stage()?.gather(&[b], slots)
     }
 
     fn step_scatter(
@@ -777,7 +789,7 @@ impl crate::step::StepExec for GpuTree {
     ) -> Result<(), KernelError> {
         self.step_wait(f)?;
         let b = dev_rows(f, rows);
-        crate::multi::dev_scatter(self.device, &[b], slots, packed)
+        self.stage()?.scatter(&[b], slots, packed)
     }
 
     fn step_merge(
@@ -980,8 +992,7 @@ impl crate::comp_step::CompStepExec for GpuTree {
         let c = crate::comp_step::CompStepExec::comp_sync(self, f)?;
         f.carry += c;
         // the roles of a window were those of the old patch list (14.40)
-        f.window = None;
-        f.window_on = false;
+        f.windows = crate::comp_step::Windows::none();
         Ok(())
     }
 
@@ -997,11 +1008,11 @@ impl crate::comp_step::CompStepExec for GpuTree {
     ) -> Result<(), KernelError> {
         let mut raw = self.comp_fields(f, "GpuTree::comp_pass")?;
         // inside a window of load movement the passes take its roles (14.40)
-        if f.window_on {
-            match &f.window {
-                Some(w) if w.bytes() as u64 >= raw.n_slots => raw.slot_role = w.ptr() as *const u8,
-                _ => return Err(KernelError::invalid("GpuTree::comp_pass: a window without roles for the fields' slots")),
+        if let Some(w) = f.windows.open() {
+            if (w.role.bytes() as u64) < raw.n_slots {
+                return Err(KernelError::invalid("GpuTree::comp_pass: a window without roles for the fields' slots"));
             }
+            raw.slot_role = w.role.ptr() as *const u8;
         }
         // SAFETY: live handle; device fields of n_slots slots on this device.
         check(unsafe {
@@ -1101,6 +1112,17 @@ impl crate::comp_step::CompStepExec for GpuTree {
                 "{who}: accumulators of pair {pair} hold fewer than {n} interface patches"
             )));
         }
+        // inside a window the interfaces a transit buffer counts are left out
+        let fine = pass == lbm_kernels::pool_step_ffi::LBM_POOL_REFLUX_FINE;
+        let (at, n_at) = match f.windows.of_sums(pass, pair).and_then(|w| if fine { w.fine.as_ref() } else { w.coarse.as_ref() }) {
+            Some((kept, n_kept)) => {
+                if *n_kept == 0 {
+                    return Ok(());
+                }
+                (kept.ptr() as *const u64, *n_kept)
+            }
+            _ => (std::ptr::null(), n),
+        };
         // SAFETY: live handle; device fields and accumulators of this device.
         check(unsafe {
             lbm_kernels::pool_comp_step_ffi::lbm_pool_tree_gpu_comp_reflux(
@@ -1112,6 +1134,8 @@ impl crate::comp_step::CompStepExec for GpuTree {
                 fine_parity as i32,
                 begin,
                 n,
+                at,
+                n_at,
                 acc.ptr() as *mut f64,
                 eacc.ptr() as *mut i64,
                 prm,
@@ -1146,28 +1170,58 @@ impl crate::comp_step::CompStepExec for GpuTree {
     }
 
     // ==================== load movement: begin (amr_pool.md 14.40)
-    fn comp_window_roles(&mut self, f: &mut Self::CompStepFields, ring: &[u64], away: &[u64]) -> Result<(), KernelError> {
+    fn comp_window_roles(&mut self, f: &mut Self::CompStepFields, roles: Option<&crate::transit::WindowRoles>) -> Result<(), KernelError> {
         let who = "GpuTree::comp_window_roles";
         self.comp_fields(f, who)?;
         self.comp_wait(f)?;
-        f.window_on = false;
+        let Some(roles) = roles else {
+            f.windows = crate::comp_step::Windows::none();
+            return Ok(());
+        };
         let mut role = vec![0u8; f.n_slots() as usize];
         if !role.is_empty() {
             f.role.read(&mut role)?;
         }
-        f.window = match crate::transit::window_roles(&role, ring, away, who)? {
-            Some(w) => Some(crate::devbuf::DeviceBuf::with(self.device, &w)?),
+        // (the accumulators of a pair without interfaces are one element long)
+        let acc = &f.acc;
+        let n_of = |pair: usize| acc.get(pair).map_or(0, |a| crate::comp_step::acc_patches(a.bytes() / 8));
+        let (fine, coarse) = roles.ifaces_kept(n_of, who)?;
+        let device = self.device;
+        let list = |k: Option<Vec<u64>>| -> Result<Option<(crate::devbuf::DeviceBuf, u64)>, KernelError> {
+            k.map(|k| {
+                let buf = if k.is_empty() { crate::devbuf::DeviceBuf::with(device, &[0u64])? } else { crate::devbuf::DeviceBuf::with(device, &k)? };
+                Ok((buf, k.len() as u64))
+            })
+            .transpose()
+        };
+        let w = match roles.slot_roles(&role, who)? {
+            Some(role) => Some(crate::comp_step::DevWindow {
+                role: crate::devbuf::DeviceBuf::with(device, &role)?,
+                fine: list(fine)?,
+                coarse: list(coarse)?,
+            }),
             None => None,
         };
+        f.windows.set(roles.level, w);
         Ok(())
     }
 
-    fn comp_window(&mut self, f: &mut Self::CompStepFields, on: bool) -> Result<(), KernelError> {
-        if on && f.window.is_none() {
-            return Err(KernelError::invalid("GpuTree::comp_window: no roles of a window (a prepare dropped them)"));
-        }
-        f.window_on = on;
-        Ok(())
+    fn comp_iface_access(&mut self, f: &mut Self::CompStepFields, pair: usize) -> Result<crate::transit::RowsAccess, KernelError> {
+        self.comp_wait(f)?;
+        let (Some(acc), Some(eacc)) = (f.acc.get(pair), f.eacc.get(pair)) else {
+            return Err(KernelError::invalid(format!("GpuTree::comp_iface_access: no accumulators for pair {pair}")));
+        };
+        let n = crate::comp_step::acc_patches(acc.bytes() / 8);
+        let row = |base: *mut std::ffi::c_void, k: usize| crate::multi::DevRows {
+            base,
+            row_bytes: crate::transit::ACC_BYTES[k] as u64,
+            n_rows: 2 * n,
+        };
+        Ok(crate::transit::RowsAccess::dev(self.device, &[row(acc.ptr(), 0), row(eacc.ptr(), 1)]))
+    }
+
+    fn comp_window(&mut self, f: &mut Self::CompStepFields, at: crate::comp_step::WindowAt) -> Result<(), KernelError> {
+        f.windows.at(at, "GpuTree::comp_window")
     }
 
     fn comp_rows_access(
@@ -1259,7 +1313,7 @@ impl crate::comp_step::CompStepExec for GpuTree {
     ) -> Result<Vec<u8>, KernelError> {
         self.comp_fields(f, "GpuTree::comp_gather")?;
         self.comp_wait(f)?;
-        crate::multi::dev_gather(self.device, &f.dev_rows(rows)?, slots)
+        self.stage()?.gather(&f.dev_rows(rows)?, slots)
     }
 
     fn comp_scatter(
@@ -1271,7 +1325,7 @@ impl crate::comp_step::CompStepExec for GpuTree {
     ) -> Result<(), KernelError> {
         self.comp_fields(f, "GpuTree::comp_scatter")?;
         self.comp_wait(f)?;
-        crate::multi::dev_scatter(self.device, &f.dev_rows(rows)?, slots, packed)
+        self.stage()?.scatter(&f.dev_rows(rows)?, slots, packed)
     }
 
     fn comp_merge(
@@ -1302,24 +1356,27 @@ impl crate::comp_step::CompStepExec for GpuTree {
         }
         let all_fluid = f.all_fluid.as_ref().map_or(std::ptr::null(), |b| b.ptr() as *const u8);
         let view = crate::comp_step::merge_view(&raw, parity, all_fluid, who)?;
-        let d_slots = crate::devbuf::DeviceBuf::with(self.device, slots)?;
-        let d_rows = crate::devbuf::DeviceBuf::with(self.device, packed)?;
-        // SAFETY: live handle; device fields, owner table, list and rows of this device, kept
-        // until the wait below.
-        check(unsafe {
-            lbm_kernels::pool_step_ffi::lbm_pool_tree_gpu_step_merge(
-                self.raw.as_ptr(),
-                &view,
-                f.owner.ptr() as *const u8,
-                parity as i32,
-                sender,
-                d_slots.ptr() as *const u64,
-                slots.len() as u64,
-                d_rows.ptr() as *const std::ffi::c_void,
-                f.counter.ptr() as *mut u64,
-            )
-        })?;
-        self.comp_wait(f)
+        // the rows piece by piece through the kept memory (load_queue.md Q-D11)
+        self.stage()?;
+        let Some(mut stage) = self.stage.take() else {
+            return Err(KernelError::invalid(format!("{who}: no row stage")));
+        };
+        let (tree, owner, counter) = (self.raw.as_ptr(), f.owner.ptr() as *const u8, f.counter.ptr() as *mut u64);
+        let r = stage.each_piece(
+            crate::comp_step::CompRows::F(parity).bytes(),
+            slots,
+            packed,
+            |d_slots, d_rows, n| {
+                // SAFETY: live handle; device fields, owner table, list and rows of this
+                // device, kept until the wait after the piece.
+                check(unsafe {
+                    lbm_kernels::pool_step_ffi::lbm_pool_tree_gpu_step_merge(tree, &view, owner, parity as i32, sender, d_slots, n, d_rows, counter)
+                })
+            },
+            || self.comp_wait(f),
+        );
+        self.stage = Some(stage);
+        r
     }
 }
 

@@ -40,7 +40,7 @@
 
 use lbm_kernels::KernelError;
 
-use crate::comp_step::{CompMultiStep, CompRows, CompStepExec};
+use crate::comp_step::{CompMultiStep, CompRows, CompStepExec, WindowAt};
 use crate::devices::{Link, peer_slots};
 use crate::multi::{NEED_CKID, NEED_GSRC, NEED_HALO, NEED_MSRC, NEED_RFX};
 use crate::step::{Exchange, StepOp};
@@ -77,9 +77,24 @@ pub struct StepTimes {
     pub bytes: u64,
     /// The windows of load movement (14.40).
     pub transit: crate::transit::TransitTimes,
+    /// Seconds of every kind of operation of the schedule, `(device, level, kind)`, while
+    /// [`OP_TIMES`] is set (a diagnosis): with its exchange, hooks and waits.
+    pub ops: Vec<((usize, usize, &'static str), f64)>,
 }
 
+/// Environment variable: the host seconds of every operation of the schedule are kept by
+/// device, level and kind ([`StepTimes::ops`]). The passes of a device that queues its work
+/// are waited for, so that each has its own time: such a step is slower than others.
+pub const OP_TIMES: &str = "LBM_STEP_OPS";
+
 impl StepTimes {
+    fn op(&mut self, key: (usize, usize, &'static str), s: f64) {
+        match self.ops.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, t)) => *t += s,
+            None => self.ops.push((key, s)),
+        }
+    }
+
     fn at(v: &mut Vec<f64>, i: usize) -> &mut f64 {
         if v.len() <= i {
             v.resize(i + 1, 0.0);
@@ -101,6 +116,7 @@ static TIMES: Mutex<StepTimes> = Mutex::new(StepTimes {
     messages: 0,
     bytes: 0,
     transit: crate::transit::TransitTimes::ZERO,
+    ops: Vec::new(),
 });
 
 fn timed<T>(f: impl FnOnce() -> T, add: impl FnOnce(&mut StepTimes, f64)) -> T {
@@ -131,6 +147,27 @@ fn op_level(op: StepOp) -> usize {
         | StepOp::Restrict(l)
         | StepOp::Apply(l) => l,
         StepOp::Exchange(x) => x.level(),
+    }
+}
+
+fn op_kind(op: StepOp) -> &'static str {
+    match op {
+        StepOp::Macro(_) => "macro",
+        StepOp::Prolong(_) => "prolong",
+        StepOp::Collide(_) => "collide",
+        StepOp::Flux(_) => "flux",
+        StepOp::Energy(_) => "energy",
+        StepOp::Flip(_) => "flip",
+        StepOp::Fine(..) => "reflux fine",
+        StepOp::Coarse(_) => "reflux coarse",
+        StepOp::Restrict(_) => "restrict",
+        StepOp::Apply(_) => "reflux apply",
+        StepOp::Exchange(Exchange::Macro(_)) => "x macro",
+        StepOp::Exchange(Exchange::Push(_)) => "x push",
+        StepOp::Exchange(Exchange::Post(_)) => "x post",
+        StepOp::Exchange(Exchange::Faces(_)) => "x faces",
+        StepOp::Exchange(Exchange::Reflux(_)) => "x reflux",
+        StepOp::Exchange(Exchange::Children(_)) => "x children",
     }
 }
 // ==================== device timers: end
@@ -185,12 +222,16 @@ pub trait CompStepDevice: Send {
     /// What [`crate::transit::plan`] needs of the real patches of level `l` this device owns
     /// (after the queued passes).
     fn transit_inputs(&mut self, l: usize) -> Result<crate::transit::TransitInputs, KernelError>;
-    /// The roles of the windows ([`CompStepExec::comp_window_roles`]).
-    fn window_roles(&mut self, ring: &[u64], away: &[u64]) -> Result<(), KernelError>;
+    /// The roles of the windows of one level, or none of any level
+    /// ([`CompStepExec::comp_window_roles`]).
+    fn window_roles(&mut self, roles: Option<&crate::transit::WindowRoles>) -> Result<(), KernelError>;
     /// Opens or closes a window ([`CompStepExec::comp_window`]).
-    fn window(&mut self, on: bool) -> Result<(), KernelError>;
+    fn window(&mut self, at: WindowAt) -> Result<(), KernelError>;
     /// The buffers of `rows` for the transit thread, after the queued passes.
     fn rows_access(&mut self, rows: &[CompRows]) -> Result<crate::transit::RowsAccess, KernelError>;
+    /// The accumulators of the refluxing passes of pair `pair` for the transit thread,
+    /// after the queued passes ([`CompStepExec::comp_iface_access`]).
+    fn iface_access(&mut self, pair: usize) -> Result<crate::transit::RowsAccess, KernelError>;
     /// `more` more data slots and the fields raised to them, when the pool is one that grows
     /// (the new slots hold no patch). Returns whether it grew.
     fn grow_slots(&mut self, more: u64) -> Result<bool, KernelError>;
@@ -275,6 +316,15 @@ pub trait CompDeviceHook<E: CompStepExec> {
         false
     }
     // ==================== own exchange peers: end
+
+    // ==================== load movement: begin (docs/spec/load_queue.md Q-D7)
+    /// Slots of this device's patches of level `l` whose cells the stages read or change without
+    /// a bit of the wall mask: a transit buffer runs no stages, so a window computes neither
+    /// them nor their neighbours there.
+    fn touched(&self, _l: usize) -> Vec<u64> {
+        Vec::new()
+    }
+    // ==================== load movement: end
 }
 
 /// No hooks.
@@ -326,6 +376,10 @@ impl<E: CompStepExec, H: CompDeviceHook<E>> CompDeviceHook<E> for Option<H> {
     fn sends_to(&self, to: u32) -> bool {
         self.as_ref().is_some_and(|h| h.sends_to(to))
     }
+
+    fn touched(&self, l: usize) -> Vec<u64> {
+        self.as_ref().map_or_else(Vec::new, |h| h.touched(l))
+    }
 }
 
 /// Two hooks: at every point the rounds of the first, then those of the second (the open
@@ -372,6 +426,12 @@ impl<E: CompStepExec, A: CompDeviceHook<E>, B: CompDeviceHook<E>> CompDeviceHook
 
     fn sends_to(&self, to: u32) -> bool {
         self.0.sends_to(to) || self.1.sends_to(to)
+    }
+
+    fn touched(&self, l: usize) -> Vec<u64> {
+        let mut v = self.0.touched(l);
+        v.extend(self.1.touched(l));
+        v
     }
 }
 
@@ -466,19 +526,25 @@ where
 
     fn transit_inputs(&mut self, l: usize) -> Result<crate::transit::TransitInputs, KernelError> {
         self.ms.sync(&mut self.ex, &mut self.f)?;
-        crate::transit::inputs(&mut self.ex, &mut self.f, &self.ms, l)
+        let mut inp = crate::transit::inputs(&mut self.ex, &mut self.f, &self.ms, l)?;
+        inp.not_plain(&self.hook.touched(l));
+        Ok(inp)
     }
 
-    fn window_roles(&mut self, ring: &[u64], away: &[u64]) -> Result<(), KernelError> {
-        self.ex.comp_window_roles(&mut self.f, ring, away)
+    fn window_roles(&mut self, roles: Option<&crate::transit::WindowRoles>) -> Result<(), KernelError> {
+        self.ex.comp_window_roles(&mut self.f, roles)
     }
 
-    fn window(&mut self, on: bool) -> Result<(), KernelError> {
-        self.ex.comp_window(&mut self.f, on)
+    fn window(&mut self, at: WindowAt) -> Result<(), KernelError> {
+        self.ex.comp_window(&mut self.f, at)
     }
 
     fn rows_access(&mut self, rows: &[CompRows]) -> Result<crate::transit::RowsAccess, KernelError> {
         self.ex.comp_rows_access(&mut self.f, rows)
+    }
+
+    fn iface_access(&mut self, pair: usize) -> Result<crate::transit::RowsAccess, KernelError> {
+        self.ex.comp_iface_access(&mut self.f, pair)
     }
 
     fn grow_slots(&mut self, more: u64) -> Result<bool, KernelError> {
@@ -617,6 +683,8 @@ fn check_devices(devs: &[&mut dyn CompStepDevice], who: &str) -> Result<(), Kern
 /// prepared ([`CompMultiStep::prepare`]) for the same derive.
 pub fn links(devs: &mut [&mut dyn CompStepDevice]) -> Result<CompLinks, KernelError> {
     check_devices(devs, "comp_devices::links")?;
+    // the messages of the new tree have other sizes
+    crate::stage::drop_bytes();
     let derived = devs[0].state().derived().clone();
     let nd = devs.len();
     let mut out = CompLinks::default();
@@ -736,9 +804,11 @@ pub struct Lane {
     /// devices: `threads` unless set otherwise.
     pub buffer_threads: usize,
     // ==================== async load movement: end
-    plan: crate::transit::TransitPlan,
+    /// The plan of the windows of every level (one empty plan while there is none): never empty.
+    plans: Vec<crate::transit::TransitPlan>,
     // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
-    /// Host memory for the rows of the plan that wait outside the home's fields.
+    /// Host memory for the rows of the plans that wait outside the home's fields: one window is
+    /// open at a time, so the plans share it.
     side: Option<crate::transit::SideRows>,
     /// Bytes of side rows the host did not give the last plan, which was then made anew
     /// without side rows.
@@ -754,21 +824,27 @@ impl Lane {
             exec,
             threads,
             buffer_threads: threads,
-            plan: Default::default(),
+            plans: vec![Default::default()],
             side: None,
             side_refused: 0,
         }
     }
 
-    /// The plan of the current patch list.
+    /// The plan of the finest level of the current patch list.
     pub fn plan(&self) -> &crate::transit::TransitPlan {
-        &self.plan
+        self.plans.last().expect("a lane has a plan")
     }
 
-    /// Drops the plan (before a regrid, which takes the free slots its rows wait in) and
-    /// gives back the memory of its side rows: nothing moves until the next [`plan_lane`].
+    /// The plans of every level of the current patch list (one empty plan before the first
+    /// [`plan_lane`]).
+    pub fn plans(&self) -> &[crate::transit::TransitPlan] {
+        &self.plans
+    }
+
+    /// Drops the plans (before a regrid, which takes the free slots their rows wait in) and
+    /// gives back the memory of their side rows: nothing moves until the next [`plan_lane`].
     pub fn release(&mut self) {
-        self.plan = Default::default();
+        self.plans = vec![Default::default()];
         self.side = None;
     }
 
@@ -786,15 +862,26 @@ impl Lane {
     // ==================== side rows: end
 }
 
-/// Plans the lane for the current tree (after every derive, with its [`links`]): at most
-/// `max_moved` patches of the finest level that the home owns, in chunks that fit the lane's
-/// buffer, and their roles in the windows on the home. Nothing moves on a tree of one level,
-/// without the AA layout, or when no patch may move ([`crate::transit::plan`]). The rows that
-/// wait during a window lie in the slots of the home's fields that hold no patch now: the
-/// plan is good until the next derive. Those that find no slot lie in at most `side_bytes`
-/// bytes of host memory that the lane takes for them until [`Lane::release`] (14.50), when
-/// the home's rows are in host memory.
+/// [`plan_lane_levels`] for the windows of the finest level alone: at most `max_moved` of its
+/// patches move. Nothing moves on a tree of one level.
 pub fn plan_lane(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lane: &mut Lane, max_moved: u64, side_bytes: u64) -> Result<(), KernelError> {
+    let nl = devs.first().map_or(0, |d| d.state().derived().n_levels());
+    let mut most = vec![0; nl];
+    if nl > 1 {
+        most[nl - 1] = max_moved;
+    }
+    plan_lane_levels(devs, links, lane, &most, side_bytes)
+}
+
+/// Plans the lane for the current tree (after every derive, with its [`links`]): at most
+/// `max_moved[l]` patches of level `l` that the home owns, in chunks that fit the lane's
+/// buffer, and their roles in the windows of the level on the home. Nothing moves without the AA
+/// layout, or when no patch may move ([`crate::transit::plan`]). The rows that wait during a
+/// window lie in the slots of the home's fields that hold no patch now (one window is open at a
+/// time, so every level uses the same slots): the plans are good until the next derive. Those
+/// that find no slot lie in at most `side_bytes` bytes of host memory that the lane takes for
+/// them until [`Lane::release`] (14.50), when the home's rows are in host memory.
+pub fn plan_lane_levels(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lane: &mut Lane, max_moved: &[u64], side_bytes: u64) -> Result<(), KernelError> {
     let who = "comp_devices::plan_lane";
     check_devices(devs, who)?;
     if lane.home >= devs.len() {
@@ -802,14 +889,13 @@ pub fn plan_lane(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lane: 
     }
     let dev = &mut *devs[lane.home];
     let nl = dev.state().derived().n_levels();
-    if links.levels.len() != nl {
+    if links.levels.len() != nl || max_moved.len() != nl {
         return Err(KernelError::invalid(format!("{who}: the lists are of another tree")));
     }
-    lane.plan = Default::default();
-    lane.side = None;
+    lane.release();
     lane.side_refused = 0;
-    dev.window_roles(&[], &[])?;
-    if nl < 2 || max_moved == 0 || !dev.aa() {
+    dev.window_roles(None)?;
+    if max_moved.iter().all(|&m| m == 0) || !dev.aa() {
         return Ok(());
     }
     // with the Spalart-Allmaras model nu~ and the wall distance move with the patches
@@ -821,14 +907,65 @@ pub fn plan_lane(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lane: 
             lane.exec.rows()
         )));
     }
-    let l = nl - 1;
-    let mut inp = dev.transit_inputs(l)?;
     // side rows are host memory beside rows in host memory (14.50)
     let side_bytes = if dev.rows_access(rows.down_rows())?.in_host() { side_bytes } else { 0 };
-    // the slots of the home in the exchanges inside a window
-    let me = lane.home as u32;
+    let (me, cap) = (lane.home as u32, lane.exec.capacity());
+    let mut plans: Vec<crate::transit::TransitPlan> = vec![Default::default(); nl];
+    // the rows the side memory has for the plans so far: in all, and held results
+    let need = |plans: &[crate::transit::TransitPlan]| {
+        let held = plans.iter().map(|p| p.side_held).max().unwrap_or(0);
+        (plans.iter().map(|p| p.side_rows()).max().unwrap_or(0) - held, held)
+    };
+    // the finest level first: it has the most windows
+    for l in (0..nl).rev().filter(|&l| max_moved[l] > 0) {
+        plans[l] = plan_level(dev, links, me, l, cap, max_moved[l], side_bytes)?;
+        let (kept, held) = need(&plans);
+        if crate::transit::SideRows::bytes_of(rows, kept, held) > side_bytes {
+            // the memory for the rows of both plans is more than either asks for
+            plans[l] = plan_level(dev, links, me, l, cap, max_moved[l], 0)?;
+        }
+    }
+    // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
+    let (kept, held) = need(&plans);
+    if kept + held > 0 {
+        match crate::transit::SideRows::new(rows, kept, held) {
+            Ok(side) => lane.side = Some(side),
+            Err(_) => {
+                // the host does not give the memory: the plans the free slots alone allow
+                lane.side_refused = crate::transit::SideRows::bytes_of(rows, kept, held);
+                for l in (0..nl).filter(|&l| plans[l].side_rows() > 0).collect::<Vec<_>>() {
+                    plans[l] = plan_level(dev, links, me, l, cap, max_moved[l], 0)?;
+                }
+            }
+        }
+    }
+    // ==================== side rows: end
+    for p in plans.iter().filter(|p| !p.is_empty()) {
+        dev.window_roles(Some(&p.roles()))?;
+    }
+    lane.plans = plans;
+    Ok(())
+}
+
+/// The plan of the windows of level `l` of device `me` ([`crate::transit::plan`]). A pool that
+/// grows does so for the rows that wait as it does for a regrid.
+fn plan_level(
+    dev: &mut dyn CompStepDevice,
+    links: &CompLinks,
+    me: u32,
+    l: usize,
+    capacity: u64,
+    max_moved: u64,
+    side_bytes: u64,
+) -> Result<crate::transit::TransitPlan, KernelError> {
+    let inp = dev.transit_inputs(l)?;
+    // the slots of the home in the exchanges inside a window: that of the refluxing lies in
+    // the windows of two steps alone (load_queue.md Q-D7)
     let mut barred = Vec::new();
     for x in [Exchange::Macro(l), Exchange::Push(l), Exchange::Post(l), Exchange::Faces(l), Exchange::Reflux(l)] {
+        if inp.steps != 2 && matches!(x, Exchange::Reflux(_)) {
+            continue;
+        }
         for k in links.of(x) {
             if k.from == me {
                 barred.extend_from_slice(&k.send);
@@ -838,38 +975,26 @@ pub fn plan_lane(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lane: 
             }
         }
     }
-    let mut plan = crate::transit::plan(l, &inp, &barred, lane.exec.capacity(), max_moved, side_bytes)?;
+    let plan = crate::transit::plan(l, &inp, &barred, capacity, max_moved, side_bytes)?;
     if plan.short && dev.grow_slots(plan.wanted - plan.free)? {
-        // a pool that grows: it grows for the rows that wait as it does for a regrid
-        inp = dev.transit_inputs(l)?;
-        plan = crate::transit::plan(l, &inp, &barred, lane.exec.capacity(), max_moved, side_bytes)?;
+        let inp = dev.transit_inputs(l)?;
+        return crate::transit::plan(l, &inp, &barred, capacity, max_moved, side_bytes);
     }
-    // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
-    if plan.side_rows() > 0 {
-        match crate::transit::SideRows::new(plan.rows, plan.side_kept, plan.side_held) {
-            Ok(side) => lane.side = Some(side),
-            Err(_) => {
-                // the host does not give the memory: the plan the free slots alone allow
-                lane.side_refused = plan.side_bytes();
-                plan = crate::transit::plan(l, &inp, &barred, lane.exec.capacity(), max_moved, 0)?;
-            }
-        }
-    }
-    // ==================== side rows: end
-    dev.window_roles(&plan.ring, &plan.away)?;
-    lane.plan = plan;
-    Ok(())
+    Ok(plan)
 }
 
 /// The home's end of a lane during a step.
 struct HomeEnd<'a> {
-    plan: &'a crate::transit::TransitPlan,
-    /// The side rows of the plan (14.50).
+    /// The plans by level.
+    plans: &'a [crate::transit::TransitPlan],
+    /// The side rows of the plans (14.50).
     side: Option<&'a crate::transit::SideRows>,
     threads: usize,
-    tx: Sender<crate::transit::WindowJob>,
+    /// The jobs: the level of the window and its rows.
+    tx: Sender<(usize, crate::transit::WindowJob)>,
     rx: Receiver<Result<WindowDone, KernelError>>,
-    open: bool,
+    /// The level whose window is open.
+    open: Option<usize>,
     /// When the open window began.
     since: Instant,
 }
@@ -882,16 +1007,16 @@ struct WindowDone {
 /// The buffer's thread of a lane: one window after the other until the home's thread ends.
 fn transit_thread(
     exec: &mut dyn crate::transit::TransitExec,
-    plan: &crate::transit::TransitPlan,
+    plans: &[crate::transit::TransitPlan],
     threads: usize,
-    rx: Receiver<crate::transit::WindowJob>,
+    rx: Receiver<(usize, crate::transit::WindowJob)>,
     tx: Sender<Result<WindowDone, KernelError>>,
 ) {
-    while let Ok(mut job) = rx.recv() {
+    while let Ok((l, mut job)) = rx.recv() {
         let mut tt = crate::transit::TransitTimes::default();
         // SAFETY: until it has this thread's answer, the home's thread runs only the passes
         // and exchanges of the window with the plan's roles (window_begin, window_end).
-        let r = unsafe { crate::transit::window_work(exec, plan, &mut job, threads, &mut tt) };
+        let r = unsafe { crate::transit::window_work(exec, &plans[l], &mut job, threads, &mut tt) };
         if let Ok(mut t) = TIMES.lock() {
             t.transit.add(&tt);
         }
@@ -903,61 +1028,91 @@ fn transit_thread(
     }
 }
 
-/// The start of a window on the home's thread: the rows the home's passes will change are
-/// kept, the buffer's thread starts, the home's passes take the window's roles.
-fn window_begin(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize) -> Result<(), KernelError> {
+/// The start of a window of level `l` on the home's thread: the rows the home's passes will
+/// change are kept, the buffer's thread starts, the home's passes take the window's roles.
+fn window_begin(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize, l: usize) -> Result<(), KernelError> {
     let who = "comp_devices::step_transit";
-    let l = h.plan.level;
-    if !dev.aa() || dev.state().parity(l) != 0 {
+    let plan = &h.plans[l];
+    let parity = dev.state().parity(l);
+    if !dev.aa() || (plan.steps == 2 && parity != 0) {
         return Err(KernelError::invalid(format!(
-            "{who}: device {me}: a window of level {l} at parity {} (load movement needs the AA layout and windows that start at parity 0)",
-            dev.state().parity(l)
+            "{who}: device {me}: a window of {} steps of level {l} at parity {parity} (load movement needs the AA layout, and parity 0 at the start of two steps)",
+            plan.steps
         )));
     }
     h.since = Instant::now();
     // the roles first: without them (a prepare since the plan) nothing may start
-    dev.window(true)?;
-    let access = dev.rows_access(h.plan.rows.down_rows())?.with_side(h.side)?;
+    dev.window(WindowAt::Open(l))?;
+    let access = dev.rows_access(plan.rows.down_rows())?.with_side(h.side, plan.side_kept, plan.side_held)?;
     // SAFETY: the fields of this device, whose passes are done (rows_access waited); no other
     // thread uses them now, and the plan is of their patch list (a prepare drops the roles).
     timed(
-        || unsafe { crate::transit::snapshot(&access, h.plan, h.threads) },
+        || unsafe { crate::transit::snapshot(&access, plan, h.threads) },
         |t, s| t.transit.snapshot += s,
     )?;
-    let prm = dev.state().window_params(l)?;
-    let job = crate::transit::WindowJob { access, prm };
-    h.tx.send(job).map_err(|_| KernelError::invalid(format!("{who}: the transit thread of device {me} stopped {PEER_STOPPED}")))?;
-    h.open = true;
+    let win = crate::transit::WindowSteps {
+        parity,
+        n: plan.steps,
+        prm: dev.state().window_params(l)?,
+    };
+    let fine = if plan.ifaces.is_empty() { None } else { Some(dev.iface_access(l - 1)?) };
+    let coarse = if plan.coarse.is_empty() { None } else { Some(dev.iface_access(l)?) };
+    let job = crate::transit::WindowJob { access, fine, coarse, win };
+    h.tx.send((l, job)).map_err(|_| KernelError::invalid(format!("{who}: the transit thread of device {me} stopped {PEER_STOPPED}")))?;
+    h.open = Some(l);
     Ok(())
 }
 
-/// The end of a window on the home's thread: waits for the buffer's thread, then puts back
-/// the results that waited for the home's passes.
-fn window_end(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize) -> Result<(), KernelError> {
+/// Whether the window of level `l` ends before `op`. One of two steps (the finest level) ends
+/// at the exchange of the children; one of a single step after the last pass of the step that
+/// reads the patches' neighbours: the ghosts of the level below are filled from the results
+/// (docs/spec/load_queue.md Q-D7).
+fn window_ends(op: StepOp, l: usize, steps: usize) -> bool {
+    if steps == 2 { op == StepOp::Exchange(Exchange::Children(l)) } else { op == StepOp::Prolong(l + 1) || op == StepOp::Flip(l) }
+}
+
+/// The end of the window of level `l` on the home's thread: waits for the buffer's thread,
+/// then puts back the results that waited for the home's passes.
+fn window_end(dev: &mut dyn CompStepDevice, h: &mut HomeEnd, me: usize, l: usize) -> Result<(), KernelError> {
     let who = "comp_devices::step_transit";
+    let plan = &h.plans[l];
     // the home's own passes of the window are queued: they are done when the rows are asked
     // for, which the time of the open window counts
-    let access = dev.rows_access(h.plan.rows.down_rows())?.with_side(h.side)?;
-    if let Ok(mut t) = TIMES.lock() {
-        t.transit.open += h.since.elapsed().as_secs_f64();
-    }
-    let done = timed(|| h.rx.recv(), |t, s| t.transit.wait += s)
+    let access = dev.rows_access(plan.rows.down_rows())?.with_side(h.side, plan.side_kept, plan.side_held)?;
+    let open = h.since.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let done = h
+        .rx
+        .recv()
         .map_err(|_| KernelError::invalid(format!("{who}: the transit thread of device {me} stopped {PEER_STOPPED}")))??;
-    dev.window(false)?;
+    let wait = t0.elapsed().as_secs_f64();
+    if let Ok(mut t) = TIMES.lock() {
+        t.transit.open += open;
+        t.transit.wait += wait;
+        t.transit.level(l, &crate::transit::LevelTimes {
+            windows: 1,
+            moved: plan.moved(),
+            loaded: plan.loaded(),
+            open,
+            wait,
+        });
+    }
+    dev.window(WindowAt::Shut)?;
     // SAFETY: the fields of this device; the buffer's thread is done with them, the passes too.
     timed(
-        || unsafe { crate::transit::commit(&access, h.plan, h.threads) },
+        || unsafe { crate::transit::commit(&access, plan, h.threads) },
         |t, s| t.transit.commit += s,
     )?;
     dev.range_or(done.range)?;
-    h.open = false;
+    h.open = None;
     Ok(())
 }
 
 /// [`step`] with load movement (14.40): in every window (the two sub-steps of the finest level
-/// between two steps of the level above) the patches of each lane's plan are computed in the
-/// lane's buffer instead of on their home, with the same bits. A lane without a plan moves
-/// nothing; a lane's plan is that of the current tree ([`plan_lane`] after every derive).
+/// between two steps of the level above, one step of any other level) the patches of each lane's
+/// plan of the level are computed in the lane's buffer instead of on their home, with the same
+/// bits. A lane without a plan moves nothing; a lane's plans are those of the current tree
+/// ([`plan_lane_levels`] after every derive).
 pub fn step_transit(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lanes: &mut [Lane]) -> Result<(), KernelError> {
     let who = "comp_devices::step";
     check_devices(devs, who)?;
@@ -980,12 +1135,12 @@ pub fn step_transit(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lan
     // ==================== own exchange peers: end
     let mut ends: Vec<Option<HomeEnd>> = (0..devs.len()).map(|_| None).collect();
     let mut workers = Vec::new();
-    for lane in lanes.iter_mut().filter(|l| !l.plan.is_empty()) {
-        if lane.home >= devs.len() || ends[lane.home].is_some() || lane.plan.level + 1 != nl {
+    for lane in lanes.iter_mut().filter(|l| l.plans.iter().any(|p| !p.is_empty())) {
+        if lane.home >= devs.len() || ends[lane.home].is_some() || lane.plans.len() != nl {
             return Err(KernelError::invalid(format!(
-                "{who}: a lane of device {} with a plan of level {} ({} devices, {nl} levels, one lane per device)",
+                "{who}: a lane of device {} with plans of {} levels ({} devices, {nl} levels, one lane per device)",
                 lane.home,
-                lane.plan.level,
+                lane.plans.len(),
                 devs.len()
             )));
         }
@@ -996,29 +1151,20 @@ pub fn step_transit(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lan
             exec,
             threads,
             buffer_threads,
-            plan,
+            plans,
             side,
             ..
         } = lane;
-        // ==================== side rows: begin (amr_pool.md 14.50, C-D81)
-        let held = side.as_ref().map_or((0, 0), |s| s.rows());
-        if held != (plan.side_kept, plan.side_held) {
-            return Err(KernelError::invalid(format!(
-                "{who}: the lane of device {home} holds memory for {held:?} side rows and its plan has {:?}",
-                (plan.side_kept, plan.side_held)
-            )));
-        }
-        // ==================== side rows: end
         ends[*home] = Some(HomeEnd {
-            plan: &*plan,
+            plans: &*plans,
             side: side.as_ref(),
             threads: *threads,
             tx: job_tx,
             rx: done_rx,
-            open: false,
+            open: None,
             since: Instant::now(),
         });
-        workers.push((&mut **exec, &*plan, *buffer_threads, job_rx, done_tx));
+        workers.push((&mut **exec, &**plans, *buffer_threads, job_rx, done_tx));
     }
     let results: Vec<Result<(), KernelError>> = if devs.len() == 1 && workers.is_empty() {
         // on the calling thread, bound to the device's node for the step and given back after
@@ -1030,7 +1176,7 @@ pub fn step_transit(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, lan
         std::thread::scope(|s| {
             let transit: Vec<_> = workers
                 .into_iter()
-                .map(|(exec, plan, threads, rx, tx)| s.spawn(move || transit_thread(exec, plan, threads, rx, tx)))
+                .map(|(exec, plans, threads, rx, tx)| s.spawn(move || transit_thread(exec, plans, threads, rx, tx)))
                 .collect();
             let handles: Vec<_> = devs
                 .iter_mut()
@@ -1217,6 +1363,8 @@ fn exchange_thread(dev: &mut dyn CompStepDevice, links: &CompLinks, x: Exchange,
             },
             |t, s| *StepTimes::at(&mut t.scatter, me) += s,
         )?;
+        // the memory of the message is there for the next one (load_queue.md Q-D11)
+        crate::stage::give_bytes(packed);
     }
     Ok(())
 }
@@ -1289,15 +1437,16 @@ fn device_step(
     mut home: Option<&mut HomeEnd>,
 ) -> Result<(), KernelError> {
     let me = wire.me;
+    let by_op = std::env::var_os(OP_TIMES).is_some();
     for &op in ops {
         let t0 = Instant::now();
-        // a window of load movement (14.40): from the first pass of the two sub-steps of the
-        // finest level to the exchange of its children
+        // a window of load movement (14.40): from the macroscopic pass of a level with a plan to
+        // its end (`window_ends`); windows of two levels do not overlap
         if let Some(h) = home.as_deref_mut() {
-            if !h.open && op == StepOp::Macro(h.plan.level) {
-                window_begin(dev, h, me)?;
-            } else if h.open && op == StepOp::Exchange(Exchange::Children(h.plan.level)) {
-                window_end(dev, h, me)?;
+            match (h.open, op) {
+                (None, StepOp::Macro(l)) if !h.plans[l].is_empty() => window_begin(dev, h, me, l)?,
+                (Some(l), _) if window_ends(op, l, h.plans[l].steps) => window_end(dev, h, me, l)?,
+                _ => {}
             }
         }
         match op {
@@ -1310,14 +1459,23 @@ fn device_step(
                 hooks_thread(dev, links, HookPoint::Pass(op), wire)?;
             }
         }
+        if by_op {
+            timed(|| dev.sync(), |t, s| *StepTimes::at(&mut t.sync, me) += s)?;
+            if let Ok(mut t) = TIMES.lock() {
+                t.op((me, op_level(op), op_kind(op)), t0.elapsed().as_secs_f64());
+            }
+        }
         if me == 0 {
             if let Ok(mut t) = TIMES.lock() {
                 *StepTimes::at(&mut t.level, op_level(op)) += t0.elapsed().as_secs_f64();
             }
         }
     }
-    if home.is_some_and(|h| h.open) {
-        return Err(KernelError::invalid(format!("comp_devices::step: device {me}: a window of load movement was left open")));
+    if let Some(h) = home {
+        if let Some(l) = h.open {
+            return Err(KernelError::invalid(format!("comp_devices::step: device {me}: a window of level {l} was left open")));
+        }
+        dev.window(WindowAt::Done)?;
     }
     hooks_thread(dev, links, HookPoint::End, wire)?;
     timed(|| dev.end_step(), |t, s| *StepTimes::at(&mut t.run, me) += s)

@@ -73,3 +73,23 @@ extern "C" int32_t lbm_pool_gpu_scatter_rows(int32_t device, void* base, uint64_
                 const_cast<uint8_t*>(static_cast<const uint8_t*>(packed)), false,
                 "lbm_pool_gpu_scatter_rows");
 }
+
+extern "C" int32_t lbm_pool_gpu_rows_queue(int32_t device, void* stream, void* base,
+                                           uint64_t row_bytes, uint64_t n_rows,
+                                           const uint64_t* slots, uint64_t n, void* packed,
+                                           int32_t gather, uint32_t* bad) {
+    const char* who = "lbm_pool_gpu_rows_queue";
+    if (n == 0) return LBM_OK;
+    if (!stream || !base || !slots || !packed || !bad || row_bytes == 0) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: null argument or empty rows", who);
+    }
+    LBM_CUDA_CHECK(cudaSetDevice(device));
+    const uint64_t total = n * lbm::pool::row_units(row_bytes);
+    uint64_t blocks = (total + kThreads - 1) / kThreads;
+    if (blocks > kMaxBlocks) blocks = kMaxBlocks;
+    rows_kernel<<<(unsigned)blocks, kThreads, 0, (cudaStream_t)stream>>>(
+        static_cast<uint8_t*>(base), row_bytes, n_rows, slots, n, static_cast<uint8_t*>(packed),
+        gather != 0, bad);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? LBM_OK : lbm::cuda_fail(e, who);
+}

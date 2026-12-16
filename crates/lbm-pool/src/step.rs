@@ -395,7 +395,7 @@ fn schedule_level(out: &mut Vec<StepOp>, n_levels: usize, reflux: bool, comp: bo
     // 1, 2: macro, then the ghosts of the level below
     out.push(StepOp::Macro(l));
     out.push(StepOp::Exchange(Exchange::Macro(l)));
-    if finer {
+    if finer && !comp {
         out.push(StepOp::Prolong(l + 1));
     }
     // 3: phase (b), the pushed values to their owners, (the energy,) the buffers swap
@@ -406,6 +406,12 @@ fn schedule_level(out: &mut Vec<StepOp>, n_levels: usize, reflux: bool, comp: bo
         out.push(StepOp::Flux(l));
         out.push(StepOp::Exchange(Exchange::Faces(l)));
         out.push(StepOp::Energy(l));
+        // the ghosts of the level below read M of this level alone, which the passes since
+        // Macro(l) leave as it is: after them a window of load movement of this level is closed
+        // (docs/spec/load_queue.md Q-D7), and before the flip the force is still the step's
+        if finer {
+            out.push(StepOp::Prolong(l + 1));
+        }
     }
     out.push(StepOp::Flip(l));
     // 4: fine pass of the pair with the level above

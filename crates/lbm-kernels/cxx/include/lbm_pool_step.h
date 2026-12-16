@@ -29,6 +29,9 @@ extern "C" {
 // far; AWAY, a patch another buffer computes, which the passes skip.
 #define LBM_POOL_SLOT_RING 4
 #define LBM_POOL_SLOT_AWAY 5
+// A covered patch in a transit buffer (docs/spec/load_queue.md Q-D8): covered for the refluxing,
+// valid to the depths of RING for the passes.
+#define LBM_POOL_SLOT_COVERED_RING 6
 // ==================== load movement: end
 
 // The refluxing passes (lbm/reflux.h): arg is the fine sub step (0, 1) for FINE, nonzero for

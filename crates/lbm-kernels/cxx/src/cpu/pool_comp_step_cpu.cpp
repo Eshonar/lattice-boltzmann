@@ -148,9 +148,10 @@ int restrict_range(const lbm_pool_comp_fields& f, const S& st, const lbm_comp_pa
 template <class S>
 int reflux_range(const lbm_pool_tree_view& t, const lbm_pool_comp_fields& f, const S& st,
                  int pass, int arg, int cpar, int fpar, bool energy, const uint64_t* nodes,
-                 uint64_t begin, uint64_t end, double* acc, int64_t* eacc, uint32_t n_child,
-                 const char* who) {
-    for (uint64_t i = begin; i < end; ++i) {
+                 const uint64_t* at, uint64_t begin, uint64_t end, double* acc, int64_t* eacc,
+                 uint32_t n_child, const char* who) {
+    for (uint64_t k = begin; k < end; ++k) {
+        const uint64_t i = at ? at[k] : k;
         const lbm::pool::CompInterface it = lbm::pool::comp_interface_of(t, f, nodes[i]);
         if (!it.valid) return outside(i, "(interface) reads or writes", who);
         double* a = acc + i * (uint64_t)lbm::REFLUX_K * lbm::PATCH_CELLS;
@@ -158,6 +159,36 @@ int reflux_range(const lbm_pool_tree_view& t, const lbm_pool_comp_fields& f, con
         for (uint32_t c = 0; c < (uint32_t)lbm::PATCH_CELLS; ++c) {
             lbm::pool::comp_reflux_at(f, f.nbr, st, pass, arg, cpar, fpar, energy, it, a, ea,
                                       n_child, c);
+        }
+    }
+    return LBM_OK;
+}
+
+template <class S>
+int moved_fine_range(const lbm_pool_comp_fields& f, const S& st, int sub, int fpar, bool energy,
+                     const lbm_pool_moved_iface* ifaces, uint64_t begin, uint64_t end,
+                     double* acc, int64_t* eacc, const char* who) {
+    for (uint64_t i = begin; i < end; ++i) {
+        if (!lbm::pool::comp_moved_ok(f, ifaces[i])) return outside(i, "(interface) reads", who);
+        double* a = acc + i * 4u * (uint64_t)lbm::PATCH_CELLS;
+        int64_t* ea = eacc + i * (uint64_t)lbm::PATCH_CELLS;
+        for (uint32_t c = 0; c < (uint32_t)lbm::PATCH_CELLS; ++c) {
+            lbm::pool::comp_moved_fine_at(f, f.nbr, st, sub, fpar, energy, ifaces[i], a, ea, c);
+        }
+    }
+    return LBM_OK;
+}
+
+template <class S>
+int moved_coarse_range(const lbm_pool_comp_fields& f, const S& st, int cpar, bool energy,
+                       const int64_t* slots, uint64_t begin, uint64_t end, double* acc,
+                       int64_t* eacc, const char* who) {
+    for (uint64_t i = begin; i < end; ++i) {
+        if (!lbm::pool::comp_slot_ok(f, slots[i])) return outside(i, "(interface) reads", who);
+        double* a = acc + i * 4u * (uint64_t)lbm::PATCH_CELLS;
+        int64_t* ea = eacc + i * (uint64_t)lbm::PATCH_CELLS;
+        for (uint32_t c = 0; c < (uint32_t)lbm::PATCH_CELLS; ++c) {
+            lbm::pool::comp_moved_coarse_at(f, f.nbr, st, cpar, energy, (size_t)slots[i], a, ea, c);
         }
     }
     return LBM_OK;
@@ -302,7 +333,8 @@ extern "C" int32_t lbm_pool_cpu_comp_reflux(const lbm_pool_tree_view* t,
                                             const lbm_pool_comp_fields* f, int32_t pass,
                                             int32_t arg, int32_t coarse_parity,
                                             int32_t fine_parity, const uint64_t* nodes,
-                                            uint64_t begin, uint64_t end, double* acc,
+                                            const uint64_t* at, uint64_t begin, uint64_t end,
+                                            double* acc,
                                             int64_t* eacc, const lbm_comp_params* params,
                                             uint32_t n_child) {
     const char* who = "lbm_pool_cpu_comp_reflux";
@@ -328,14 +360,70 @@ extern "C" int32_t lbm_pool_cpu_comp_reflux(const lbm_pool_tree_view* t,
     const bool energy = lbm::comp::dual(*params);
     if (params->storage == LBM_STORAGE_INT64) {
         return reflux_range(*t, *f, lbm::pool::CompIntSlots{}, pass, arg, coarse_parity,
-                            fine_parity, energy, nodes, begin, end, acc, eacc, n_child, who);
+                            fine_parity, energy, nodes, at, begin, end, acc, eacc, n_child, who);
     }
     if (params->storage == LBM_STORAGE_FX64) {
         return reflux_range(*t, *f, lbm::StorageFx64(params->frac), pass, arg, coarse_parity,
-                            fine_parity, energy, nodes, begin, end, acc, eacc, n_child, who);
+                            fine_parity, energy, nodes, at, begin, end, acc, eacc, n_child, who);
     }
     return reflux_range(*t, *f, lbm::StorageFp64{}, pass, arg, coarse_parity, fine_parity, energy,
-                        nodes, begin, end, acc, eacc, n_child, who);
+                        nodes, at, begin, end, acc, eacc, n_child, who);
+}
+
+extern "C" int32_t lbm_pool_cpu_comp_moved_fine(const lbm_pool_comp_fields* f, int32_t sub,
+                                                int32_t fine_parity,
+                                                const lbm_pool_moved_iface* ifaces,
+                                                uint64_t begin, uint64_t end, double* acc,
+                                                int64_t* eacc, const lbm_comp_params* params) {
+    const char* who = "lbm_pool_cpu_comp_moved_fine";
+    if (int rc = check_fields(f, who)) return rc;
+    if (int rc = check_parity(fine_parity, who)) return rc;
+    if (int rc = check_range(begin, end, who)) return rc;
+    if (sub != 0 && sub != 1) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: sub step %d", who, sub);
+    }
+    if (int rc = check_comp(params, who)) return rc;
+    if (begin == end) return LBM_OK;
+    if (!ifaces || !acc || !eacc) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: a list or accumulator is null", who);
+    }
+    const bool energy = lbm::comp::dual(*params);
+    if (params->storage == LBM_STORAGE_INT64) {
+        return moved_fine_range(*f, lbm::pool::CompIntSlots{}, sub, fine_parity, energy, ifaces,
+                                begin, end, acc, eacc, who);
+    }
+    if (params->storage == LBM_STORAGE_FX64) {
+        return moved_fine_range(*f, lbm::StorageFx64(params->frac), sub, fine_parity, energy,
+                                ifaces, begin, end, acc, eacc, who);
+    }
+    return moved_fine_range(*f, lbm::StorageFp64{}, sub, fine_parity, energy, ifaces, begin, end,
+                            acc, eacc, who);
+}
+
+extern "C" int32_t lbm_pool_cpu_comp_moved_coarse(const lbm_pool_comp_fields* f,
+                                                  int32_t coarse_parity, const int64_t* slots,
+                                                  uint64_t begin, uint64_t end, double* acc,
+                                                  int64_t* eacc, const lbm_comp_params* params) {
+    const char* who = "lbm_pool_cpu_comp_moved_coarse";
+    if (int rc = check_fields(f, who)) return rc;
+    if (int rc = check_parity(coarse_parity, who)) return rc;
+    if (int rc = check_range(begin, end, who)) return rc;
+    if (int rc = check_comp(params, who)) return rc;
+    if (begin == end) return LBM_OK;
+    if (!slots || !acc || !eacc) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: a list or accumulator is null", who);
+    }
+    const bool energy = lbm::comp::dual(*params);
+    if (params->storage == LBM_STORAGE_INT64) {
+        return moved_coarse_range(*f, lbm::pool::CompIntSlots{}, coarse_parity, energy, slots,
+                                  begin, end, acc, eacc, who);
+    }
+    if (params->storage == LBM_STORAGE_FX64) {
+        return moved_coarse_range(*f, lbm::StorageFx64(params->frac), coarse_parity, energy, slots,
+                                  begin, end, acc, eacc, who);
+    }
+    return moved_coarse_range(*f, lbm::StorageFp64{}, coarse_parity, energy, slots, begin, end,
+                              acc, eacc, who);
 }
 
 extern "C" int32_t lbm_pool_cpu_comp_move(const lbm_pool_tree_view* t,

@@ -469,13 +469,13 @@ pub(crate) struct DevRows {
     pub n_rows: u64,
 }
 
-fn packed_len(bufs: &[u64], n: usize) -> usize {
+pub(crate) fn packed_len(bufs: &[u64], n: usize) -> usize {
     bufs.iter().map(|&b| b as usize * n).sum()
 }
 
 /// Bytes of packed rows one thread of an exchange copies at least: a message of a few
 /// megabytes is copied sooner than threads for it are started.
-const EXCHANGE_GRAIN_BYTES: u64 = 4 << 20;
+pub(crate) const EXCHANGE_GRAIN_BYTES: u64 = 4 << 20;
 
 /// The split of the copy of `n` rows of `row_bytes` between a buffer and packed rows: at most
 /// the threads of `split`, ranges of at least [`EXCHANGE_GRAIN_BYTES`].
@@ -503,7 +503,7 @@ pub(crate) fn host_gather(
     let n = slots.len();
     let len = packed_len(&bufs.iter().map(|b| b.row_bytes).collect::<Vec<_>>(), n);
     // not filled with zeros first: the copies below write every byte (n rows of every buffer)
-    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut out: Vec<u8> = crate::stage::take_bytes(len);
     let mut at = 0usize;
     for b in bufs {
         let base = RowsPtr(b.base);
