@@ -44,7 +44,8 @@ use lbm_comp::CompParams as RefParams;
 use lbm_core::{FLAG_FLUID, FLAG_INACTIVE, PATCH_CELLS, Q};
 use lbm_ctl::due;
 use lbm_io::config::{
-    CompArithmetic, CompUnits, Field, POOL_BYTES_PER_CELL, POOL_SA_BYTES_PER_CELL, SliceConfig, SliceDataConfig, SurfaceField, TurbulenceModel,
+    CompArithmetic, CompUnits, Field, FineLevels, POOL_BYTES_PER_CELL, POOL_SA_BYTES_PER_CELL,
+    SliceConfig, SliceDataConfig, SurfaceField, TurbulenceModel,
 };
 use lbm_io::vtp::{SurfaceArray, SurfaceMesh, VtpOptions, write_vtp};
 use lbm_io::{
@@ -652,6 +653,11 @@ pub struct CompPoolRun {
     kinds: Vec<PoolDevice>,
     /// The pools and speeds the patches are placed by (`amr_pool.md` 14.39).
     rule: Rule,
+    // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+    /// The speeds followed the steps since the cuts were placed: the next regrid places the
+    /// patches again though its marks change nothing (C-D74).
+    speeds_moved: bool,
+    // ==================== speeds from the steps: end
     /// The cuts of the present placement (C-D51).
     cuts: Cuts,
     devs: Vec<Dev>,
@@ -1258,9 +1264,33 @@ struct Rule {
     /// (`devices.fine_levels = "pools"`), not by the speeds.
     fine_by_pools: bool,
     // ==================== fine levels by the pools: end
+    // ==================== every level by itself: begin (amr_pool.md 14.56, C-D88)
+    /// Every level is placed by itself (`devices.fine_levels = "levels"`).
+    fine_by_levels: bool,
+    // ==================== every level by itself: end
+    // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+    /// The speeds measured on a box of one level at the start (C-D39, C-D78). `speed` starts
+    /// as these and then follows the steps ([`CompPoolRun::follow_steps`]).
+    box_speed: Vec<f64>,
+    /// `speed` follows the busy time of the devices in the steps when the busiest is busier
+    /// than the least busy by more than this part (`devices.balance.tolerance`, with
+    /// `devices.balance.enabled` and measured speeds); `None`: it stays that of the box.
+    follow: Option<f64>,
+    // ==================== speeds from the steps: end
 }
 
 impl Rule {
+    /// How the levels above 0 are placed (`devices.fine_levels`).
+    fn fine(&self) -> FineLevels {
+        if self.fine_by_levels {
+            FineLevels::Levels
+        } else if self.fine_by_pools {
+            FineLevels::Pools
+        } else {
+            FineLevels::Speed
+        }
+    }
+
     /// The slots of each pool less `over` (a pool that grows stays without a limit).
     fn caps_less(&self, over: &[u64]) -> Vec<u64> {
         self.caps
@@ -1329,6 +1359,8 @@ impl Rule {
             }
         ));
         Rule {
+            box_speed: speed.clone(),
+            follow: None,
             speed,
             measured: true,
             caps: sizes.slots,
@@ -1336,6 +1368,7 @@ impl Rule {
             nodes: bound.then_some(sizes.nodes),
             overhead: vec![0; n],
             fine_by_pools: false,
+            fine_by_levels: false,
             budget,
             target_fraction,
         }
@@ -1420,9 +1453,16 @@ impl Outline {
     /// The real patches and all patches of level 0 that each of `nd` devices owns by the cuts
     /// `keys` of the level.
     fn level0_by(&self, keys: &[u64], nd: usize) -> (Vec<u64>, Vec<u64>) {
+        self.level_by(0, keys, nd)
+    }
+
+    /// The real patches and all patches of level `l` that each of `nd` devices owns by the
+    /// cuts `keys` of the level.
+    fn level_by(&self, l: usize, keys: &[u64], nd: usize) -> (Vec<u64>, Vec<u64>) {
+        let finest = self.levels.len() - 1;
         let (mut real, mut listed) = (vec![0u64; nd], vec![0u64; nd]);
         for k in 0..self.list.0.len() {
-            if self.list.0[k] == 0 {
+            if usize::from(self.list.0[k]).min(finest) == l {
                 let d = keys.iter().filter(|&&c| c <= self.list.1[k]).count();
                 listed[d] += 1;
                 if self.list.2[k] == REAL {
@@ -1437,7 +1477,12 @@ impl Outline {
     /// those of the devices before it in Morton order: cut `d` is the key of the first real
     /// patch past the devices `0..=d`, key 0 when they own none and the end when they own all.
     fn level0_cuts(&self, x: &[u64]) -> Vec<u64> {
-        let real = &self.real[0];
+        self.level_cuts(0, x)
+    }
+
+    /// [`Outline::level0_cuts`] of level `l`.
+    fn level_cuts(&self, l: usize, x: &[u64]) -> Vec<u64> {
+        let real = &self.real[l];
         let mut rank = 0u64;
         x[..x.len().saturating_sub(1)]
             .iter()
@@ -1499,7 +1544,14 @@ fn shifted_by(c: u64, l: usize) -> u64 {
 /// With `by_pools` (C-D77) the levels above 0 go by the pools alone: the devices take the
 /// curve from the end whose device is the faster, each as much as its pool holds, so no cut
 /// goes through these levels while they fit one device.
-fn rule_p(o: &Outline, caps: &[u64], speed: &[f64], level0: Level0<'_>, by_pools: bool) -> Result<Option<Owners>, SimError> {
+fn rule_p(
+    o: &Outline,
+    caps: &[u64],
+    speed: &[f64],
+    level0: Level0<'_>,
+    fine: FineLevels,
+) -> Result<Option<Owners>, SimError> {
+    let by_pools = fine == FineLevels::Pools;
     let nd = caps.len();
     let listed = o.listed();
     if nd <= 1 {
@@ -1516,6 +1568,11 @@ fn rule_p(o: &Outline, caps: &[u64], speed: &[f64], level0: Level0<'_>, by_pools
         Level0::Given(x) => Some(o.level0_cuts(x)),
         Level0::Free => None,
     };
+    // ==================== every level by itself: begin (amr_pool.md 14.56, C-D88)
+    if fine == FineLevels::Levels {
+        return by_levels(o, caps, speed, keys0);
+    }
+    // ==================== every level by itself: end
     let (work0, listed0) = match &keys0 {
         Some(k) => o.level0_by(k, nd),
         None => (vec![0; nd], vec![0; nd]),
@@ -1656,6 +1713,106 @@ fn rule_p(o: &Outline, caps: &[u64], speed: &[f64], level0: Level0<'_>, by_pools
         owned: (0..nd).map(|d| listed0[d] + fine[d]).collect(),
     }))
 }
+
+// ==================== every level by itself: begin (amr_pool.md 14.56, C-D88)
+/// Rule P with every level by itself (C-D88): the real patches of a level, in Morton order, are
+/// split by the speeds of the devices ([`place::split_by_speed`]), so every substep of the
+/// level takes the devices the same time; the patches of one level all ask for the same work.
+/// The finest level is placed first and the coarser ones in the slots that remain: where a
+/// pool binds, it is the finer level that keeps its shares. `keys0`: the cuts of level 0 when
+/// it keeps them or was given them (its patches then take their slots first), else level 0
+/// is placed as the other levels, last. A level without real patches takes the cuts of the
+/// nearest finer level with some (3 bits less a level), or of the nearest coarser one. The
+/// cuts differ from level to level: between them a patch and the patch that covers it lie on
+/// different devices. `None` when the patches do not fit.
+fn by_levels(
+    o: &Outline,
+    caps: &[u64],
+    speed: &[f64],
+    keys0: Option<Vec<u64>>,
+) -> Result<Option<Owners>, SimError> {
+    let nd = caps.len();
+    let nl = o.levels.len();
+    let mut room = caps.to_vec();
+    let mut owned = vec![0u64; nd];
+    let mut keys: Vec<Option<Vec<u64>>> = vec![None; nl];
+    // the patches of level `l` by the cuts `k` take their slots; false when a pool is short
+    let mut take = |l: usize, k: &[u64], room: &mut [u64]| -> bool {
+        let (_, listed) = o.level_by(l, k, nd);
+        for d in 0..nd {
+            match room[d].checked_sub(listed[d]) {
+                Some(r) => room[d] = r,
+                None => return false,
+            }
+            owned[d] += listed[d];
+        }
+        true
+    };
+    let first = if let Some(k0) = keys0 {
+        if !take(0, &k0, &mut room) {
+            return Ok(None);
+        }
+        keys[0] = Some(k0);
+        1
+    } else {
+        0
+    };
+    for l in (first..nl).rev() {
+        let level = o.levels[l];
+        if level.real == 0 {
+            continue;
+        }
+        let holds: Vec<u64> = (0..nd)
+            .map(|d| level.real_in(room[d]).min(level.real))
+            .collect();
+        let Some(x) = place::split_by_speed(level.real, &holds, speed) else {
+            return Ok(None);
+        };
+        let k = o.level_cuts(l, &x);
+        if !take(l, &k, &mut room) {
+            return Ok(None);
+        }
+        keys[l] = Some(k);
+    }
+    // the levels without real patches: from the finer side first, then from the coarser one
+    for l in (0..nl.saturating_sub(1)).rev() {
+        if keys[l].is_none()
+            && let Some(finer) = &keys[l + 1]
+        {
+            let k: Vec<u64> = finer
+                .iter()
+                .map(|&c| if c == u64::MAX { c } else { c >> 3 })
+                .collect();
+            if !take(l, &k, &mut room) {
+                return Ok(None);
+            }
+            keys[l] = Some(k);
+        }
+    }
+    for l in 1..nl {
+        if keys[l].is_none()
+            && let Some(coarser) = &keys[l - 1]
+        {
+            let k: Vec<u64> = coarser.iter().map(|&c| shifted(c)).collect();
+            if !take(l, &k, &mut room) {
+                return Ok(None);
+            }
+            keys[l] = Some(k);
+        }
+    }
+    let Some(keys) = keys.into_iter().collect::<Option<Vec<_>>>() else {
+        // no level has a real patch: device 0 takes the list
+        let cuts = Cuts::new(nd as u32, vec![vec![u64::MAX; nd - 1]; nl])?;
+        let mut owned = vec![0u64; nd];
+        owned[0] = o.listed();
+        return Ok((o.listed() <= caps[0]).then_some(Owners { cuts, owned }));
+    };
+    Ok(Some(Owners {
+        cuts: Cuts::new(nd as u32, keys)?,
+        owned,
+    }))
+}
+// ==================== every level by itself: end
 
 /// The outline of the tree of `main`, as it is or, with `change`, as the change its marks ask
 /// for leaves it, found on `trial` (which becomes that tree; `main` is only read), with the
@@ -2008,7 +2165,7 @@ fn first_cuts(setup: &Setup, raws: &mut [RawDev], o: &Outline, rule: &Rule) -> R
         } else {
             None
         };
-        let Some(sp) = rule_p(o, &caps, &rule.speed, x0.as_deref().map_or(Level0::Free, Level0::Given), rule.fine_by_pools)? else {
+        let Some(sp) = rule_p(o, &caps, &rule.speed, x0.as_deref().map_or(Level0::Free, Level0::Given), rule.fine())? else {
             rounds.push(format!("round {round}: the patches do not fit pools of {caps:?} slots"));
             break;
         };
@@ -2807,6 +2964,8 @@ impl CompPoolRun {
                 rule
             }
             Some((_, slots)) => Rule {
+                box_speed: speed.clone(),
+                follow: None,
                 speed,
                 measured: false,
                 caps: slots.map_or_else(|| vec![NO_CAP; nd], <[u64]>::to_vec),
@@ -2816,11 +2975,17 @@ impl CompPoolRun {
                 budget,
                 target_fraction,
                 fine_by_pools: false,
+                fine_by_levels: false,
             },
         };
         // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
-        rule.fine_by_pools = config.devices.fine_levels == lbm_io::config::FineLevels::Pools;
+        rule.fine_by_pools = config.devices.fine_levels == FineLevels::Pools;
+        rule.fine_by_levels = config.devices.fine_levels == FineLevels::Levels;
         // ==================== fine levels by the pools: end
+        // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+        let balance = &config.devices.balance;
+        rule.follow = (rule.measured && balance.enabled && nd > 1).then_some(balance.tolerance);
+        // ==================== speeds from the steps: end
         // ==================== load movement: begin (amr_pool.md 14.40)
         // the buffer before the pools are made whole: its device holds both
         let transit = match lane {
@@ -2932,6 +3097,7 @@ impl CompPoolRun {
             commands,
             kinds: devices.to_vec(),
             rule,
+            speeds_moved: false,
             cuts,
             devs,
             links,
@@ -4138,7 +4304,12 @@ impl CompPoolRun {
         // pool would take what its pool holds less the copies of the present cuts, which the
         // new cuts change again: the cuts moved a little at every such regrid (14.44), and
         // with them the walls of every device
-        if unchanged {
+        // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+        // speeds that followed the steps since the cuts were placed are not those the cuts
+        // were placed for: this regrid places again
+        let moved = std::mem::take(&mut self.speeds_moved);
+        // ==================== speeds from the steps: end
+        if unchanged && !moved {
             return Ok(Placed::Fit(self.cuts.clone()));
         }
         // ==================== kept cuts: end
@@ -4163,7 +4334,7 @@ impl CompPoolRun {
         while round < PLACE_ROUNDS {
             let caps = self.rule.caps_less(&over);
             let level0 = keep0.as_ref().map_or(Level0::Free, Level0::Kept);
-            let Some(sp) = rule_p(o, &caps, &self.rule.speed, level0, self.rule.fine_by_pools)? else {
+            let Some(sp) = rule_p(o, &caps, &self.rule.speed, level0, self.rule.fine())? else {
                 if prior {
                     over.iter_mut().for_each(|v| *v = 0);
                     prior = false;
@@ -5360,11 +5531,91 @@ impl CompPoolRun {
             );
         }
         // ==================== fine levels by the pools: end
+        // ==================== every level by itself: begin (amr_pool.md 14.56, C-D88)
+        if self.rule.fine_by_levels {
+            return format!(
+                "devices: {}; the patches are placed at every regrid: every level by itself, its real patches by the speeds, the finest level first (devices.fine_levels = \"levels\", amr_pool.md 14.56, C-D88)",
+                parts.join(", ")
+            );
+        }
+        // ==================== every level by itself: end
         format!(
             "devices: {}; the patches are placed by the pools and speeds at every regrid, levels >= 1 by one cut (amr_pool.md 14.39, C-D51, C-D56)",
             parts.join(", ")
         )
     }
+
+    // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+    /// The cell updates of a level-0 step each device owns: 64 cells of every real patch,
+    /// `2^level` times.
+    fn owned_work(&self) -> Vec<f64> {
+        let mut work = vec![0.0f64; self.kinds.len()];
+        for k in self.layout.with_role(REAL) {
+            work[usize::from(self.layout.owner[k])] +=
+                (PATCH_CELLS as u64 * (1u64 << self.layout.level[k])) as f64;
+        }
+        work
+    }
+
+    /// Lets the speeds the patches are placed by follow the steps (C-D87). `busy`: the seconds
+    /// of a level-0 step each device spent in its passes, their waits for its own queued work,
+    /// its hooks and the packing and unpacking of the exchanges: all but the waits for other
+    /// devices. When the busiest device with work is busier than the least busy one by more
+    /// than the tolerance, the speed of a device becomes its work over its busy time, and that
+    /// of a device without work its speed on the box times the mean of that ratio over the
+    /// others. Rule P (C-D51, C-D56) then gives every device the work of the same time at the
+    /// next regrid. Returns the part of the log line.
+    fn follow_steps(&mut self, busy: &[f64]) -> String {
+        let Some(tolerance) = self.rule.follow else {
+            return String::new();
+        };
+        let work = self.owned_work();
+        let active: Vec<usize> = (0..busy.len())
+            .filter(|&d| work[d] > 0.0 && busy[d] > 0.0)
+            .collect();
+        if active.len() < 2 {
+            return String::new();
+        }
+        let most = active.iter().map(|&d| busy[d]).fold(0.0, f64::max);
+        let least = active
+            .iter()
+            .map(|&d| busy[d])
+            .fold(f64::INFINITY, f64::min);
+        if most <= least * (1.0 + tolerance) {
+            return String::new();
+        }
+        let mut ratio = 0.0;
+        for &d in &active {
+            self.rule.speed[d] = work[d] / busy[d];
+            ratio += self.rule.speed[d] / self.rule.box_speed[d];
+        }
+        ratio /= active.len() as f64;
+        self.speeds_moved = true;
+        for d in 0..busy.len() {
+            if !active.contains(&d) {
+                self.rule.speed[d] = self.rule.box_speed[d] * ratio;
+            }
+        }
+        let speeds: Vec<String> = self
+            .kinds
+            .iter()
+            .enumerate()
+            .map(|(d, k)| {
+                format!(
+                    "{} {:.2} M (busy {:.3} s)",
+                    k.name(self.threads),
+                    self.rule.speed[d] * 1e-6,
+                    busy[d]
+                )
+            })
+            .collect();
+        format!(
+            "; speeds from the steps (amr_pool.md 14.55, C-D87: the busiest device {:.0} % above the least busy), cell updates/s for the next placement: {}",
+            100.0 * (most / least - 1.0),
+            speeds.join(", ")
+        )
+    }
+    // ==================== speeds from the steps: end
 
     // ==================== device timers: begin (amr_pool.md 14.33)
     /// One line on the host time of the level-0 steps since the last call, device by device
@@ -5381,6 +5632,18 @@ impl CompPoolRun {
         }
         let n = t.steps as f64;
         let get = |v: &[f64], d: usize| v.get(d).copied().unwrap_or(0.0) / n;
+        // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+        let busy: Vec<f64> = (0..self.kinds.len())
+            .map(|d| {
+                get(&t.run, d)
+                    + get(&t.sync, d)
+                    + get(&t.hooks, d)
+                    + get(&t.gather, d)
+                    + get(&t.scatter, d)
+            })
+            .collect();
+        let followed = self.follow_steps(&busy);
+        // ==================== speeds from the steps: end
         let devices: Vec<String> = self
             .kinds
             .iter()
@@ -5433,7 +5696,7 @@ impl CompPoolRun {
         }
         // ==================== load movement: end
         Some(format!(
-            "step times (s per level-0 step over {} steps, amr_pool.md 14.33): {:.3} in all; {}; {} exchanges ({:.1} MB); by level {}{lane}",
+            "step times (s per level-0 step over {} steps, amr_pool.md 14.33): {:.3} in all; {}; {} exchanges ({:.1} MB); by level {}{lane}{followed}",
             t.steps,
             t.total / n,
             devices.join("; "),
@@ -5899,7 +6162,7 @@ impl CompCase for CompPoolRun {
 #[cfg(test)]
 mod placement_tests {
     use super::place::LevelLoad;
-    use super::{COVERED, Cuts, GHOST, Level0, Outline, REAL, rule_p};
+    use super::{COVERED, Cuts, FineLevels, GHOST, Level0, Outline, REAL, rule_p};
 
     fn listed(patches: &[(u8, u64, u8)], finest: u8) -> Outline {
         let mut list = (Vec::new(), Vec::new(), Vec::new());
@@ -5933,12 +6196,56 @@ mod placement_tests {
     }
 
     fn cut(o: &Outline, caps: &[u64], speed: &[f64], level0: Level0<'_>) -> Option<(Cuts, Vec<u64>)> {
-        rule_p(o, caps, speed, level0, false).expect("rule P").map(|s| (s.cuts, s.owned))
+        rule_p(o, caps, speed, level0, FineLevels::Speed).expect("rule P").map(|s| (s.cuts, s.owned))
     }
+
+    // ==================== every level by itself: begin (amr_pool.md 14.56, C-D88)
+    /// C-D88: every level is split by the speeds by itself. The real patches of each level go
+    /// 3 : 1 to the two devices, so the cut of a level is not that of the level above it
+    /// shifted; a pool that binds leaves the finest level its share and takes less of the
+    /// coarser ones; level 0 keeps cuts it was given.
+    #[test]
+    fn every_level_by_itself_takes_its_share_of_the_speeds() {
+        let o = deep();
+        let by = |caps: &[u64], speed: &[f64], level0: Level0<'_>| {
+            rule_p(&o, caps, speed, level0, FineLevels::Levels)
+                .expect("rule P")
+                .map(|s| (s.cuts, s.owned))
+        };
+        let real_of = |cuts: &Cuts, l: usize| o.level_by(l, cuts.level(l), 2).0;
+        let (cuts, owned) = by(&[100, 100], &[3.0, 1.0], Level0::Free).expect("the patches fit");
+        // level 2: 16 real patches, 12 and 4; level 1: 6 real, 5 and 1 (4.5 and 1.5, the larger
+        // remainder first); level 0: 7 real, 5 and 2
+        assert_eq!(real_of(&cuts, 2), [12, 4]);
+        assert_eq!(real_of(&cuts, 1), [5, 1]);
+        assert_eq!(real_of(&cuts, 0), [5, 2]);
+        assert_eq!(owned.iter().sum::<u64>(), o.listed());
+        // the cut of level 1 is not that of level 2 three bits down: the levels are cut apart
+        assert_ne!(cuts.level(1)[0], cuts.level(2)[0] >> 3);
+        // equal speeds: halves on every level
+        let (cuts, _) = by(&[100, 100], &[1.0, 1.0], Level0::Free).expect("the patches fit");
+        assert_eq!(real_of(&cuts, 2), [8, 8]);
+        assert_eq!(real_of(&cuts, 1), [3, 3]);
+        // a pool of 14 slots on the faster device: the finest level keeps what the pool holds
+        // of its share, the coarser levels go to the other device
+        let (cuts, owned) = by(&[14, 100], &[3.0, 1.0], Level0::Free).expect("the patches fit");
+        assert_eq!(real_of(&cuts, 2), [12, 4]);
+        assert!(owned[0] <= 14, "{owned:?}");
+        assert_eq!(owned.iter().sum::<u64>(), o.listed());
+        // level 0 keeps the cuts it was given
+        let (kept, _) =
+            cut(&o, &[100, 100], &[1.0, 1.0], Level0::Given(&[3, 4])).expect("the patches fit");
+        let (cuts, _) = by(&[100, 100], &[3.0, 1.0], Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!(cuts.level(0), kept.level(0));
+        assert_eq!(real_of(&cuts, 2), [12, 4]);
+        // pools too small for the list
+        assert!(by(&[10, 10], &[3.0, 1.0], Level0::Free).is_none());
+    }
+    // ==================== every level by itself: end
 
     // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
     fn cut_by_pools(o: &Outline, caps: &[u64], speed: &[f64], level0: Level0<'_>) -> Option<(Cuts, Vec<u64>)> {
-        rule_p(o, caps, speed, level0, true).expect("rule P").map(|s| (s.cuts, s.owned))
+        rule_p(o, caps, speed, level0, FineLevels::Pools).expect("rule P").map(|s| (s.cuts, s.owned))
     }
 
     /// C-D77: by the pools alone the faster end of the devices takes every patch above level

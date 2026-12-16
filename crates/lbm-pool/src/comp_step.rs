@@ -378,13 +378,13 @@ impl CompStepFields {
     /// (a piece of the patch list in host memory on its way to a device).
     pub fn take_rows(&mut self, rows: &[CompRows], slots: &[u64]) -> Result<Vec<u8>, KernelError> {
         let b = self.host_rows(rows, "CompStepFields::take_rows")?;
-        crate::multi::host_gather(&b, slots)
+        crate::multi::host_gather(&b, slots, crate::Split::serial())
     }
 
     /// Writes rows packed by a gather of `rows` into the slots `slots`.
     pub fn put_rows(&mut self, rows: &[CompRows], slots: &[u64], packed: &[u8]) -> Result<(), KernelError> {
         let b = self.host_rows(rows, "CompStepFields::put_rows")?;
-        crate::multi::host_scatter(&b, slots, packed)
+        crate::multi::host_scatter(&b, slots, packed, crate::Split::serial())
     }
     // ==================== rows of host fields: end
 
@@ -395,9 +395,17 @@ impl CompStepFields {
         if self.owner.len() as u64 != r.n_slots {
             return Err(KernelError::invalid(format!("{who}: the owner table does not match the slots")));
         }
-        if all_fluid.len() as u64 != r.n_slots * CELLS as u64 || all_fluid.iter().any(|&v| v != 0) {
-            return Err(KernelError::invalid(format!("{who}: the merge's flags are not one zero per cell")));
+        // one zero per cell: the caller keeps the buffer and nothing writes it (a look at every
+        // byte at every merge costs as much as the merge of a whole pool)
+        if all_fluid.len() as u64 != r.n_slots * CELLS as u64 {
+            return Err(KernelError::invalid(format!(
+                "{who}: the merge's flags are not one zero per cell"
+            )));
         }
+        debug_assert!(
+            all_fluid.iter().all(|&v| v == 0),
+            "{who}: the merge's flags are not zero"
+        );
         merge_view(&r, parity, all_fluid.as_ptr(), who)
     }
 }

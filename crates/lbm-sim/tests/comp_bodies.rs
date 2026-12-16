@@ -499,7 +499,10 @@ fn the_integer_path_of_the_bodies_follows_fp64_and_keeps_the_mass_of_a_closed_bo
     }
     let text = lines.join("\n");
     println!("{text}");
-    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runs/wall/w4i_comp_bodies_int.txt");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runs/wall");
+    // the directory is not in the repository: this test may be the first to write there
+    std::fs::create_dir_all(&dir).expect("runs/wall");
+    let out = dir.join("w4i_comp_bodies_int.txt");
     std::fs::write(&out, format!("{text}\n")).expect("report is written");
     assert!(ok, "{text}");
 }

@@ -1131,3 +1131,66 @@ fn p_t15_by_the_pools_the_levels_above_0_stay_on_one_device_and_give_its_bits() 
     config.devices.fine_levels = lbm_io::config::FineLevels::Speed;
 }
 // ==================== fine levels by the pools: end
+
+// ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
+/// P-T17 (`amr_pool.md` 14.55, C-D87): two CPU devices placed by measured speeds whose speeds
+/// follow the steps at every difference (`devices.balance.tolerance = 0`). The speeds leave
+/// those of the box, the regrid after it places the patches again, and every step has the
+/// bits of one device.
+#[test]
+fn p_t17_speeds_that_follow_the_steps_give_the_bits_of_one_device() {
+    let dir = fresh_dir("comp_pool_devices_t17");
+    let mut config = sphere_case(&dir, 2);
+    config.devices.balance.enabled = true;
+    config.devices.balance.tolerance = 0.0;
+    let mut one = one_device(&config, &dir);
+    let mut want = Vec::new();
+    advance(&mut one, &config, 12, &mut want);
+    assert!(one.regrids() >= 2, "regrids");
+
+    let devices = [PoolDevice::Cpu, PoolDevice::Cpu];
+    let mut run = CompPoolRun::new_on(&config, &devices, None, Some(2), &dir).expect("two devices");
+    let on_the_box = run.speeds().to_vec();
+    let mut got = Vec::new();
+    let mut followed = 0;
+    for _ in 0..3 {
+        // three steps, the times of the steps, the fourth step with its regrid
+        advance(&mut run, &config, 3, &mut got);
+        let line = run.step_times().expect("the steps were timed");
+        println!("    {line}");
+        if line.contains("speeds from the steps") {
+            followed += 1;
+        }
+        advance(&mut run, &config, 1, &mut got);
+    }
+    assert!(followed > 0, "the speeds followed the steps");
+    assert_ne!(run.speeds(), &on_the_box[..], "the speeds are no longer those of the box");
+    for (k, (a, b)) in got.iter().zip(&want).enumerate() {
+        same(a, b, &format!("speeds from the steps, step {}", k + 1));
+    }
+    println!("  speeds from the steps: on the box {on_the_box:.3?}, now {:.3?}; 12 steps with the bits of one device", run.speeds());
+
+    // switched off, the speeds stay those of the box
+    config.devices.balance.enabled = false;
+    let mut run = CompPoolRun::new_on(&config, &devices, None, Some(2), &dir).expect("two devices");
+    let on_the_box = run.speeds().to_vec();
+    let mut got = Vec::new();
+    advance(&mut run, &config, 3, &mut got);
+    let line = run.step_times().expect("the steps were timed");
+    assert!(!line.contains("speeds from the steps"), "{line}");
+    assert_eq!(run.speeds(), &on_the_box[..]);
+}
+// ==================== speeds from the steps: end
+
+// ==================== every level by itself: begin (amr_pool.md 14.56, C-D88)
+/// P-T18 (`amr_pool.md` 14.56, C-D88): with `devices.fine_levels = "levels"` every level is
+/// split by itself, so a patch and the patch that covers it lie on different devices between
+/// the cuts of two levels; every step has the bits of one device on every device set.
+#[test]
+fn p_t18_every_level_by_itself_gives_the_bits_of_one_device() {
+    let dir = fresh_dir("comp_pool_devices_t18");
+    let mut config = sphere_case(&dir, 2);
+    config.devices.fine_levels = lbm_io::config::FineLevels::Levels;
+    against_one(&config, &dir, 12, 0x18, "every level by itself");
+}
+// ==================== every level by itself: end
