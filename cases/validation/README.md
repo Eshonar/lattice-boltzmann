@@ -12,7 +12,7 @@ turbmodels.larc.nasa.gov 는 받는 날 인증서 이름이 맞지 않아 접속
 | 파일 | 내용 |
 | --- | --- |
 | `CLCD_Ladson_expdata.dat` | Ladson, NASA TM 4074 (1988). Re 6×10⁶, M 0.15, 천이 고정(80, 120, 180 grit). 받음각별 C_L, C_D |
-| `CP_Gregory_expdata.dat` | Gregory & O'Reilly, NASA R&M 3726 (1970). Re 2.88×10⁶, 윗면 C_p, α = 0°, 10°, 15° (사본에서 읽어 낸 값이라 근사) |
+| `CP_Gregory_expdata.dat` | Gregory & O'Reilly, ARC R&M 3726 (1970). Re 2.88×10⁶, 윗면 C_p, α = 0°, 10°, 15° (사본에서 읽어 낸 값이라 근사) |
 | `CL_Gregory_expdata.dat` | 같은 실험의 C_L (근사) |
 | `CP_Ladson.dat` | Ladson, Hill, Johnson, NASA TM 100526 (1987). M 0.3, Re 3, 6, 9×10⁶, C_p. 모형의 가로세로비가 1.333이라 2차원성이 모자랄 수 있다고 TMR이 적었다 |
 | `0012.abbottdata.cl.dat`, `0012.abbottdata.cd.dat` | Abbott & von Doenhoff, "Theory of Wing Sections". Re 6×10⁶, 천이 고정 안 함 (그림에서 읽어 낸 근사) |
@@ -29,7 +29,7 @@ https://tmbwg.github.io/turbmodels/naca4412sep_val.html
 
 | 파일 | 내용 |
 | --- | --- |
-| `naca4412.cp.expt.dat` | Coles & Wadcock (AIAA J. 1979; Aeronautical J. 1987). 표면 C_p, x, y는 시위로 무차원 |
+| `naca4412.cp.expt.dat` | Coles & Wadcock (AIAA J. 1979; Wadcock, NASA CR-152263, 1979). 표면 C_p, x, y는 시위로 무차원 |
 | `exp.profiles.new.dat` | 같은 실험의 움직이는 열선(flying hot-wire) 측정을 뒷전 근처의 면에 수직인 선 위로 보간한 u, v, u'v' |
 
 - 조건: α = 13.87°, Re 1.52×10⁶ (시위 90.12 cm). 천이는 윗면 2.5 %, 아랫면 10.3 % 시위에서 고정했다.
