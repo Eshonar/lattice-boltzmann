@@ -610,7 +610,7 @@ LBM_HD LBM_INLINE void kc3_collide(const wall::Table& t, const CTable& ct, const
         } else {
             omega = sa::vorticity(G);
         }
-        double advected, nb[6];
+        double advected, nb[6], far[6];
         if (cls == SA_UPWIND) {
             for (int k = 0; k < 6; ++k) {
                 nb[k] = t.grad_wall[6 * i + k] != wall::NO_WALL
@@ -629,6 +629,7 @@ LBM_HD LBM_INLINE void kc3_collide(const wall::Table& t, const CTable& ct, const
                     nb[2 * a] = comp::sa_value(b.v, prm, comp::along(b.v, self, a, -1));
                     nb[2 * a + 1] = comp::sa_value(b.v, prm, comp::along(b.v, self, a, 1));
                 }
+                comp::sa_second(b.v, prm, self, far);
             } else {
                 const uint32_t full = cls == SA_NEAR ? ct.sa_full[i] : 0x7FFFFFFu;
                 const double* n = t.frame + wall::FRAME * i;
@@ -648,7 +649,9 @@ LBM_HD LBM_INLINE void kc3_collide(const wall::Table& t, const CTable& ct, const
                 comp::sa_six(val, nb);
             }
         }
-        *nt_ptr(b, ref) = sa::step(nu, x0, advected, nb, omega, d) / prm.sa_scale;
+        *nt_ptr(b, ref) =
+            sa::step(nu, x0, advected, nb, omega, d, cls == SA_CUBIC ? far : nullptr) /
+            prm.sa_scale;
     }
     // the work of the body force joins the node's E here, where w and u are those of the
     // collision: W V_b (force.md 2.3, F-D1). A copy node's E (T3) is replaced by the owner's in

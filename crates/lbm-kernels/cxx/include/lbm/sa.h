@@ -62,12 +62,27 @@ LBM_HD LBM_INLINE double f_w(double nu_tilde, double st, double d) {
     return g * wall::det_exp(wall::det_ln(h) / 6.0);
 }
 
-// Diffusion over the six neighbour values nb (spec 5.2).
-LBM_HD LBM_INLINE double diffusion(double nu, double x, const double* nb) {
+// Largest coefficient (before the division by SIGMA) a face between neighbours takes: the
+// diffusion number 1 / 12 (spec 5.2).
+constexpr double FACE_MAX = SIGMA / 12.0;
+
+// Diffusion over the six neighbour values nb (spec 5.2). far: the six values two cells away,
+// which take what a coefficient has above FACE_MAX, or null (cells beside a wall).
+LBM_HD LBM_INLINE double diffusion(double nu, double x, const double* nb,
+                                   const double* far = nullptr) {
     double sum = 0.0;
     for (int k = 0; k < 6; ++k) {
         const double v = nb[k];
-        sum += (nu + 0.5 * (1.0 - C_B2) * x + 0.5 * (1.0 + C_B2) * v) * (v - x);
+        double c = nu + 0.5 * (1.0 - C_B2) * x + 0.5 * (1.0 + C_B2) * v;
+        if (far != nullptr && c > FACE_MAX) c = FACE_MAX;
+        sum += c * (v - x);
+    }
+    if (far != nullptr) {
+        for (int k = 0; k < 6; ++k) {
+            const double v = far[k];
+            const double c = nu + 0.5 * (1.0 - C_B2) * x + 0.5 * (1.0 + C_B2) * v;
+            if (c > FACE_MAX) sum += (c - FACE_MAX) * 0.25 * (v - x);
+        }
     }
     return sum / SIGMA;
 }
@@ -76,11 +91,11 @@ LBM_HD LBM_INLINE double diffusion(double nu, double x, const double* nb) {
 // departure point, nb the six neighbour values, omega the vorticity magnitude (the slope of
 // the wall law in a cell that sees the wall) and d the length of the model.
 LBM_HD LBM_INLINE double step(double nu, double x, double advected, const double* nb,
-                              double omega, double d) {
+                              double omega, double d, const double* far = nullptr) {
     const double st = s_tilde(omega, x, nu, d);
     const double production = C_B1 * st * x;
     const double rate = c_w1() * f_w(x, st, d) * x / (d * d);
-    return floor0((advected + diffusion(nu, x, nb) + production) / (1.0 + rate));
+    return floor0((advected + diffusion(nu, x, nb, far) + production) / (1.0 + rate));
 }
 
 // nu~ at the wall distance y on the curve k y + c y^2 through the value x0 at the distance y0

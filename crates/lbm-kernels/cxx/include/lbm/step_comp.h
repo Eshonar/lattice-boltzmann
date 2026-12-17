@@ -600,6 +600,15 @@ LBM_HD LBM_INLINE double sa_distance(const View& v, CellRef r) {
     return (double)v.dist[(size_t)r.p * PATCH_CELLS + r.c];
 }
 
+// The values two cells away along the axes, in the order of sa_six.
+LBM_HD LBM_INLINE void sa_second(const View& v, const lbm_comp_params& prm, CellRef r,
+                                 double* far) {
+    for (int a = 0; a < 3; ++a) {
+        far[2 * a] = sa_value(v, prm, along(v, along(v, r, a, -1), a, -1));
+        far[2 * a + 1] = sa_value(v, prm, along(v, along(v, r, a, 1), a, 1));
+    }
+}
+
 // The new nu~ of a cell of class cubic in the lattice units of the level: G and `nu` (the
 // molecular viscosity) are those of the cell's collision.
 LBM_HD LBM_INLINE double sa_step_cubic(const View& v, const lbm_comp_params& prm, CellRef r,
@@ -613,7 +622,9 @@ LBM_HD LBM_INLINE double sa_step_cubic(const View& v, const lbm_comp_params& prm
         nb[2 * a] = sa_value(v, prm, along(v, r, a, -1));
         nb[2 * a + 1] = sa_value(v, prm, along(v, r, a, 1));
     }
-    return sa::step(nu, x, advected, nb, sa::vorticity(G), sa_distance(v, r));
+    double far[6];
+    sa_second(v, prm, r, far);
+    return sa::step(nu, x, advected, nb, sa::vorticity(G), sa_distance(v, r), far);
 }
 
 // Stores nu~ of cell r given in the lattice units of the level.
@@ -697,6 +708,12 @@ struct FaceTerms {
     double heat; // conduction
 };
 
+// Largest diffusion number (per axis, cells and steps) the difference between neighbours may
+// take (spec 6.4, turbulence.md 5.2). A transport leaves the shortest wave a share g >= 0 of
+// its amplitude, three axes of a difference with this number take at most 12 / 12 of it: the
+// amplitude cannot change its sign and grow.
+constexpr double COMPACT_MAX = 1.0 / 12.0;
+
 LBM_HD LBM_INLINE FaceTerms face_terms(const View& v, const lbm_comp_params& prm, CellRef l,
                                        int axis) {
     const double gamma = prm.gamma;
@@ -746,7 +763,17 @@ LBM_HD LBM_INLINE FaceTerms face_terms(const View& v, const lbm_comp_params& prm
     const double j_r = p_r * ((a_rr - ml.a) * 0.5) * 0.5;
     t.anti = t.c * ((j_l + j_r) * 0.5);
     const double kappa = rho_f * nu / prm.prandtl + rho_f * nu_t / prm.prandtl_t;
-    t.heat = -(gamma / (3.0 * (gamma - 1.0))) * kappa * (mr.theta - ml.theta);
+    double dtheta = mr.theta - ml.theta;
+    // above its explicit limit the difference of the two cells takes COMPACT_MAX of the
+    // conduction and the one over two cells the rest (spec 6.4)
+    const double number = gamma * kappa / rho_f;
+    if (number > COMPACT_MAX) {
+        const double t_ll = mval(v, along(v, l, axis, -1), MC_THETA);
+        const double t_rr = mval(v, along(v, r, axis, 1), MC_THETA);
+        const double wide = ((mr.theta - t_ll) + (t_rr - ml.theta)) * 0.25;
+        dtheta = dtheta + (1.0 - COMPACT_MAX / number) * (wide - dtheta);
+    }
+    t.heat = -(gamma / (3.0 * (gamma - 1.0))) * kappa * dtheta;
     return t;
 }
 

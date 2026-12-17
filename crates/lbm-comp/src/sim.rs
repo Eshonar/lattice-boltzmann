@@ -314,6 +314,20 @@ pub struct CompSim {
     steps: u64,
 }
 
+/// Largest diffusion number (per axis) the difference between neighbours may take (spec 6.4).
+pub const COMPACT_MAX: f64 = 1.0 / 12.0;
+
+/// The temperature difference of a face that conducts with the diffusion number `number`
+/// (spec 6.4): `near` between the two cells up to [`COMPACT_MAX`], above it the share of
+/// [`COMPACT_MAX`] of `near` and the rest of `wide`, the mean of the two central differences.
+pub fn conduction_difference(number: f64, near: f64, wide: f64) -> f64 {
+    if number > COMPACT_MAX {
+        near + (1.0 - COMPACT_MAX / number) * (wide - near)
+    } else {
+        near
+    }
+}
+
 impl CompSim {
     /// A periodic box of fluid at rest with density 1 and temperature ratio 1. Panics on a
     /// zero dimension.
@@ -1585,7 +1599,9 @@ impl CompSim {
         let j_r = p_r * ((self.mac[rr][M_A] - ml[M_A]) * 0.5) * 0.5;
         let anti = c_f * ((j_l + j_r) * 0.5);
         let kappa = rho_f * nu / par.prandtl + rho_f * nu_t / par.prandtl_t;
-        let heat = -(gamma / (3.0 * (gamma - 1.0))) * kappa * (mr[M_THETA] - ml[M_THETA]);
+        let wide = ((mr[M_THETA] - self.mac[ll][M_THETA]) + (self.mac[rr][M_THETA] - ml[M_THETA])) * 0.25;
+        let dtheta = conduction_difference(gamma * kappa / rho_f, mr[M_THETA] - ml[M_THETA], wide);
+        let heat = -(gamma / (3.0 * (gamma - 1.0))) * kappa * dtheta;
         (energy_to_fix_checked(carried + anti - pu_f + heat), psi)
     }
 

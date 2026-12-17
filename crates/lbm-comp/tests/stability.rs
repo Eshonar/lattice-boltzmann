@@ -410,3 +410,34 @@ fn upwind_switch_variants() {
         out.flush().unwrap();
     }
 }
+
+/// Conduction far above what the difference between neighbours alone can do (spec 6.4): the
+/// largest amplification over the corners and the middles of the wavenumber box stays 1 for an
+/// eddy viscosity up to 3/16 (Pr_t 0.9), at the temperatures and speeds of a transonic wing.
+/// With that difference alone it is 1.13 at 0.065 and 2.2 at 0.125.
+#[test]
+fn a_strong_conduction_is_stable() {
+    let pi = std::f64::consts::PI;
+    for theta in [0.5, 0.57, 0.65] {
+        for u in [0.0f64, 0.378, 0.5] {
+            for nu in [0.05, 0.1, 0.1875] {
+                let mut par = CompParams::air(nu, 0.6);
+                par.base.c_wale = 0.0;
+                par.prandtl = 0.9;
+                let g = linearise(&par, [5, 5, 5], 1.0, [u, -0.0137, 0.0], theta);
+                let mut worst = 0.0f64;
+                for a in [0.0, 0.5, 0.75, 1.0] {
+                    for b in [0.0, 0.5, 1.0] {
+                        for c in [0.0, 0.5, 1.0] {
+                            worst = worst.max(g.amplification([a * pi, b * pi, c * pi]));
+                        }
+                    }
+                }
+                assert!(
+                    worst < 1.0 + 1e-6,
+                    "theta {theta} u {u} nu {nu}: amplification {worst}"
+                );
+            }
+        }
+    }
+}

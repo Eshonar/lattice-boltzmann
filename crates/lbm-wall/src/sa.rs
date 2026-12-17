@@ -147,12 +147,27 @@ pub fn ddes_length(d: f64, f_d: f64, chi: f64, delta: f64) -> f64 {
     d - f_d * floor0(d - C_DES * psi(chi) * delta)
 }
 
-/// Diffusion of the model at a node with the six neighbour values `nb`,
-/// `(1/sigma) sum_j [nu + (1 - c_b2) x / 2 + (1 + c_b2) nb_j / 2] (nb_j - x)` (spec 5.2).
-pub fn diffusion(nu: f64, x: f64, nb: &[f64; 6]) -> f64 {
+/// Largest coefficient (before the division by [`SIGMA`]) a face between neighbours takes: the
+/// diffusion number 1 / 12 (spec 5.2).
+pub const FACE_MAX: f64 = SIGMA / 12.0;
+
+/// Diffusion over the six neighbour values `nb` (spec 5.2). `far`: the six values two cells
+/// away, which take what a coefficient has above [`FACE_MAX`]; `None` beside a wall.
+pub fn diffusion(nu: f64, x: f64, nb: &[f64; 6], far: Option<&[f64; 6]>) -> f64 {
+    let coefficient = |v: f64| nu + 0.5 * (1.0 - C_B2) * x + 0.5 * (1.0 + C_B2) * v;
     let mut sum = 0.0;
     for &v in nb {
-        sum += (nu + 0.5 * (1.0 - C_B2) * x + 0.5 * (1.0 + C_B2) * v) * (v - x);
+        let mut c = coefficient(v);
+        if far.is_some() && c > FACE_MAX {
+            c = FACE_MAX;
+        }
+        sum += c * (v - x);
+    }
+    for &v in far.into_iter().flatten() {
+        let c = coefficient(v);
+        if c > FACE_MAX {
+            sum += (c - FACE_MAX) * 0.25 * (v - x);
+        }
     }
     sum / SIGMA
 }
@@ -160,11 +175,19 @@ pub fn diffusion(nu: f64, x: f64, nb: &[f64; 6]) -> f64 {
 /// One step of a node (spec 5.3): `x` is `nu~` at the node before the step, `advected` its
 /// value at the departure point, `nb` the six neighbour values, `omega` the vorticity
 /// magnitude and `d` the length of the model (the wall distance, or `d~`).
-pub fn step(nu: f64, x: f64, advected: f64, nb: &[f64; 6], omega: f64, d: f64) -> f64 {
+pub fn step(
+    nu: f64,
+    x: f64,
+    advected: f64,
+    nb: &[f64; 6],
+    far: Option<&[f64; 6]>,
+    omega: f64,
+    d: f64,
+) -> f64 {
     let st = s_tilde(omega, x, nu, d);
     let production = C_B1 * st * x;
     let rate = c_w1() * f_w(x, st, d) * x / (d * d);
-    floor0((advected + diffusion(nu, x, nb) + production) / (1.0 + rate))
+    floor0((advected + diffusion(nu, x, nb, far) + production) / (1.0 + rate))
 }
 
 /// `nu~` at the wall distance `y` on the curve `k y + c y^2` that has the wall law's slope
@@ -307,15 +330,40 @@ mod tests {
         let destruction = c_w1() * f_w(x, st, y) * (x / y) * (x / y);
         // the field varies along one axis only
         let nb = [v(y - 1.0), v(y + 1.0), x, x, x, x];
-        let diff = diffusion(nu, x, &nb);
+        let diff = diffusion(nu, x, &nb, None);
         let scale = C_B1 * ut * ut;
         assert!(
             ((production - destruction + diff) / scale).abs() < 1e-5,
             "{production} {destruction} {diff}"
         );
         // and one step leaves it where it is
-        let next = step(nu, x, x, &nb, omega, y);
+        let next = step(nu, x, x, &nb, None, omega, y);
         assert!((next / x - 1.0).abs() < 1e-7, "{next} {x}");
+    }
+
+    #[test]
+    fn the_split_diffusion_keeps_the_strength_and_the_shortest_wave() {
+        // on a quadratic profile along one axis, with coefficients well above FACE_MAX, the
+        // split gives the diffusion of the whole: (nu + x) x'' + (1 + c_b2) x'^2
+        let (nu, x0, g, h) = (1e-4, 0.14, 1e-3, 1e-5);
+        let at = |s: f64| x0 + g * s + 0.5 * h * s * s;
+        let nb = [at(-1.0), at(1.0), x0, x0, x0, x0];
+        let far = [at(-2.0), at(2.0), x0, x0, x0, x0];
+        let want = ((nu + x0) * h + (1.0 + C_B2) * g * g) / SIGMA;
+        let split = diffusion(nu, x0, &nb, Some(&far));
+        assert!((split / want - 1.0).abs() < 1e-3, "{split:e} {want:e}");
+        // below FACE_MAX the bits of the plain difference
+        let y = 0.04;
+        let (n1, f1) = (nb.map(|v| v * y / x0), far.map(|v| v * y / x0));
+        let (a, b) = (diffusion(nu, y, &n1, Some(&f1)), diffusion(nu, y, &n1, None));
+        assert!(a.to_bits() == b.to_bits(), "{a:e} {b:e}");
+        // a checkerboard of amplitude e loses at most e (the plain difference 3.8 e)
+        let e = 1e-6;
+        let (near, second) = ([x0 - e; 6], [x0 + e; 6]);
+        let lost = -diffusion(nu, x0 + e, &near, Some(&second));
+        assert!(lost > 0.0 && lost <= 2.0 * e * 0.5 * (1.0 + 1e-9), "{:e}", lost / e);
+        let plain = -diffusion(nu, x0 + e, &near, None);
+        assert!(plain > 2.0 * e, "{:e}", plain / e);
     }
 
     #[test]

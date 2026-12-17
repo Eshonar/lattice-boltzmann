@@ -279,6 +279,9 @@ fn nothing_overflows_inside_the_operating_range() {
         let (mut inside, mut overflowed) = (0, 0);
         // the inside states by density: below 3/8 (the floor until 2026-12-12) and below 1/8
         let (mut low, mut lowest) = (0, 0);
+        // the states given an eddy viscosity up to the bound, and those of them above 1/8
+        // (the bound until 2026-12-17) that are inside
+        let (mut viscous, mut above) = (0, 0);
         for i in 0..200_000 {
             let relative = i % 2 == 1;
             let scale = [0.75, 1.5, 4.0 / 3.0];
@@ -288,6 +291,11 @@ fn nothing_overflows_inside_the_operating_range() {
             c.scalars.theta = 0.3 + 1.7 * (0.5 + 0.5 * rng.next());
             c.scalars.source = [0, 1, 2].map(|_| 0.25 * share * rng.next());
             c.scalars.zeta_a = 1.0 * (0.5 + 0.5 * rng.next());
+            // a model's eddy viscosity up to the bound of R4 in every third state
+            if i % 3 == 0 {
+                c.scalars.nu_t = (int::NU_MAX - c.scalars.nu) * (0.5 + 0.5 * rng.next());
+                viscous += 1;
+            }
             let (coef, bits) = coefficients(&par, &c.scalars, &k);
             let m = int::macros(&c.df, &c.force, ENERGY_NONE, 0.6, &par, &k);
             clear_overflow();
@@ -300,17 +308,20 @@ fn nothing_overflows_inside_the_operating_range() {
                 inside += 1;
                 low += usize::from(rho < 0.375);
                 lowest += usize::from(rho < 0.125);
+                above += usize::from(c.scalars.nu + c.scalars.nu_t > 0.125);
                 if over {
                     overflowed += 1;
                 }
             }
         }
         println!(
-            "  {name:<28} {inside} inside R1 to R4 ({low} below rho = 3/8, {lowest} below 1/8), \
-             {overflowed} overflowed (must be 0)"
+            "  {name:<28} {inside} inside R1 to R4 ({low} below rho = 3/8, {lowest} below 1/8; \
+             {viscous} of all given nu_t up to the bound, {above} inside above 1/8), {overflowed} \
+             overflowed (must be 0)"
         );
         assert_eq!(overflowed, 0, "{name}");
         assert!(low >= 2000 && lowest >= 200, "{name}: too few states of low density");
+        assert!(above >= 1000, "{name}: too few states of high viscosity");
     }
 }
 

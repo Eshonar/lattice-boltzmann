@@ -36,7 +36,7 @@
 use lbm_comp::collide::{CellExtras, collide_at, equilibrium};
 use lbm_comp::force::{ForceStep, add_work, forced, kick_velocity};
 use lbm_comp::params::{CompParams, DefectScheme, EnergyScheme};
-use lbm_comp::sim::sensor_of;
+use lbm_comp::sim::{conduction_difference, sensor_of};
 use lbm_comp::thermo::{
     ENERGY_NONE, energy_to_f64, energy_to_fix_checked, entropy_of, internal_energy,
     kinematic_viscosity, kinetic_energy, rho_pow, sound_speed, theta_from_internal, theta_of,
@@ -1981,13 +1981,19 @@ impl CompWallSim {
             Nbr::Node(j) => self.m[j as usize][M_A],
             Nbr::Wall(_) => self.m[own][M_A],
         };
+        let t_of = |n: Nbr, own: usize| match n {
+            Nbr::Node(j) => self.m[j as usize][M_THETA],
+            Nbr::Wall(_) => self.m[own][M_THETA],
+        };
         let all = a_of(self.sim.nbr[l][axis][0], l);
         let arr = a_of(self.sim.nbr[r][axis][1], r);
         let j_l = p_l * ((mr[M_A] - all) * 0.5) * 0.5;
         let j_r = p_r * ((arr - ml[M_A]) * 0.5) * 0.5;
         let anti = c_f * ((j_l + j_r) * 0.5);
         let kappa = rho_f * nu / par.prandtl + rho_f * nu_t / par.prandtl_t;
-        let heat = -(gamma / (3.0 * (gamma - 1.0))) * kappa * (mr[M_THETA] - ml[M_THETA]);
+        let wide = ((mr[M_THETA] - t_of(self.sim.nbr[l][axis][0], l)) + (t_of(self.sim.nbr[r][axis][1], r) - ml[M_THETA])) * 0.25;
+        let dtheta = conduction_difference(gamma * kappa / rho_f, mr[M_THETA] - ml[M_THETA], wide);
+        let heat = -(gamma / (3.0 * (gamma - 1.0))) * kappa * dtheta;
         if f.plain {
             energy_to_fix_checked(carried + anti - pu_f + heat)
         } else {

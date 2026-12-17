@@ -821,6 +821,18 @@ fn compressible_wall_stages_gpu_equals_cpu() {
 /// beyond the periodic faces are not counted: the bits do not need the true distance). `nu~`
 /// starts away from what the model would settle at, so every term of its step has work to do.
 fn started_sa(mesh: &TriMesh, n: [usize; 3], s: u32, accel: [f64; 3], warm: usize) -> CompWallSim {
+    started_sa_from(mesh, n, s, accel, warm, |nu, d| nu * (0.3 + 0.25 * d.min(6.0)))
+}
+
+/// [`started_sa`] with `nu~` starting from `start(nu, wall distance)`, with the same wave on it.
+fn started_sa_from(
+    mesh: &TriMesh,
+    n: [usize; 3],
+    s: u32,
+    accel: [f64; 3],
+    warm: usize,
+    start: impl Fn(f64, f64) -> f64 + 'static,
+) -> CompWallSim {
     let par = ref_params(0.0);
     let size = n.map(|v| v as f64);
     let mut sim = WallSim::new(geometry(mesh, n, s, [0.0; 3]), par.base, FP, wall_model());
@@ -836,7 +848,7 @@ fn started_sa(mesh: &TriMesh, n: [usize; 3], s: u32, accel: [f64; 3], warm: usiz
     let (tau, nu) = (std::f64::consts::TAU, par.base.nu);
     sim.set_nu_tilde(move |x| {
         let wave = (tau * x[0] / size[0]).sin() * (tau * x[1] / size[1]).cos();
-        nu * (0.3 + 0.25 * dist(x).min(6.0)) * (1.0 + 0.3 * wave)
+        start(nu, dist(x)) * (1.0 + 0.3 * wave)
     });
     warmed(CompWallSim::new(sim, par), size, accel, warm)
 }
@@ -850,6 +862,14 @@ fn sa_cases() -> Vec<Case> {
     let (mesh, n, t) = channel_mesh(1, 2, 16);
     v.push(Case { name: "channel tan 1/2, SA", sim: started_sa(&mesh, n, 1, t.map(|x| 2e-5 * x), 6) });
     v.push(Case { name: "sphere s = 2, SA", sim: started_sa(&sphere_mesh(16, 4.3), [16; 3], 2, [1e-5, 0.0, 0.0], 4) });
+    // an eddy viscosity whose diffusion numbers are above 1 / 12 away from the walls, so that
+    // conduction and the model's diffusion read the cells two away (compressible.md 6.4,
+    // turbulence.md 5.2)
+    let (mesh, n, t) = channel_mesh(1, 2, 16);
+    let sim = started_sa_from(&mesh, n, 1, t.map(|x| 2e-5 * x), 6, |_, d| 0.02 * d.min(4.5));
+    let most = sim.wall_sim().nu_tilde().iter().fold(0.0f64, |a, &v| a.max(v));
+    assert!(most > 0.07, "nu~ up to {most} only");
+    v.push(Case { name: "channel tan 1/2 with a high eddy viscosity, SA", sim });
     let sim = started_sa(&wedge_mesh(), WEDGE_BOX, 4, [2e-5, 0.0, 0.0], 4);
     assert!(sim.wall_sim().geometry().split_cells > 0, "the wedge must have split cells");
     v.push(Case { name: "wedge s = 4 (split cells), SA", sim });

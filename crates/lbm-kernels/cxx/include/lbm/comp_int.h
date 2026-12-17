@@ -75,6 +75,10 @@ LBM_HD LBM_INLINE uint64_t second_limit(I64 rho) {
 constexpr int64_t R1_LOW = (int64_t)15 << (BITS - 4);
 constexpr int64_t R1_HIGH = (int64_t)5 << (BITS - 3);
 
+// R4 of nu + nu_t (spec 17.5): the viscosity enters the integers in the stress coefficient
+// theta / 6 + nu alone, whose largest product stays below 2 of the 8 the format holds.
+constexpr double NU_MAX = 3.0 / 16.0;
+
 // x 2^60 to the nearest integer, ties to even; false outside the range or for a value that
 // is not finite.
 LBM_HD LBM_INLINE bool fix(double x, int64_t& out) { return energy_to_fix(x, out); }
@@ -336,7 +340,7 @@ LBM_HD LBM_INLINE uint32_t coefficients(const lbm_comp_params& prm,
     const double hw1 = 0.5 * omega1;
     const double hw2 = 0.5 * omega2;
     const double th3 = (s.theta - 1.0) / 3.0;
-    bool ok = nu_eff <= 0.125 && cb <= 2.0 && fabs(cb * s.trace) <= 0.5 && s.sigma >= 0.0 &&
+    bool ok = nu_eff <= NU_MAX && cb <= 2.0 && fabs(cb * s.trace) <= 0.5 && s.sigma >= 0.0 &&
               s.sigma <= 1.0 && fabs(s.source[0]) <= 0.25 && fabs(s.source[1]) <= 0.25 &&
               fabs(s.source[2]) <= 0.25 && hw1 > 0.0 && hw1 <= 1.0 && hw2 > 0.0 && hw2 <= 1.0;
     int64_t hw1_i = 0, hw2_i = 0, sig_i = 0;

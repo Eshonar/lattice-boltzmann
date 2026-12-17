@@ -7,7 +7,8 @@
 //! without requests changes no bit, a new child takes the interpolant of its parent's
 //! neighbourhood and a merged cell the mass-weighted mean of its children (S5); a bump of
 //! `nu~` carried through a refined slab stays as close to the fine solution as the coarse
-//! level allows (S6).
+//! level allows (S6); noise of the shortest waves dies out in a stream whose eddy viscosity is
+//! far above what the differences between neighbours alone can diffuse (S7).
 
 use std::collections::{HashMap, HashSet};
 
@@ -1008,6 +1009,90 @@ fn cpu_splits_and_gpu_agree() {
                     serial.ms.fallback_cells()
                 );
             }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ S7
+
+/// S7: a uniform stream with noise of relative size 1e-6 in every quantity and an eddy
+/// viscosity of 0.1 on the finest level. With the heat conduction or the diffusion of `nu~` by
+/// the differences between neighbours alone the shortest waves change their sign every step
+/// and grow (the run of 2026-12-17 ended so at 0.0626, `docs/spec/turbulence.md` 13.4); with
+/// the part above the diffusion number 1 / 12 on the differences over two cells
+/// (`compressible.md` 6.4, `turbulence.md` 5.2) they die out. One level and two, fp64 and the
+/// integer path; the GPU gives the bits of the CPU.
+#[test]
+fn noise_dies_out_at_a_high_eddy_viscosity() {
+    const STEPS: usize = 120;
+    const NOISE: f64 = 1e-6;
+    let gpu = gpu_ok();
+    let one = Mesh {
+        name: "1 level, 4^3 periodic",
+        topo: nested([4, 4, 4], &[]),
+    };
+    let two = meshes().swap_remove(0);
+    for (mesh, fine) in [(one, 0usize), (two, 1)] {
+        for (name, mut prm, storage) in sets() {
+            let what = format!("{} {name}", mesh.name);
+            // the case of the run: theta 0.57, the wake's speed, nu of its finest level
+            prm.nu = 6.2748e-5 / (1u64 << fine) as f64;
+            prm.sa_far = FREE * prm.nu;
+            let base = [-0.015, 0.378, -0.0137, 0.0, 0.57];
+            let nt = 0.1 / (1u64 << fine) as f64;
+            let init: Init = Box::new(move |x| {
+                // a value of the cell alone, the same on every call
+                let mut rng = Rng(x.iter().fold(77, |h, v| h * 4096 + (v * 4.0) as u64));
+                let mut noise = || {
+                    rng.next_u64();
+                    NOISE * (rng.next_u64() as f64 / u64::MAX as f64 * 2.0 - 1.0)
+                };
+                Point {
+                    drho: base[0] + noise(),
+                    u: [base[1] + noise(), base[2] + noise(), base[3] + noise()],
+                    theta: base[4] + noise(),
+                    nt: nt * (1.0 + noise()),
+                    dist: None,
+                    ..Point::default()
+                }
+            });
+            let cpu = CpuTree::new(1, 1, Split { threads: 8, grain: 1 }).unwrap();
+            let mut run = start(cpu, &mesh.topo, &prm, storage, &init, None, true);
+            for _ in 0..STEPS {
+                run.step();
+            }
+            assert_eq!(run.f.range_record(), 0, "{what}: the range record");
+            if gpu {
+                let ex = GpuTree::new(0, 1, 1).unwrap();
+                let mut r = start(ex, &mesh.topo, &prm, storage, &init, None, true);
+                for _ in 0..STEPS {
+                    r.step();
+                }
+                same_all(&run.s, &run.f, &r.host(), &format!("{what}: GPU"));
+            }
+            run.ms.macro_all(&mut run.ex, &mut run.f).unwrap();
+            let f = run.host();
+            let (mut worst, mut worst_nt) = (0.0f64, 0.0f64);
+            for l in 0..run.s.derived.n_levels() {
+                for slot in real_slots(&run.s, l) {
+                    for c in 0..CELLS {
+                        for (row, v) in base.iter().enumerate() {
+                            let d = f.comp.m[(slot * M_ROWS + row) * CELLS + c] - v;
+                            assert!(d.is_finite(), "{what}: level {l} slot {slot} cell {c}");
+                            worst = worst.max(d.abs());
+                        }
+                        let d = f.comp.nt[slot * CELLS + c] / nt - 1.0;
+                        assert!(d.is_finite(), "{what}: nu~ of level {l} slot {slot} cell {c}");
+                        worst_nt = worst_nt.max(d.abs());
+                    }
+                }
+            }
+            println!(
+                "{what}: noise of {NOISE:.0e} after {STEPS} steps: {worst:.1e}, nu~ {worst_nt:.1e} relative{}",
+                if gpu { "; the GPU the same bits" } else { "" }
+            );
+            assert!(worst < 0.2 * NOISE, "{what}: the noise is {worst:e}");
+            assert!(worst_nt < NOISE, "{what}: the noise of nu~ is {worst_nt:e}");
         }
     }
 }

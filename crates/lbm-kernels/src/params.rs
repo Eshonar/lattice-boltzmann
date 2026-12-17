@@ -115,7 +115,8 @@ pub mod range {
     pub const VELOCITY: u32 = ffi::LBM_RANGE_VELOCITY;
     /// R3: a non-equilibrium second moment above 1/4, before or after blending.
     pub const STRESS: u32 = ffi::LBM_RANGE_STRESS;
-    /// R4: `nu + nu_t` or `r_zeta (nu + nu_t)` above 1/8.
+    /// R4: `nu + nu_t` or `r_zeta (nu + nu_t)` above 1/8 (the compressible integer path:
+    /// `nu + nu_t` above 3/16).
     pub const VISCOSITY: u32 = ffi::LBM_RANGE_VISCOSITY;
     /// R5: a value written above 1/2 (rest direction), 1/2 (faces), 1/8 (edges) or 1/32
     /// (corners).

@@ -404,6 +404,10 @@ pub struct IntCoef {
     pub source: [i64; 3],
 }
 
+/// R4 of `nu + nu_t` (spec 17.5): the viscosity enters the integers in the stress coefficient
+/// `theta / 6 + nu` alone, whose largest product stays below 2 of the 8 the format holds.
+pub const NU_MAX: f64 = 3.0 / 16.0;
+
 /// The fp64 coefficients of a cell and their integers (spec 17.4), with the range bit R4 when
 /// one of them is outside its bound or not finite. Operation order: `rates` of the fp64
 /// kernel, then `CS = (theta / omega1) * (1/3)`, `CB = ((theta g_b) / omega2) * (2/9)`.
@@ -416,7 +420,7 @@ pub fn coefficients(par: &CompParams, s: &CellScalars, k: &IntConsts) -> (IntCoe
     let hw1 = 0.5 * omega1;
     let hw2 = 0.5 * omega2;
     let th3 = (s.theta - 1.0) / 3.0;
-    let mut ok = nu_eff <= 0.125
+    let mut ok = nu_eff <= NU_MAX
         && cb <= 2.0
         && (cb * s.trace).abs() <= 0.5
         && (0.0..=1.0).contains(&s.sigma)

@@ -2066,7 +2066,7 @@ impl WallSim {
             }
             v
         };
-        let (advected, nb) = match class {
+        let (advected, nb, far) = match class {
             SA_CUBIC => {
                 let (fx, wx) = crate::sa::cubic_weights(dep[0]);
                 let (fy, wy) = crate::sa::cubic_weights(dep[1]);
@@ -2084,6 +2084,7 @@ impl WallSim {
                 (
                     bound(x + acc, [fx + 1, fy + 1, fz + 1]),
                     [at(-1, 0, 0), at(1, 0, 0), at(0, -1, 0), at(0, 1, 0), at(0, 0, -1), at(0, 0, 1)],
+                    Some([at(-2, 0, 0), at(2, 0, 0), at(0, -2, 0), at(0, 2, 0), at(0, 0, -2), at(0, 0, 2)]),
                 )
             }
             SA_QUADRATIC | SA_NEAR => {
@@ -2102,6 +2103,7 @@ impl WallSim {
                 (
                     bound(x + acc, i0),
                     [at(-1, 0, 0), at(1, 0, 0), at(0, -1, 0), at(0, 1, 0), at(0, 0, -1), at(0, 0, 1)],
+                    None,
                 )
             }
             _ => {
@@ -2118,10 +2120,11 @@ impl WallSim {
                 (
                     v,
                     [val(0, 0), val(0, 1), val(1, 0), val(1, 1), val(2, 0), val(2, 1)],
+                    None,
                 )
             }
         };
-        (crate::sa::step(nu, x, advected, &nb, omega, length), fd)
+        (crate::sa::step(nu, x, advected, &nb, far.as_ref(), omega, length), fd)
     }
 
     /// Values of `nu~` that are given, before the step: `kappa u_tau y` in the nodes of the

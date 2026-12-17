@@ -1466,7 +1466,7 @@ pub fn describe_range(record: u32) -> String {
         (range_bit::DENSITY, "R1 drho outside -15/16 to 5/8"),
         (range_bit::VELOCITY, "R2 a velocity component above 3/4, or a momentum above the density"),
         (range_bit::STRESS, "R3 a non-equilibrium second moment above min(1/4, 2 rho / 3)"),
-        (range_bit::VISCOSITY, "R4 a collision coefficient (nu + nu_t above 1/8, bulk stress, sigma, a gradient, or a source above min(1/4, 2 rho / 3))"),
+        (range_bit::VISCOSITY, "R4 a collision coefficient (nu + nu_t above 3/16, bulk stress, sigma, a gradient, or a source above min(1/4, 2 rho / 3))"),
         (range_bit::VALUE, "R5 a stored value above its limit"),
         (comp::RANGE_THERMAL, "R6 a temperature ratio outside (0, 2] or an entropy variable above 3"),
     ];
