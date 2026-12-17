@@ -18,12 +18,13 @@ dl{margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr)
 dt{font-size:13px;color:var(--soft)}dd{margin:2px 0 0;font:500 17px/1.3 var(--num);font-variant-numeric:tabular-nums}dd small{display:block;font:14px/1.4 var(--body);color:var(--soft)}
 .figs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:28px 20px}@media(max-width:760px){.figs{grid-template-columns:minmax(0,1fr)}}
 figure{margin:0;display:grid;gap:8px;align-content:start}img{width:100%;height:auto;display:block;background:#fff;border:1px solid var(--line)}
-figure button{display:block;width:100%;padding:0;border:0;background:none;cursor:zoom-in}button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+figure button>svg{position:absolute;left:1px;top:1px;width:calc(100% - 2px);height:calc(100% - 2px);pointer-events:none}#defs{position:absolute;width:0;height:0}
+figure button{position:relative;display:block;width:100%;padding:0;border:0;background:none;cursor:zoom-in}button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 html:has(dialog[open]){overflow:hidden}dialog{width:min(94vw,1500px);height:min(92vh,1120px);max-width:none;max-height:none;margin:auto;padding:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--panel);color:var(--ink);box-shadow:0 12px 48px #0008}dialog::backdrop{background:#000a}dialog[open]{display:grid;grid-template-rows:auto minmax(0,1fr)}
 .bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;padding:8px 12px;border-bottom:1px solid var(--line)}.bar p{margin:0;flex:1 1 220px;font-size:15px;line-height:1.4}.bar output{font:500 15px/1 var(--num);min-width:4.5em;text-align:right}
 .bar button{min-width:44px;min-height:44px;padding:0 14px;font:600 16px/1 var(--body);color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:4px;cursor:pointer}.bar button:hover{border-color:var(--accent);color:var(--accent)}
 #pan{position:relative;overflow:hidden;background:var(--bg);cursor:grab;touch-action:none}#pan.held{cursor:grabbing}#pan:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}#pan canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}#pan img{position:absolute;left:0;top:0;width:auto;max-width:none;border:0;transform-origin:0 0;user-select:none;-webkit-user-drag:none}
-figcaption{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 14px}figcaption b{color:var(--accent);font-weight:600}figcaption time{font:500 14px/1.8 var(--num);color:var(--soft)}figcaption span{flex-basis:100%;color:var(--soft);font-size:15px}
+figcaption{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 14px}figcaption b{color:var(--accent);font-weight:600}figcaption time{font:500 14px/1.8 var(--num);color:var(--soft)}figcaption output{flex-basis:100%;font-size:14px;line-height:1.6;min-height:3.2em;white-space:pre-line;font-variant-numeric:tabular-nums}.hair{position:absolute;width:1px;background:#1b2529;pointer-events:none}figcaption span{flex-basis:100%;color:var(--soft);font-size:15px}
 </style>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500&family=IBM+Plex+Sans+KR:wght@400;600&display=swap"></head>
 <body><header><h1>@@TITLE@@</h1>@@ABOUT@@</header>
@@ -31,22 +32,51 @@ figcaption{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 14p
 <main>@@RECORDS@@</main>
 <footer>@@FOOT@@</footer>
 <dialog id="big" aria-label="@@BIG@@"><div class="bar"><p id="cap"></p><output id="pct"></output><button type="button" id="out" aria-label="@@OUT@@">−</button><button type="button" id="in" aria-label="@@INTO@@">+</button><button type="button" id="fit">@@FIT@@</button><button type="button" id="shut">@@SHUT@@</button></div><div id="pan" tabindex="0"></div></dialog>
+<svg id="defs" aria-hidden="true"><defs><path id="bodies" fill="#787878" fill-rule="evenodd" transform="scale(1 -1)"/></defs></svg>
 <script type="application/json" id="walls">@@WALLS@@</script>
 <script>{
 const $ = i => document.getElementById(i), big = $('big'), pan = $('pan'), held = new Map(), words = @@WORDS@@;
-// k: screen pixels per picture pixel; x, y: the picture's corner in the window; whole: the k that shows all of it
-let img = null, k = 1, x = 0, y = 0, whole = 1;
+// k: screen pixels per picture pixel; x, y: the picture's corner in the window; whole: the k that shows all of it;
+// full: the k that counts as 100 %
+let img = null, title = '', k = 1, x = 0, y = 0, whole = 1, full = 1;
+// the pictures of a record come in a script when the record is near the window: pictures(its name, {file name: data URI})
+window.pictures = (name, files) => document.querySelectorAll(`article[data-pack="${name}"] img`).forEach(i => { i.src = files[i.dataset.name]; });
+const near = new IntersectionObserver(all => all.filter(e => e.isIntersecting).forEach(({target: r}) => {
+  near.unobserve(r);
+  const s = document.createElement('script');
+  // a failed one is asked for again when the record comes back
+  s.src = `r/${r.dataset.pack}.js`; s.onload = () => s.remove(); s.onerror = () => { s.remove(); setTimeout(() => near.observe(r), 5000); };
+  document.head.append(s);
+}), {rootMargin: '1500px 0px'});
+document.querySelectorAll('article').forEach(r => near.observe(r));
 // the body and the wall elements as lines over the picture; plot: where the plot lies in the picture and what it shows
 const walls = JSON.parse($('walls').textContent), top_ = document.createElement('canvas'), pen = top_.getContext('2d');
 const points = l => { const p = new Float64Array(l.length); for (let i = 0; i < l.length; i++) p[i] = l[i] / 1000 * walls.cell + (i > 1 ? p[i - 2] : 0); return p; };
 const bodies = walls.bodies.map(points), surfels = walls.surfels.map(points);
+$('bodies').setAttribute('d', bodies.map(p => 'M' + Array.from(p, v => +v.toFixed(7)).join(' ') + 'Z').join(''));
 let plot = null;
+// a chart: the values at the place x (0 to 1 across the picture) as a text for each series; at01: that place, or null
+let chart = null, at01 = null;
+const valuesAt = (c, f) => {
+  const u = (f - c.box[0]) / c.box[1], v = c.x[0] + u * (c.x[1] - c.x[0]), n = q => q.toFixed(2).replace('-', '−');
+  if (!(u >= 0 && u <= 1)) return null;
+  return c.series.filter(s => s[1].length).map(([label, rows]) => {
+    const r = rows.reduce((a, b) => Math.abs(b[0] - v) < Math.abs(a[0] - v) ? b : a);
+    return `${label} ${c.names[0]} ${r[0]}: ` + [1, 2].filter(i => r[i] !== null).map(i => `${c.names[i]}\u00a0${n(r[i])}`).join(', ');
+  });
+};
 // pixels of the picture a cell; without walls there is no cell size, so it counts as four pixels
-const cellAt1 = () => walls.cell ? walls.cell * plot[2] / (plot[5] - plot[4]) : 4;
+const cellAt1 = () => walls.cell && plot ? walls.cell * plot[2] / (plot[5] - plot[4]) : 4;
 const drawWalls = () => {
   const W = pan.clientWidth, H = pan.clientHeight, r = devicePixelRatio || 1;
   if (top_.width !== Math.round(W * r) || top_.height !== Math.round(H * r)) { top_.width = Math.round(W * r); top_.height = Math.round(H * r); }
   pen.setTransform(r, 0, 0, r, 0, 0); pen.clearRect(0, 0, W, H);
+  if (!plot) {
+    if (at01 === null) return;
+    const h = img.naturalHeight * k;
+    pen.fillStyle = '#1b2529'; pen.fillRect(Math.round(x + at01 * img.naturalWidth * k), y + chart.box[2] * h, 1, chart.box[3] * h);
+    return;
+  }
   const [px, py, pw, ph, u0, u1, v0, v1] = plot, sx = k * pw / (u1 - u0), sy = k * ph / (v1 - v0), ox = x + k * px - u0 * sx, oy = y + k * py + v1 * sy;
   const trace = p => { pen.moveTo(ox + p[0] * sx, oy - p[1] * sy); for (let i = 2; i < p.length; i += 2) pen.lineTo(ox + p[i] * sx, oy - p[i + 1] * sy); };
   pen.save(); pen.beginPath(); pen.rect(x + k * px, y + k * py, k * pw, k * ph); pen.clip();
@@ -69,24 +99,31 @@ const drawWalls = () => {
 const put = () => {
   const w = img.naturalWidth * k, h = img.naturalHeight * k, W = pan.clientWidth, H = pan.clientHeight;
   x = w <= W ? (W - w) / 2 : Math.min(0, Math.max(W - w, x)); y = h <= H ? (H - h) / 2 : Math.min(0, Math.max(H - h, y));
-  img.style.transform = `translate(${x}px,${y}px) scale(${k})`; img.style.imageRendering = k > 1 ? 'pixelated' : 'auto';
-  $('pct').textContent = Math.round(k * 100) + ' %'; drawWalls();
+  img.style.transform = `translate(${x}px,${y}px) scale(${k})`; img.style.imageRendering = plot && k > 1 && k * cellAt1() >= 2 ? 'pixelated' : 'auto';
+  $('pct').textContent = Math.round(k / full * 100) + ' %'; drawWalls();
 };
 const zoom = (f, cx = pan.clientWidth / 2, cy = pan.clientHeight / 2) => {
   if (!img?.naturalWidth) return;
   const n = Math.min(160 / cellAt1(), Math.max(whole, k * f)); x = cx - (cx - x) * n / k; y = cy - (cy - y) * n / k; k = n; put();
 };
-const fit = () => { if (img?.naturalWidth) { whole = Math.min(1, pan.clientWidth / img.naturalWidth, pan.clientHeight / img.naturalHeight); k = whole; put(); } };
+const fit = () => { if (img?.naturalWidth) { whole = Math.min(full, pan.clientWidth / img.naturalWidth, pan.clientHeight / img.naturalHeight); k = whole; put(); } };
 document.querySelector('main').addEventListener('click', e => {
-  const b = e.target.closest('button[data-big]');
-  if (!b) return;
-  const name = b.firstElementChild.alt + ' · ' + b.dataset.size + ' ' + words.px, i = img = new Image();
+  const b = e.target.closest('figure button');
+  if (!b?.firstElementChild.src) return;
+  const name = b.firstElementChild.alt + (b.dataset.size ? ' · ' + b.dataset.size : ''), i = img = new Image();
   $('cap').textContent = name + ' · ' + words.loading; $('pct').textContent = '';
   i.alt = b.firstElementChild.alt; i.draggable = false; i.style.visibility = 'hidden';
   i.onload = () => { if (i === img) { $('cap').textContent = name; fit(); i.style.visibility = ''; } };
   i.onerror = () => { if (i === img) $('cap').textContent = name + ' · ' + words.failed; };
-  plot = b.dataset.plot.split(' ').map(Number); pen.clearRect(0, 0, 1e5, 1e5);
-  i.src = b.dataset.big; pan.replaceChildren(i, top_); big.showModal(); pan.focus({focusVisible: false});
+  plot = b.dataset.plot?.split(' ').map(Number) ?? null; chart = b.dataset.chart ? JSON.parse(b.dataset.chart) : null; at01 = null; title = name; full = +(b.dataset.full ?? 1); pen.clearRect(0, 0, 1e5, 1e5);
+  i.src = b.firstElementChild.src; pan.replaceChildren(i, top_); big.showModal(); pan.focus({focusVisible: false});
+});
+// the values under the pointer: in the record, and in the viewer below
+document.querySelectorAll('button[data-chart]').forEach(b => {
+  const c = JSON.parse(b.dataset.chart), out = b.parentNode.querySelector('output'), hair = document.createElement('i');
+  hair.className = 'hair'; hair.hidden = true; hair.style.top = c.box[2] * 100 + '%'; hair.style.height = c.box[3] * 100 + '%'; b.append(hair);
+  b.addEventListener('pointermove', e => { const r = b.getBoundingClientRect(), f = (e.clientX - r.left) / r.width, v = valuesAt(c, f); hair.hidden = !v; hair.style.left = f * 100 + '%'; out.textContent = v?.join('\n') ?? words.point; });
+  b.addEventListener('pointerleave', () => { hair.hidden = true; out.textContent = words.point; });
 });
 $('in').onclick = () => zoom(1.5); $('out').onclick = () => zoom(1 / 1.5); $('fit').onclick = fit; $('shut').onclick = () => big.close();
 big.addEventListener('click', e => { if (e.target === big) big.close(); });
@@ -99,10 +136,14 @@ big.addEventListener('keydown', e => {
 });
 const at = e => { const r = pan.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
 pan.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(-e.deltaY * (e.deltaMode ? 33 : 1) * (e.ctrlKey ? .01 : .002)), ...at(e)); }, {passive: false});
-pan.addEventListener('dblclick', e => { if (k > whole * 1.01) fit(); else zoom(1 / k, ...at(e)); });
+pan.addEventListener('dblclick', e => { if (k > whole * 1.01) fit(); else zoom(full / k, ...at(e)); });
 pan.addEventListener('pointerdown', e => { if (e.button > 1) return; if (e.button === 1) e.preventDefault(); held.set(e.pointerId, at(e)); pan.setPointerCapture(e.pointerId); pan.classList.add('held'); });
 pan.addEventListener('mousedown', e => { if (e.button === 1) e.preventDefault(); });
 pan.addEventListener('pointermove', e => {
+  if (chart && img?.naturalWidth) {
+    const f = (at(e)[0] - x) / (img.naturalWidth * k), v = valuesAt(chart, f);
+    at01 = v ? f : null; $('cap').textContent = [title, ...(v ?? [])].join(' · '); drawWalls();
+  }
   const a = held.get(e.pointerId);
   if (!a || !img?.naturalWidth) return;
   const b = at(e), o = [...held].find(h => h[0] !== e.pointerId)?.[1];
@@ -111,7 +152,7 @@ pan.addEventListener('pointermove', e => {
   else { x += b[0] - a[0]; y += b[1] - a[1]; put(); }
 });
 for (const t of ['pointerup', 'pointercancel']) pan.addEventListener(t, e => { held.delete(e.pointerId); pan.classList.toggle('held', held.size > 0); });
-addEventListener('resize', () => { if (img?.naturalWidth) { const was = k <= whole * 1.01; whole = Math.min(1, pan.clientWidth / img.naturalWidth, pan.clientHeight / img.naturalHeight); if (was) k = whole; k = Math.max(k, whole); put(); } });
+addEventListener('resize', () => { if (img?.naturalWidth) { const was = k <= whole * 1.01; whole = Math.min(full, pan.clientWidth / img.naturalWidth, pan.clientHeight / img.naturalHeight); if (was) k = whole; k = Math.max(k, whole); put(); } });
 const links = new Map([...document.querySelectorAll('nav a')].map(a => [a.hash.slice(1), a])), row = document.querySelector('nav div');
 const mark = () => {
   let on = null;

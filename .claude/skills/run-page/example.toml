@@ -26,12 +26,28 @@ name = "pressure"
 field = "pressure"
 label = "Pressure above the reference state (Pa)"
 
+# A chart instead of a picture of the field, left out where a step has no file. The files are yours to write,
+# for example the pressure along a wall (line) and a measurement (points), as JSON:
+#   {"series": [{"label": "Upper side", "line": [[x, y], ...], "points": [[x, y], ...]}], "levels": [[y, "Sonic"]]}
+# "points" and "levels" (dashed lines across) are optional; a chart takes four series at most.
+# [[picture]]
+# name = "cp"
+# chart = "runs/rae2822_case10/cp/{step:08d}.json"
+# label = "Pressure coefficient at the wall and the experiment"
+# x = "x/c"
+# y = "C_p"
+# x_range = [0, 1]
+# y_range = [1.2, -1.4]                         # bottom, top: the same for all steps, so that they compare
+# legend = "line: the run, circles: the experiment"
+# names = ["run", "experiment"]                 # of the line and the points, where the page shows values
+
 [[picture]]
 name = "te_speed"
 field = "velocity_magnitude"
 label = "Trailing edge: speed (m/s)"
 window = [0.85, 1.1, -0.12, 0.03]               # u0, u1, v0, v1 in m (default: all of the file)
-scale = 8                                       # pixels a cell of the large picture (default 4)
+scale = 8                                       # screen pixels a cell in the viewer at 100 % (default 4)
+pixels = 8                                      # pixels a cell in the file (default: enough for a width of 1000)
 
 [[picture]]
 name = "te_nut"
@@ -39,6 +55,7 @@ field = "eddy_viscosity"
 label = "Trailing edge: eddy viscosity (m^2/s)"
 window = [0.85, 1.1, -0.12, 0.03]
 scale = 8
+pixels = 8
 
 [[picture]]
 name = "schlieren"
