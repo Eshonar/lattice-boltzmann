@@ -107,6 +107,10 @@ pub struct Link {
     pub volume: f64,
 }
 
+/// A flat piece of wall: its corners in order (lattice coordinates) and its unit normal into
+/// the fluid ([`crate::surfel`]).
+pub type WallPiece = (Vec<[f64; 3]>, [f64; 3]);
+
 /// Nodes, links and collected volumes of a box.
 #[derive(Clone, Debug)]
 pub struct WallGeometry {
@@ -351,7 +355,7 @@ impl WallGeometry {
         axes: [AxisKind; 3],
         u_wall: impl Fn([f64; 3]) -> [f64; 3],
     ) -> Self {
-        Self::build(&DenseFine(fine), s, n, axes, None, u_wall)
+        Self::build(&DenseFine(fine), s, n, axes, None, u_wall).0
     }
 
     /// Geometry of the cells `band` of the box `n` (a band around the bodies): the slots of
@@ -371,6 +375,22 @@ impl WallGeometry {
         band: Vec<u64>,
         u_wall: impl Fn([f64; 3]) -> [f64; 3],
     ) -> Self {
+        Self::from_surface_band_pieces(surface, frame, s, n, axes, band, u_wall).0
+    }
+
+    /// [`WallGeometry::from_surface_band`] with the pieces of wall of every node, those its
+    /// surfel is made of: for pictures of the wall elements, the stepper needs only the
+    /// geometry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_surface_band_pieces(
+        surface: &Surface,
+        frame: &GridFrame,
+        s: u32,
+        n: [usize; 3],
+        axes: [AxisKind; 3],
+        band: Vec<u64>,
+        u_wall: impl Fn([f64; 3]) -> [f64; 3],
+    ) -> (Self, Vec<Vec<WallPiece>>) {
         assert!(s.is_power_of_two(), "s must be a power of two");
         assert!(band.windows(2).all(|w| w[0] < w[1]), "the band must be sorted, without repeats");
         let (lo, hi) = Self::cell_range(n, axes);
@@ -547,7 +567,7 @@ impl WallGeometry {
         axes: [AxisKind; 3],
         band: Option<Vec<u64>>,
         u_wall: impl Fn([f64; 3]) -> [f64; 3],
-    ) -> Self {
+    ) -> (Self, Vec<Vec<WallPiece>>) {
         use rayon::prelude::*;
         let (lo, hi) = Self::cell_range(n, axes);
         let ext = [0, 1, 2].map(|a| (hi[a] - lo[a]) as usize);
@@ -600,7 +620,7 @@ impl WallGeometry {
         let mut window: Vec<Option<LayerData>> = (0..nl).map(|_| None).collect();
         let mut made = 0usize; // layers whose nodes exist
         let mut split: HashMap<usize, Vec<u32>> = HashMap::new();
-        let mut pieces: Vec<Vec<(Vec<[f64; 3]>, [f64; 3])>> = Vec::new();
+        let mut pieces: Vec<Vec<WallPiece>> = Vec::new();
         // links of each layer along the upper half of the directions, in node order
         let mut upper: Vec<Vec<(u32, u8, Link)>> = (0..nl).map(|_| Vec::new()).collect();
         // the layers next to a layer (z - 1, z, z + 1, wrapped on a periodic z axis) in the band
@@ -702,7 +722,7 @@ impl WallGeometry {
             let (lf, lk) = geo.cell_nodes[b - 1];
             let last = (lf + lk) as usize;
             let view = Window { geo: &geo, layer_of_z: &layer_of_z, plane, window: &window, s };
-            let per_node: Vec<(Vec<(u8, Vec<Link>)>, Vec<(Vec<[f64; 3]>, [f64; 3])>)> =
+            let per_node: Vec<(Vec<(u8, Vec<Link>)>, Vec<WallPiece>)> =
                 (first..last).into_par_iter().map(|x| (view.node_links(x), view.node_pieces(x))).collect();
             if pieces.len() < geo.nodes.len() {
                 pieces.resize(geo.nodes.len(), Vec::new());
@@ -752,14 +772,14 @@ impl WallGeometry {
         pieces.resize(nn, Vec::new());
         geo.make_surfels(&pieces, &split);
         geo.finish();
-        geo
+        (geo, pieces)
     }
 
     /// Wall elements and their prism overlaps (`crate::surfel`) from the pieces of wall of
     /// every node; `split` holds the node of every fine cell of the cells with more than one.
     fn make_surfels(
         &mut self,
-        pieces: &[Vec<(Vec<[f64; 3]>, [f64; 3])>],
+        pieces: &[Vec<WallPiece>],
         split: &HashMap<usize, Vec<u32>>,
     ) {
         use rayon::prelude::*;
@@ -1435,7 +1455,7 @@ impl<'a> Window<'a> {
     }
 
     /// The pieces of wall of node `a` (none for a ghost), lattice coordinates.
-    fn node_pieces(&self, a: usize) -> Vec<(Vec<[f64; 3]>, [f64; 3])> {
+    fn node_pieces(&self, a: usize) -> Vec<WallPiece> {
         let geo = self.geo;
         let node = &geo.nodes[a];
         let mut out = Vec::new();

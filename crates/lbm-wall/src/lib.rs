@@ -13,7 +13,7 @@ pub mod sim;
 pub mod surfel;
 pub mod wallmodel;
 
-pub use geom::{AxisKind, FineCell, FineGrid, Link, Node, WallGeometry};
+pub use geom::{AxisKind, FineCell, FineGrid, Link, Node, WallGeometry, WallPiece};
 pub use poly::{HalfSpace, cube_cut, plic_offset};
 pub use surfel::{Surfel, SurfelEntry};
 pub use sim::{

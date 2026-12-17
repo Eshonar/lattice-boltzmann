@@ -4,12 +4,14 @@
 //! can be chosen again.
 
 mod gif;
+mod surfels;
 
+use std::fmt::Write;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use lbm_geom::{LoadOptions, load_mesh};
+use lbm_geom::{LoadOptions, TriMesh, load_mesh, vec3};
 use lbm_io::slice::{COLOR_CANVAS, COLOR_EMPTY, COLOR_INK, COLOR_MASKED, COLOR_NON_FINITE};
 use lbm_io::{ColorRange, Colormap, Config, Plane, PlotOptions, SliceData, SliceImage, plane_section, read_slice_data, render_values};
 
@@ -19,9 +21,14 @@ const USAGE: &str = "\
 usage: lbm-slice info FILE...
        lbm-slice png --field NAME [options] FILE...
        lbm-slice gif --field NAME --out FILE.gif [options] FILE...
+       lbm-slice walls --case FILE.toml --out FILE.json FILE
 
 FILE is a slice data file (.vti) of [[output.slice_data]]. `info` lists what the files hold.
 `png` draws one image per file; `gif` one animation of the files in the order given.
+`walls` writes lines, not pixels: the outlines of the bodies and the sections of the wall
+elements (surfels) of the finest level in the plane of the file, as lists of numbers
+u, v, u, v, ... in m (JSON: cell, bodies, surfels), to be drawn over an image at any size.
+`png` prints where the plot lies in the image and what part of the plane it shows.
 
   --field NAME          what to draw: an array of the file, <vector>_x, _y, _z or _magnitude,
                         or level
@@ -38,7 +45,7 @@ FILE is a slice data file (.vti) of [[output.slice_data]]. `info` lists what the
                         plane and filled over the cells, so the wall is the surface itself
   --body-color R,G,B    the colour of the bodies (default 120,120,120)
   --out PATH            png: the directory of the images (default: that of each file);
-                        gif: the animation
+                        gif: the animation; walls: the file of the lines
   --delay N             gif: hundredths of a second per frame (default 8)
   --text-scale N        size of the text (default: by the size of the plot)
   --no-colorbar         leave out the colour bar and the line with the smallest and largest value
@@ -135,23 +142,34 @@ fn parse(mut words: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(args)
 }
 
-/// The outlines of the bodies of the case in `plane`.
-fn bodies_of(case: &Path, plane: Plane) -> Result<Vec<[f64; 4]>, String> {
+/// The case and its bodies, placed in the domain (m) with outward normals, as a run loads them.
+fn load_case(case: &Path) -> Result<(Config, TriMesh), String> {
     let config = Config::load(case).map_err(|e| format!("{}: {e}", case.display()))?;
     let dir = case.parent().unwrap_or(Path::new("."));
-    let mut triangles = Vec::new();
+    let mut bodies = TriMesh::new(Vec::new(), Vec::new());
     for g in &config.geometry {
         let path = g.resolved_file(dir);
-        let loaded = load_mesh(&path, &LoadOptions::default()).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mesh = loaded.mesh;
-        for t in &mesh.triangles {
-            triangles.push(t.map(|i| {
-                let v = mesh.vertices[i as usize];
-                g.apply([v.x, v.y, v.z])
-            }));
+        let options = LoadOptions {
+            orient_outward: true,
+            ..LoadOptions::default()
+        };
+        let mut body = load_mesh(&path, &options).map_err(|e| format!("{}: {e}", path.display()))?.mesh;
+        for v in &mut body.vertices {
+            let p = g.apply([v.x, v.y, v.z]);
+            *v = vec3(p[0], p[1], p[2]);
         }
+        bodies.append(&body);
     }
-    Ok(plane_section(triangles, plane))
+    Ok((config, bodies))
+}
+
+/// The outlines of the bodies in `plane`.
+fn outlines_of(mesh: &TriMesh, plane: Plane) -> Vec<[f64; 4]> {
+    let corners = |i: u32| {
+        let v = mesh.vertices[i as usize];
+        [v.x, v.y, v.z]
+    };
+    plane_section(mesh.triangles.iter().map(|t| t.map(corners)), plane)
 }
 
 fn read(path: &Path) -> Result<SliceData, String> {
@@ -195,7 +213,7 @@ impl Drawer<'_> {
             None => Vec::new(),
             Some(case) => {
                 if self.bodies.as_ref().is_none_or(|(plane, _)| *plane != data.plane) {
-                    self.bodies = Some((data.plane, bodies_of(case, data.plane)?));
+                    self.bodies = Some((data.plane, outlines_of(&load_case(case)?.1, data.plane)));
                 }
                 self.bodies.as_ref().map(|b| b.1.clone()).unwrap_or_default()
             }
@@ -262,15 +280,82 @@ fn png(args: &Args) -> Result<(), String> {
         };
         let to = dir.join(format!("{stem}_{field}.png"));
         image.write_png(&to).map_err(|e| e.to_string())?;
+        let (plot, shows) = (image.plot, image.extent);
         println!(
-            "{}: {} by {} pixels, colours {:e} to {:e}",
+            "{}: {} by {} pixels, colours {:e} to {:e}, plot {} {} {} {} of {} {} {} {}",
             to.display(),
             image.width,
             image.height,
             image.range.0,
-            image.range.1
+            image.range.1,
+            plot.x,
+            plot.y,
+            plot.width,
+            plot.height,
+            shows[0],
+            shows[1],
+            shows[2],
+            shows[3]
         );
     }
+    Ok(())
+}
+
+/// Lines of points as a JSON list of lists of numbers, with `digits` after the point.
+fn json_lines(lines: &[Vec<[f64; 2]>], digits: usize) -> String {
+    let mut text = String::from("[");
+    for (i, line) in lines.iter().enumerate() {
+        text.push_str(if i == 0 { "[" } else { ",\n[" });
+        for (j, [u, v]) in line.iter().enumerate() {
+            let comma = if j == 0 { "" } else { "," };
+            // writing to a String does not fail
+            let _ = write!(text, "{comma}{u:.digits$},{v:.digits$}");
+        }
+        text.push(']');
+    }
+    text.push(']');
+    text
+}
+
+fn walls(args: &Args) -> Result<(), String> {
+    let case = args.case.as_deref().ok_or("walls needs --case FILE.toml")?;
+    let out = args.out.as_deref().ok_or("walls needs --out FILE.json")?;
+    let [path] = &args.files[..] else {
+        return Err("walls takes one slice data file: the lines are those of its plane".into());
+    };
+    let data = read(path)?;
+    let (config, mesh) = load_case(case)?;
+    if mesh.triangles.is_empty() {
+        return Err(format!("{}: no [[geometry]], so no walls", case.display()));
+    }
+    let dx = config.domain.dx0 / f64::from(1u32 << config.max_level());
+    let (min, max) = (config.domain.min, config.domain.max);
+    let lattice = surfels::Lattice {
+        min,
+        dx,
+        cells: std::array::from_fn(|a| ((max[a] - min[a]) / dx).round() as i64),
+    };
+    let [u, v] = data.origin;
+    let size = |n: usize| n as f64 * data.pixel_size;
+    let region = args.window.unwrap_or([u, u + size(data.width), v, v + size(data.height)]);
+    let bodies = surfels::join(&outlines_of(&mesh, data.plane), 1e-9 * dx);
+    let surfels = surfels::sections(&mesh, lattice, data.plane, region);
+    // a ten-thousandth of a cell
+    let digits = (4.0 - dx.log10()).ceil().max(0.0) as usize;
+    let text = format!(
+        "{{\"axis\":\"{}\",\"position\":{},\"cell\":{dx},\n\"bodies\":{},\n\"surfels\":{}}}\n",
+        data.plane.axis.name(),
+        data.plane.position,
+        json_lines(&bodies, digits),
+        json_lines(&surfels, digits)
+    );
+    std::fs::write(out, text).map_err(|e| format!("{}: {e}", out.display()))?;
+    println!(
+        "{}: {} outlines of bodies, {} lines of wall elements",
+        out.display(),
+        bodies.len(),
+        surfels.len()
+    );
     Ok(())
 }
 
@@ -364,6 +449,7 @@ fn main() -> ExitCode {
         "info" => run(info),
         "png" => run(png),
         "gif" => run(animation),
+        "walls" => run(walls),
         "" | "-h" | "--help" | "help" => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -402,6 +488,16 @@ mod tests {
         for bad in ["", "--field", "--range 1 a.vti", "--window 1,2,3 a.vti", "--what a.vti", "--smooth=1 a.vti", "--colormap jet a.vti"] {
             assert!(parse(words(bad)).is_err(), "`{bad}`");
         }
+    }
+
+    #[test]
+    fn lines_are_written_as_lists_of_numbers() {
+        let lines = [vec![[0.0, 1.0], [0.12345, -2.0]], vec![[1.0, 1.0], [2.0, 2.0], [3.0, 2.0]]];
+        assert_eq!(
+            json_lines(&lines, 3),
+            "[[0.000,1.000,0.123,-2.000],\n[1.000,1.000,2.000,2.000,3.000,2.000]]"
+        );
+        assert_eq!(json_lines(&[], 3), "[]");
     }
 
     #[test]

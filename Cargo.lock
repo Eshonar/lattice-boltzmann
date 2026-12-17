@@ -370,6 +370,7 @@ version = "0.1.0"
 dependencies = [
  "lbm-geom",
  "lbm-io",
+ "lbm-wall",
 ]
 
 [[package]]

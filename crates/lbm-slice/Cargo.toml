@@ -13,3 +13,5 @@ path = "src/main.rs"
 [dependencies]
 lbm-io = { path = "../lbm-io" }
 lbm-geom = { path = "../lbm-geom" }
+# the wall elements (surfels) of the bodies, for `walls`
+lbm-wall = { path = "../lbm-wall" }
