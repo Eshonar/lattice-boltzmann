@@ -1,0 +1,47 @@
+# The page of cases/rae2822_case10.toml. Copy this file beside the results of the run, for
+# example to runs/<case>/page.toml, and change it there. Paths are relative to the repository.
+title = "RAE2822 case 10"
+# paragraphs under the title
+about = ["Mach 0.75, angle of attack 2.81 degrees, Reynolds number 6.2 million, Spalart-Allmaras."]
+# what the page is, for a search among artifacts (default: the title)
+search = "Progress log of a compressible flow simulation around the RAE2822 airfoil, one record for every eighth step, with pictures."
+lang = "en"                                     # or "ko"
+
+data = "runs/rae2822_case10/slice_data"         # the .vti files of [[output.slice_data]]
+name = "wing"                                   # its name: <name>_<step>.vti
+out = "runs/rae2822_case10/page"                # everything the script writes goes here
+every = 8                                       # a record for the steps that are multiples of this
+steps = 1266                                    # optional: the last step of the run
+case = "cases/rae2822_case10.toml"              # optional: draws the bodies and the wall elements
+log = "runs/rae2822_case10/rae2822_case10.run.log"  # optional: the number of cells
+
+# The pictures of a record, in order. field: a name `lbm-slice info FILE` lists.
+[[picture]]
+name = "speed"
+field = "velocity_magnitude"
+label = "Speed (m/s)"
+
+[[picture]]
+name = "pressure"
+field = "pressure"
+label = "Pressure above the reference state (Pa)"
+
+[[picture]]
+name = "te_speed"
+field = "velocity_magnitude"
+label = "Trailing edge: speed (m/s)"
+window = [0.85, 1.1, -0.12, 0.03]               # u0, u1, v0, v1 in m (default: all of the file)
+scale = 8                                       # pixels a cell of the large picture (default 4)
+
+[[picture]]
+name = "te_nut"
+field = "eddy_viscosity"
+label = "Trailing edge: eddy viscosity (m^2/s)"
+window = [0.85, 1.1, -0.12, 0.03]
+scale = 8
+
+[[picture]]
+name = "schlieren"
+field = "schlieren"
+label = "Numerical schlieren |grad rho| / rho (1/m)"
+colormap = "grey"                               # default "rainbow"; range = [LO, HI] fixes the colours
