@@ -8,7 +8,7 @@ that draws the bodies and the wall elements over them as lines.
 SKILL.md says what goes into VIEW.toml (an example is example.toml). Paths in it are relative to the repository.
 In the directory `out`: site/ is the page, pictures/ its pictures one by one, notes.json the texts of the records
 (written by hand), and walls.json, drawn.json and artifact.json belong to this script. Python standard library only."""
-import argparse, base64, hashlib, html, json, math, os, re, struct, subprocess, sys, time, tomllib
+import argparse, base64, hashlib, html, json, math, os, re, struct, subprocess, sys, time, tomllib, zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -127,6 +127,11 @@ def draw(view, last):
         options = ["--field", p["field"], "--colormap", p.get("colormap", "rainbow")]
         options += ["--window", ",".join(map(str, window))] if window else []
         options += ["--range", ",".join(map(str, p["range"]))] if "range" in p else []
+        # the edges of the cells, from the levels in the file and the domain of the case
+        if p.get("grid"):
+            if not view.case:
+                sys.exit(f"picture {p['name']}: grid = true needs the case of the view")
+            options += ["--grid", str(view.case)]
         # the cells only: the page draws the bodies over them
         name, how = p["name"], [*options, "--scale", str(p["pixels"])]
         new = [s for s in steps if record.get(f"{s}/{name}", {}).get("how") != how or not (view.dir(s) / f"{name}.png").exists()]
@@ -137,6 +142,7 @@ def draw(view, last):
             for step, line in zip(part, told.splitlines(), strict=True):
                 view.dir(step).mkdir(parents=True, exist_ok=True)
                 os.replace(tmp / f"{view.file(step).stem}_{p['field']}.png", view.dir(step) / f"{name}.png")
+                squeeze(view.dir(step) / f"{name}.png")
                 record[f"{step}/{name}"] = {"how": how, "plot": line.split(", plot ")[1].replace(" of ", " ")}
             write_json(view.out / "drawn.json", record)
         if new:
@@ -162,6 +168,27 @@ def lines_of(lines, cell):
         q = [round(x / cell * 1000) for x in line]
         out.append(q[:2] + [q[i] - q[i - 2] for i in range(2, len(q))])
     return out
+
+
+def squeeze(path):
+    """Writes the PNG at `path` again with its image data deflated as tightly as zlib can: lbm-slice compresses
+    for speed, and drawn cell edges or flat colours then take tens of times the bytes they need. The pixels
+    stay the same."""
+    data, at, kept, image = path.read_bytes(), 8, [], b""
+    while at < len(data):
+        size, kind = struct.unpack(">I4s", data[at : at + 8])
+        if kind == b"IDAT":
+            image += data[at + 8 : at + 8 + size]
+            if not kept or kept[-1] is not None:
+                kept.append(None)  # where the image data goes
+        else:
+            kept.append(data[at : at + 12 + size])
+        at += 12 + size
+    packed = zlib.compress(zlib.decompress(image), 9)
+    chunk = struct.pack(">I", len(packed)) + b"IDAT" + packed + struct.pack(">I", zlib.crc32(b"IDAT" + packed))
+    out = data[:8] + b"".join(chunk if c is None else c for c in kept)
+    if len(out) < len(data):
+        path.write_bytes(out)
 
 
 def pack(path, pictures):

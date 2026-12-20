@@ -62,3 +62,11 @@ name = "schlieren"
 field = "schlieren"
 label = "Numerical schlieren |grad rho| / rho (1/m)"
 colormap = "grey"                               # default "rainbow"; range = [LO, HI] fixes the colours
+
+[[picture]]
+name = "grid"
+field = "level"                                 # the refinement level of the cell under each pixel
+label = "Grid: level of the cells and their edges"
+range = [0, 7]
+grid = true                                     # cell edges, from the levels and the domain of `case` (needs it)
+pixels = 4                                      # a cell must be two pixels or more to get edges

@@ -92,3 +92,9 @@ zoom in use. Keep it so: lines drawn into the pixels of a picture turn into step
 White dots mark the ends of the elements when a cell is ten pixels or more. Where a body is thinner than the pieces the wall
 elements are made of (a quarter of a cell), as at the tip of a sharp trailing edge, the run has no wall
 element, and the page shows the body without a line there.
+
+A picture with `grid = true` (field `level`, see `example.toml`) is the exception: the edges of the cells are
+drawn into its pixels (`lbm-slice png --grid`), each in its cell's colour darkened, because there are far too
+many of them to send as lines. They are axis-aligned and lie on pixel boundaries, so zooming makes them wider
+but never stepped. Give such a picture `pixels` of 2 or more: a cell gets edges only where it is two pixels
+across. The script deflates every new picture tightly (`squeeze`), which makes these edges cost little.
