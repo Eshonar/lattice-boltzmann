@@ -15,6 +15,8 @@ pub struct LbmPoolPlanArgs {
     pub theta: f64,
     pub ratio: f64,
     pub acoustic: f64,
+    pub flow_level: i32,
+    pub reserved: i32,
 }
 
 unsafe extern "C" {

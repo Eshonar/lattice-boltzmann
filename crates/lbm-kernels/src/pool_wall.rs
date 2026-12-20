@@ -11,12 +11,15 @@
 
 use std::ffi::c_void;
 
+use lbm_core::ColumnTable;
+
 use crate::comp::CompView;
 use crate::error::{KernelError, check};
 use crate::ffi::NbrIx;
 use crate::pool_comp_step_ffi::LbmPoolCompFields;
 use crate::pool_ffi::LbmPoolTreeGpu;
-use crate::wall_comp::{CpuCompWall, GpuCompWall, LbmWallCompParams, LbmWallCompTable};
+use crate::wall_column::{CpuColumns, GpuColumns, Stream};
+use crate::wall_comp::{CELL_VALUES, CpuCompWall, GpuCompWall, LbmWallCompParams, LbmWallCompTable};
 use crate::wall_ffi::LbmWallTable;
 
 /// `lbm_comp_view` as the pool's entry points fill it: the layout of the compressible level
@@ -110,6 +113,8 @@ fn same_len(len: usize, n: usize, who: &str) -> Result<(), KernelError> {
 pub struct PoolCpuCompWall {
     wall: CpuCompWall,
     n_patches: u64,
+    /// The wall columns (`docs/spec/wall_column.md`).
+    columns: Option<CpuColumns>,
 }
 
 impl PoolCpuCompWall {
@@ -122,7 +127,7 @@ impl PoolCpuCompWall {
         let n_patches = n_patches_of(table, "PoolCpuCompWall::new")?;
         // SAFETY: the caller vouches for the tables.
         let wall = unsafe { CpuCompWall::new(table, comp, aa) }?;
-        Ok(PoolCpuCompWall { wall, n_patches })
+        Ok(PoolCpuCompWall { wall, n_patches, columns: None })
     }
 
     pub fn n_nodes(&self) -> usize {
@@ -214,6 +219,8 @@ impl PoolCpuCompWall {
 pub struct PoolGpuCompWall {
     wall: GpuCompWall,
     n_patches: u64,
+    /// The wall columns (`docs/spec/wall_column.md`).
+    columns: Option<GpuColumns>,
 }
 
 impl PoolGpuCompWall {
@@ -226,7 +233,7 @@ impl PoolGpuCompWall {
         let n_patches = n_patches_of(table, "PoolGpuCompWall::new")?;
         // SAFETY: the caller vouches for the tables.
         let wall = unsafe { GpuCompWall::new(device, table, comp, aa) }?;
-        Ok(PoolGpuCompWall { wall, n_patches })
+        Ok(PoolGpuCompWall { wall, n_patches, columns: None })
     }
 
     pub fn n_nodes(&self) -> usize {
@@ -437,3 +444,231 @@ impl PoolCpuCompWall {
     }
 }
 // ==================== ranges of a CPU stage: end
+
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+
+impl PoolCpuCompWall {
+    /// The columns of `table` on this level, in place of those before, with rows of zero;
+    /// `refs`: where each of their cells lies ([`CpuCompWall::set_cells`]: pool slots of the
+    /// level, `slot * 64 + cell`, and table nodes).
+    pub fn set_columns(&mut self, table: &ColumnTable, refs: &[i64]) -> Result<(), KernelError> {
+        same_len(refs.len(), table.n_cells, "PoolCpuCompWall::set_columns")?;
+        self.columns = None;
+        self.wall.set_cells(refs)?;
+        self.columns = Some(CpuColumns::new(table)?);
+        Ok(())
+    }
+
+    /// After stage MACRO of the level of `f` at `parity`: what the columns read of its cells.
+    /// The loop is handed to `run` as in [`PoolCpuCompWall::stage_split`].
+    ///
+    /// # Safety
+    /// As [`PoolCpuCompWall::set`].
+    pub unsafe fn read_columns<R>(&mut self, f: &LbmPoolCompFields, parity: u8, prm: &LbmWallCompParams, run: R) -> Result<(), KernelError>
+    where
+        R: FnOnce(u64, &(dyn Fn(u64, u64) -> Result<(), KernelError> + Sync)) -> Result<(), KernelError>,
+    {
+        let v = self.view(f, parity)?;
+        let columns = self.columns.as_mut().ok_or_else(no_columns)?;
+        let n = columns.counts().cells as u64;
+        let (view, cells, prm) = (SharedView(v.raw()), self.wall.cell_ranges(columns), *prm);
+        if n == 0 {
+            return Ok(());
+        }
+        run(n, &move |begin, end| {
+            let view = view;
+            // SAFETY: the caller vouches for the fields, M is only read; `run` gives ranges that
+            // do not overlap.
+            unsafe { cells.get(view.0, &prm, begin, end) }
+        })
+    }
+
+    /// Their step ([`CpuColumns::step`]).
+    pub fn step_columns<R>(&mut self, first: bool, run: R) -> Result<(), KernelError>
+    where
+        R: FnMut(u64, &(dyn Fn(u64, u64) -> Result<(), KernelError> + Sync)) -> Result<(), KernelError>,
+    {
+        self.columns.as_mut().ok_or_else(no_columns)?.step(first, run)
+    }
+
+    /// What they give back, before stage WALL_FUNCTION: the first `cells[0]` cells of the list
+    /// with their populations, the `cells[1]` after them without
+    /// ([`CpuCompWall::put_cells`]), and the stress of the table nodes.
+    ///
+    /// # Safety
+    /// As [`PoolCpuCompWall::set`].
+    pub unsafe fn write_columns<R>(
+        &mut self,
+        f: &LbmPoolCompFields,
+        parity: u8,
+        prm: &LbmWallCompParams,
+        cells: [u64; 2],
+        run: R,
+    ) -> Result<(), KernelError>
+    where
+        R: FnOnce(u64, &(dyn Fn(u64, u64) -> Result<(), KernelError> + Sync)) -> Result<(), KernelError>,
+    {
+        let v = self.view(f, parity)?;
+        let columns = self.columns.as_mut().ok_or_else(no_columns)?;
+        let ([with_f, copies], under) = (cells, columns.counts().under as u64);
+        let n = with_f + copies;
+        if n > under {
+            return Err(KernelError::invalid(format!("PoolCpuCompWall::write_columns: {n} cells of {under}")));
+        }
+        if n > 0 {
+            let (view, cells, prm) = (SharedView(v.raw()), self.wall.cell_ranges(columns), *prm);
+            run(n, &move |begin, end| {
+                let view = view;
+                let mid = with_f.clamp(begin, end);
+                // SAFETY: as read_columns; every range writes its own cells.
+                unsafe {
+                    if begin < mid {
+                        cells.put(view.0, &prm, begin, mid, true)?;
+                    }
+                    if mid < end {
+                        cells.put(view.0, &prm, mid, end, false)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        self.wall.put_stress(columns)
+    }
+
+    /// The rows of the columns `sites` and the values of the cells `cells`.
+    pub fn get_columns(&self, sites: &[u32], cells: &[u32]) -> Result<(Vec<f64>, Vec<f64>), KernelError> {
+        let c = self.columns.as_ref().ok_or_else(no_columns)?;
+        let mut rows = vec![0.0; sites.len() * 3 * c.counts().rows];
+        let mut values = vec![0.0; cells.len() * CELL_VALUES];
+        c.rows(sites, &mut rows)?;
+        c.values(cells, &mut values)?;
+        Ok((rows, values))
+    }
+
+    pub fn put_columns(&mut self, sites: &[u32], rows: &[f64], cells: &[u32], values: &[f64]) -> Result<(), KernelError> {
+        let c = self.columns.as_mut().ok_or_else(no_columns)?;
+        c.set_rows(sites, rows)?;
+        c.set_values(cells, values)
+    }
+}
+
+fn no_columns() -> KernelError {
+    KernelError::invalid("the wall level has no wall columns")
+}
+
+impl PoolGpuCompWall {
+    /// As [`PoolCpuCompWall::set_columns`]; takes [`crate::wall_column::columns_bytes`] of the
+    /// device and 8 bytes for each cell.
+    pub fn set_columns(&mut self, device: i32, table: &ColumnTable, refs: &[i64]) -> Result<(), KernelError> {
+        same_len(refs.len(), table.n_cells, "PoolGpuCompWall::set_columns")?;
+        self.columns = None;
+        self.wall.set_cells(refs)?;
+        self.columns = Some(GpuColumns::new(device, table)?);
+        Ok(())
+    }
+
+    /// As [`PoolCpuCompWall::read_columns`] on device fields of tree `t`, queued on its stream.
+    ///
+    /// # Safety
+    /// As [`PoolGpuCompWall::set`].
+    pub unsafe fn read_columns(&mut self, t: *mut LbmPoolTreeGpu, f: &LbmPoolCompFields, parity: u8, prm: &LbmWallCompParams) -> Result<(), KernelError> {
+        // SAFETY: the caller vouches for t and f.
+        let (v, device, stream) = unsafe { self.view(t, f, parity) }?;
+        let columns = self.columns.as_mut().ok_or_else(no_columns)?;
+        same_device(device, columns)?;
+        let n = columns.counts().cells as u64;
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: the view of t's device, its stream.
+        unsafe { self.wall.get_cells_view(v.raw(), device, stream, prm, 0..n, columns) }
+    }
+
+    /// As [`PoolCpuCompWall::step_columns`], queued on the stream of tree `t`.
+    ///
+    /// # Safety
+    /// As [`PoolGpuCompWall::set`].
+    pub unsafe fn step_columns(&mut self, t: *mut LbmPoolTreeGpu, f: &LbmPoolCompFields, parity: u8, first: bool) -> Result<(), KernelError> {
+        // SAFETY: the caller vouches for t and f.
+        let (_, device, stream) = unsafe { self.view(t, f, parity) }?;
+        let columns = self.columns.as_mut().ok_or_else(no_columns)?;
+        same_device(device, columns)?;
+        columns.step(Stream(stream), first)
+    }
+
+    /// As [`PoolCpuCompWall::write_columns`] on device fields of tree `t`, queued on its stream.
+    ///
+    /// # Safety
+    /// As [`PoolGpuCompWall::set`].
+    pub unsafe fn write_columns(
+        &mut self,
+        t: *mut LbmPoolTreeGpu,
+        f: &LbmPoolCompFields,
+        parity: u8,
+        prm: &LbmWallCompParams,
+        cells: [u64; 2],
+    ) -> Result<(), KernelError> {
+        // SAFETY: the caller vouches for t and f.
+        let (v, device, stream) = unsafe { self.view(t, f, parity) }?;
+        let columns = self.columns.as_mut().ok_or_else(no_columns)?;
+        same_device(device, columns)?;
+        let [with_f, copies] = cells;
+        for (range, whole) in [(0..with_f, true), (with_f..with_f + copies, false)] {
+            if !range.is_empty() {
+                // SAFETY: the view of t's device, its stream.
+                unsafe { self.wall.put_cells_view(v.raw(), device, stream, prm, range, whole, columns) }?;
+            }
+        }
+        self.wall.put_stress(Stream(stream), columns)
+    }
+
+    /// As [`PoolCpuCompWall::get_columns`], after what is queued on the stream of tree `t`.
+    ///
+    /// # Safety
+    /// As [`PoolGpuCompWall::set`].
+    pub unsafe fn get_columns(
+        &mut self,
+        t: *mut LbmPoolTreeGpu,
+        f: &LbmPoolCompFields,
+        parity: u8,
+        sites: &[u32],
+        cells: &[u32],
+    ) -> Result<(Vec<f64>, Vec<f64>), KernelError> {
+        // SAFETY: the caller vouches for t and f.
+        let stream = Stream(unsafe { self.view(t, f, parity) }?.2);
+        let c = self.columns.as_mut().ok_or_else(no_columns)?;
+        let mut rows = vec![0.0; sites.len() * 3 * c.counts().rows];
+        let mut values = vec![0.0; cells.len() * CELL_VALUES];
+        c.rows(stream, sites, &mut rows)?;
+        c.values(stream, cells, &mut values)?;
+        Ok((rows, values))
+    }
+
+    /// # Safety
+    /// As [`PoolGpuCompWall::set`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn put_columns(
+        &mut self,
+        t: *mut LbmPoolTreeGpu,
+        f: &LbmPoolCompFields,
+        parity: u8,
+        sites: &[u32],
+        rows: &[f64],
+        cells: &[u32],
+        values: &[f64],
+    ) -> Result<(), KernelError> {
+        // SAFETY: the caller vouches for t and f.
+        let stream = Stream(unsafe { self.view(t, f, parity) }?.2);
+        let c = self.columns.as_mut().ok_or_else(no_columns)?;
+        c.set_rows(stream, sites, rows)?;
+        c.set_values(stream, cells, values)
+    }
+}
+
+fn same_device(device: i32, columns: &GpuColumns) -> Result<(), KernelError> {
+    if device != columns.device() {
+        return Err(KernelError::invalid(format!("wall columns of device {} on device {device}", columns.device())));
+    }
+    Ok(())
+}
+// ==================== wall columns: end

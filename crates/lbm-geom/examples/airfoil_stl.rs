@@ -6,8 +6,9 @@
 //!     [--te-thickness T]
 //! ```
 //!
-//! `<section>` is `naca:XXXX` (NACA 4-digit, sharp trailing edge) or `table:<file>` (three
-//! columns `x y_upper y_lower` in chord units, see `lbm_geom::airfoil::Ordinates`). The
+//! `<section>` is `naca:XXXX` (NACA 4-digit, sharp trailing edge), `table:<file>` (three
+//! columns `x y_upper y_lower` in chord units, see `lbm_geom::airfoil::Ordinates`) or `circle`
+//! (a circular cylinder whose diameter is the chord, centre at `x = chord / 2`). The
 //! leading edge is at the origin, the chord along +x, the thickness along +y and the span
 //! from `z0` to `z1` (metres). `--tol` is the largest distance, in chord units, of the
 //! facets from the smooth section. `--te-thickness` cuts the trailing edge off perpendicular
@@ -24,7 +25,7 @@ use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: airfoil_stl <naca:XXXX|table:FILE> <out.stl> [--chord C] [--z0 Z] \
+    let usage = "usage: airfoil_stl <naca:XXXX|table:FILE|circle> <out.stl> [--chord C] [--z0 Z] \
                  [--z1 Z] [--tol T] [--stations N] [--te-thickness T]";
     let source = args.next().ok_or(usage)?;
     let out = PathBuf::from(args.next().ok_or(usage)?);
@@ -61,6 +62,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             o.section(tol),
             format!("table {path}: {} + {} points, {te} trailing edge", n.0, n.1),
         )
+    } else if source == "circle" {
+        // corners on the circle, so many that the chords stay within `tol` of it: a sagitta
+        // r (1 - cos(pi / n)) <= tol, n a multiple of 8 (the section is symmetric about both
+        // axes and the diagonals), counter-clockwise from the rear point
+        let r = 0.5;
+        let n = (std::f64::consts::PI / (1.0 - tol / r).acos() / 8.0).ceil() as usize * 8;
+        let section = (0..n)
+            .map(|k| {
+                let phi = std::f64::consts::TAU * k as f64 / n as f64;
+                (r + r * phi.cos(), r * phi.sin())
+            })
+            .collect();
+        (section, format!("circle of diameter 1 chord, {n} corners"))
     } else {
         return Err(usage.into());
     };

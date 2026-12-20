@@ -63,6 +63,34 @@ pub struct CompAmrConfig {
     /// from above. 0 (the default) leaves the threshold to the budget alone (S2).
     pub flow_threshold: f64,
     // ==================== light grid: end
+    // ==================== thresholds by variable: begin (amr_pool.md 14.58, C-D90)
+    /// The relative change of the density between neighbouring cells that asks for refinement
+    /// (0.02 = 2 %). Not set: `√3 flow_threshold U` with U in lattice units, as above. 0 leaves
+    /// the density out of the flow indicator. Needs `flow_threshold` > 0: where the budget
+    /// raises the thresholds, those of all variables rise by the same factor.
+    pub density_threshold: Option<f64>,
+    /// The same for the temperature.
+    pub temperature_threshold: Option<f64>,
+    /// Patches merge where every variable lies below its threshold times this, in [0, 0.5): a
+    /// refined cell sees half the change, so from 0.5 on it would merge again at once. 0 merges
+    /// nothing. Not set: from `amr.quality` (0.4 at 0, 0.1 at 1).
+    pub merge_ratio: Option<f64>,
+    // ==================== thresholds by variable: end
+    // ==================== levels of the walls: begin (amr_pool.md 14.60, C-D92)
+    /// The finest level the thresholds above refine to. The levels from it to `amr.max_level`
+    /// are then for the cells around the bodies alone, which always have the finest level, and
+    /// the steps of one level down from them. Not set: `amr.max_level`.
+    pub flow_max_level: Option<u8>,
+    // ==================== levels of the walls: end
+    // ==================== thresholds by distance: begin (amr_pool.md 14.61, C-D93)
+    /// The distance from the walls (m) beyond which the thresholds of the flow (velocity, density
+    /// and temperature) grow in proportion to the distance: at twice this distance a change
+    /// between cells has to be twice as large to refine or to keep its cells. What a vortex does
+    /// to the flow at the body falls off so; a strong one keeps its cells far away too. For runs
+    /// that look at the body; not set: the same thresholds everywhere. The waves
+    /// (`acoustic_threshold`) are followed as before.
+    pub threshold_distance: Option<f64>,
+    // ==================== thresholds by distance: end
 }
 
 impl Default for CompAmrConfig {
@@ -71,6 +99,11 @@ impl Default for CompAmrConfig {
             acoustic_threshold: 4e-4,
             cells_per_wave: 16.0,
             flow_threshold: 0.0,
+            density_threshold: None,
+            temperature_threshold: None,
+            merge_ratio: None,
+            flow_max_level: None,
+            threshold_distance: None,
         }
     }
 }
@@ -312,7 +345,7 @@ impl Config {
     pub fn pool_bytes_per_cell(&self) -> u64 {
         match self.turbulence.model {
             TurbulenceModel::Subgrid => POOL_BYTES_PER_CELL,
-            TurbulenceModel::Sa => POOL_BYTES_PER_CELL + POOL_SA_BYTES_PER_CELL,
+            TurbulenceModel::Sa | TurbulenceModel::SaDdes => POOL_BYTES_PER_CELL + POOL_SA_BYTES_PER_CELL,
         }
     }
     // ==================== turbulence: end
@@ -333,19 +366,21 @@ pub(super) fn issues(config: &Config) -> Vec<KeyIssue> {
     };
     let positive = |v: f64| v.is_finite() && v > 0.0;
     // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
-    if config.turbulence.model == TurbulenceModel::Sa {
+    if config.turbulence.model.spalart_allmaras() {
+        let model = config.turbulence.model.name();
         if config.max_level() == 0 {
             add(
                 "turbulence.model",
-                "\"sa\" runs on the grid with refinement: the case needs amr.max_level of 1 or more (docs/spec/turbulence.md 9.8)"
-                    .to_string(),
+                format!(
+                    "\"{model}\" runs on the grid with refinement: the case needs amr.max_level of 1 or more (docs/spec/turbulence.md 9.8)"
+                ),
             );
         }
         if let Some(g) = config.geometry.iter().find(|g| g.surface != SurfaceModel::WallModel) {
             add(
                 "turbulence.model",
                 format!(
-                    "\"sa\" needs surface = \"wall_model\" on every body, `{}` has another (docs/spec/turbulence.md 4)",
+                    "\"{model}\" needs surface = \"wall_model\" on every body, `{}` has another (docs/spec/turbulence.md 4)",
                     g.file
                 ),
             );
@@ -353,11 +388,24 @@ pub(super) fn issues(config: &Config) -> Vec<KeyIssue> {
         if comp.energy != EnergyVariable::Total {
             add(
                 "turbulence.model",
-                "\"sa\" needs compressible.energy = \"total\" (docs/spec/turbulence.md 8)".to_string(),
+                format!("\"{model}\" needs compressible.energy = \"total\" (docs/spec/turbulence.md 8)"),
             );
         }
     }
     // ==================== turbulence: end
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    if config.turbulence.wall_columns {
+        if !config.turbulence.model.spalart_allmaras() {
+            add(
+                "turbulence.wall_columns",
+                "the columns carry nu~ of the Spalart-Allmaras model: set turbulence.model (docs/spec/wall_column.md)".to_string(),
+            );
+        }
+        if config.geometry.is_empty() {
+            add("turbulence.wall_columns", "no [[geometry]]: there are no walls for the columns".to_string());
+        }
+    }
+    // ==================== wall columns: end
     if !(comp.gamma.is_finite() && comp.gamma > 1.0) {
         add(
             "compressible.gamma",
@@ -538,6 +586,53 @@ pub(super) fn issues(config: &Config) -> Vec<KeyIssue> {
         );
     }
     // ==================== light grid: end
+    // ==================== thresholds by variable: begin (amr_pool.md 14.58, C-D90)
+    for (key, value) in [
+        ("compressible.amr.density_threshold", a.density_threshold),
+        ("compressible.amr.temperature_threshold", a.temperature_threshold),
+    ] {
+        let Some(v) = value else { continue };
+        if !(0.0..1.0).contains(&v) {
+            add(key, format!("{v} must lie in [0, 1): a relative change between neighbouring cells"));
+        } else if v > 0.0 && !(a.flow_threshold > 0.0 && config.frame.free_stream != [0.0; 3]) {
+            add(
+                key,
+                "needs compressible.amr.flow_threshold above 0 and a free stream: the thresholds of the variables keep their ratio to the velocity's (amr_pool.md 14.58)"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(r) = a.merge_ratio
+        && !(0.0..0.5).contains(&r)
+    {
+        add(
+            "compressible.amr.merge_ratio",
+            format!("{r} must lie in [0, 0.5): a refined cell sees half the change (amr_pool.md 12.1)"),
+        );
+    }
+    // ==================== thresholds by variable: end
+    // ==================== levels of the walls: begin (amr_pool.md 14.60, C-D92)
+    if let Some(l) = a.flow_max_level
+        && l > config.max_level()
+    {
+        add(
+            "compressible.amr.flow_max_level",
+            format!("{l} lies above the finest level of the grid, {}", config.max_level()),
+        );
+    }
+    // ==================== levels of the walls: end
+    // ==================== thresholds by distance: begin (amr_pool.md 14.61, C-D93)
+    if let Some(d) = a.threshold_distance {
+        if !(d > 0.0 && d.is_finite()) {
+            add("compressible.amr.threshold_distance", format!("{d} must be a finite length above 0 (m)"));
+        } else if config.geometry.is_empty() {
+            add(
+                "compressible.amr.threshold_distance",
+                "needs [[geometry]]: the thresholds grow with the distance from its walls".to_string(),
+            );
+        }
+    }
+    // ==================== thresholds by distance: end
     if config.max_level() > 0 {
         if config.cell_limit(config.pool_bytes_per_cell()).is_none() {
             add(
@@ -672,6 +767,7 @@ pub(super) fn lints(config: &Config) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use toml::Value;
 
     const CASE: &str = r#"
 [case]
@@ -872,5 +968,106 @@ gamma = 1.4").is_empty());
         // an isothermal case keeps its storage default
         let iso = Config::from_toml_str(&CASE.replace("[compressible]\ntheta = 0.55\n", "")).map(|c| c.storage.format);
         assert!(iso.is_err() || iso.unwrap() == StorageFormat::Fp64);
+    }
+
+    /// The refinement thresholds by variable (amr_pool.md 14.58): what is read, what is refused
+    /// and that a run takes them while it goes.
+    #[test]
+    fn the_refinement_thresholds_are_given_by_variable() {
+        let table = |keys: &str| format!("[compressible.amr]\n{keys}\n[compressible]");
+        let keys = |list: &str| issues_of("[compressible]", &table(list)).into_iter().map(|i| i.key).collect::<Vec<_>>();
+        let good = "flow_threshold = 0.02\ndensity_threshold = 0.01\ntemperature_threshold = 0.0\nmerge_ratio = 0.4";
+        assert!(keys(good).is_empty());
+        let text = CASE.replacen("[compressible]", &table(good), 1);
+        let config = Config::from_toml_str(&text).expect("valid");
+        let amr = &config.compressible.as_ref().unwrap().amr;
+        assert_eq!(
+            (amr.density_threshold, amr.temperature_threshold, amr.merge_ratio),
+            (Some(0.01), Some(0.0), Some(0.4))
+        );
+        assert_eq!(Config::from_toml_str(&config.to_toml_string().unwrap()).unwrap(), config);
+        let plain = Config::from_toml_str(CASE).unwrap();
+        let amr = &plain.compressible.as_ref().unwrap().amr;
+        assert_eq!((amr.density_threshold, amr.temperature_threshold, amr.merge_ratio), (None, None, None));
+
+        // the ratio to the velocity's threshold needs that threshold; leaving a variable out does not
+        assert_eq!(keys("density_threshold = 0.01"), ["compressible.amr.density_threshold"]);
+        assert!(keys("density_threshold = 0.0").is_empty());
+        assert_eq!(keys("flow_threshold = 0.02\ntemperature_threshold = 1.0"), ["compressible.amr.temperature_threshold"]);
+        assert_eq!(keys("merge_ratio = 0.5"), ["compressible.amr.merge_ratio"]);
+        assert_eq!(keys("merge_ratio = -0.1"), ["compressible.amr.merge_ratio"]);
+
+        // while the run goes: set, refused and put back to not set
+        for (key, value) in [
+            ("flow_threshold", 0.05),
+            ("density_threshold", 0.03),
+            ("temperature_threshold", 0.02),
+            ("acoustic_threshold", 5e-3),
+            ("cells_per_wave", 12.0),
+            ("merge_ratio", 0.3),
+        ] {
+            let key = format!("compressible.amr.{key}");
+            let (_, diff) = config.set(&key, Some(Value::Float(value))).unwrap_or_else(|e| panic!("{key}: {e:?}"));
+            assert!(diff.applied.iter().any(|c| c.key == key), "{key}: {diff:?}");
+        }
+        assert!(config.set("compressible.amr.merge_ratio", Some(Value::Float(0.6))).is_err());
+        let (after, _) = config.set("compressible.amr.merge_ratio", None).expect("optional");
+        assert_eq!(after.compressible.unwrap().amr.merge_ratio, None);
+    }
+
+    /// The finest level of the flow's own refinement (amr_pool.md 14.60): not above the grid's,
+    /// and a run takes it while it goes.
+    #[test]
+    fn the_flow_may_stop_below_the_level_of_the_walls() {
+        let table =
+            |level: u8| format!("[compressible.amr]\nflow_max_level = {level}\n[amr]\nmax_level = 4\nmemory_gb = 1.0\n[compressible]");
+        let keys = |level: u8| issues_of("[compressible]", &table(level)).into_iter().map(|i| i.key).collect::<Vec<_>>();
+        assert!(keys(2).is_empty() && keys(4).is_empty(), "{:?} {:?}", keys(2), keys(4));
+        assert_eq!(keys(5), ["compressible.amr.flow_max_level"]);
+        let config = Config::from_toml_str(&CASE.replacen("[compressible]", &table(2), 1)).expect("valid");
+        assert_eq!(config.compressible.as_ref().unwrap().amr.flow_max_level, Some(2));
+        assert_eq!(Config::from_toml_str(&config.to_toml_string().unwrap()).unwrap(), config);
+        let key = "compressible.amr.flow_max_level";
+        let (_, diff) = config.set(key, Some(Value::Integer(3))).expect("a runtime key");
+        assert!(diff.applied.iter().any(|c| c.key == key), "{diff:?}");
+        assert!(config.set(key, Some(Value::Integer(5))).is_err());
+        assert_eq!(config.set(key, None).expect("optional").0.compressible.unwrap().amr.flow_max_level, None);
+    }
+
+    /// The distance from the walls beyond which the thresholds grow (amr_pool.md 14.61): a length,
+    /// and a case with bodies.
+    #[test]
+    fn the_thresholds_may_grow_with_the_distance_from_the_walls() {
+        let table = |d: &str| format!("[compressible.amr]\nthreshold_distance = {d}\n[compressible]");
+        let body = "\n[[geometry]]\nfile = \"body.stl\"\nsurface = \"wall_model\"\n";
+        let keys = |d: &str, body: &str| {
+            let text = CASE.replacen("[compressible]", &table(d), 1) + body;
+            match Config::from_toml_str(&text) {
+                Ok(_) => Vec::new(),
+                Err(e) => vec![e.to_string()],
+            }
+        };
+        assert!(keys("0.5", body).is_empty(), "{:?}", keys("0.5", body));
+        for (d, b) in [("0.0", body), ("-1.0", body), ("0.5", "")] {
+            let got = keys(d, b);
+            assert!(got.len() == 1 && got[0].contains("compressible.amr.threshold_distance"), "{d}: {got:?}");
+        }
+    }
+
+    /// The wall columns (docs/spec/wall_column.md): off without the key, kept by writing the case,
+    /// and refused without walls or without nu~.
+    #[test]
+    fn the_wall_columns_need_walls_and_the_model() {
+        let body = "\n[[geometry]]\nfile = \"body.stl\"\nsurface = \"wall_model\"\n";
+        let amr = "[amr]\nmax_level = 1\nmemory_gb = 1.0\n";
+        let case = |turbulence: &str, body: &str| Config::from_toml_str(&format!("{CASE}{body}\n{amr}[turbulence]\n{turbulence}\n"));
+        assert!(!case("model = \"sa\"", body).expect("valid").turbulence.wall_columns);
+        let on = case("model = \"sa\"\nwall_columns = true", body).expect("valid");
+        assert!(on.turbulence.wall_columns);
+        assert_eq!(Config::from_toml_str(&on.to_toml_string().unwrap()).unwrap(), on);
+        for (t, b) in [("wall_columns = true", body), ("model = \"sa\"\nwall_columns = true", "")] {
+            let e = case(t, b).expect_err("refused").to_string();
+            assert!(e.contains("turbulence.wall_columns"), "{t}: {e}");
+        }
     }
 }

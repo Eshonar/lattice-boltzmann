@@ -105,10 +105,19 @@ impl Config {
         issues.0.extend(super::compressible::issues(self));
         // ==================== compressible: end
         // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
-        if self.turbulence.model == TurbulenceModel::Sa && self.compressible.is_none() {
+        if self.turbulence.model.spalart_allmaras() && self.compressible.is_none() {
             issues.add(
                 "turbulence.model",
-                "\"sa\" is a model of the compressible run: the case needs [compressible] (docs/spec/turbulence.md 9.8)",
+                format!(
+                    "\"{}\" is a model of the compressible run and needs [compressible] (docs/spec/turbulence.md 9.8)",
+                    self.turbulence.model.name()
+                ),
+            );
+        }
+        if self.turbulence.wall_columns && self.compressible.is_none() {
+            issues.add(
+                "turbulence.wall_columns",
+                "the wall columns are a model of the compressible run and need [compressible] (docs/spec/wall_column.md)".to_string(),
             );
         }
         // ==================== turbulence: end

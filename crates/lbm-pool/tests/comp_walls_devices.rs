@@ -342,6 +342,7 @@ fn kernel_params(par: &RefParams, accel: [f64; 3]) -> CompParams {
         frac: 0,
         sa_scale: 1.0,
         sa_far: 0.0,
+        sigma_dist: 0.0,
         sa: 0,
         reserved: 0,
     }
@@ -706,6 +707,7 @@ fn start(sim: &CompWallSim, prm: &CompParams, kinds: &[Kind], cuts: Option<&Cuts
                 .filter(|l| l.to == me)
                 .map(|l| WallRows { peer: l.from, nodes: l.nodes, rows: l.recv.clone() })
                 .collect(),
+            ..WallPart::default()
         };
         let cap = p.comp.mask.len();
         let host = device_host(&reference.s, &reference.host0, &snaps[dn], cap);

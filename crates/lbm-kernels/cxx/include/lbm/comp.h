@@ -271,22 +271,29 @@ LBM_HD LBM_INLINE double theta_from_internal(double rho, double rho_e, double ga
 }
 
 LBM_HD LBM_INLINE double sound_speed(double theta, double gamma) {
-    return sqrt(gamma * theta / 3.0);
+    return sqrt(gamma * theta * (1.0 / 3.0));
+}
+
+// Molecular dynamic viscosity rho nu of a cell.
+LBM_HD LBM_INLINE double dynamic_viscosity(const lbm_comp_params& prm, double rho,
+                                           double theta) {
+    if (prm.visc == LBM_COMP_VISC_KINEMATIC) return prm.nu * rho;
+    if (prm.visc == LBM_COMP_VISC_DYNAMIC) return prm.nu;
+    const double t = theta / prm.theta_ref;
+    return prm.nu * t * sqrt(t) * (1.0 + prm.suth_s) / (t + prm.suth_s);
 }
 
 // Molecular kinematic viscosity of a cell.
 LBM_HD LBM_INLINE double kinematic_viscosity(const lbm_comp_params& prm, double rho,
                                              double theta) {
     if (prm.visc == LBM_COMP_VISC_KINEMATIC) return prm.nu;
-    if (prm.visc == LBM_COMP_VISC_DYNAMIC) return prm.nu / rho;
-    const double t = theta / prm.theta_ref;
-    return prm.nu * t * sqrt(t) * (1.0 + prm.suth_s) / (t + prm.suth_s) / rho;
+    return dynamic_viscosity(prm, rho, theta) / rho;
 }
 
 // to_fix(x, 60) from the bits of x: integer operations alone. `bits` are those of x.
-LBM_HD LBM_INLINE bool energy_to_fix_bits(uint64_t bits, int64_t& out) {
+LBM_HD LBM_INLINE bool energy_to_fix_bits(uint64_t bits, int64_t& out, int up = 0) {
     // |x| = m 2^(e - 1075) with 2^52 <= m < 2^53 (e = 0: below 2^-1021, which rounds to 0)
-    const int e = (int)(bits >> 52) & 0x7ff;
+    const int e = ((int)(bits >> 52) & 0x7ff) + up;
     if (e >= 1023 + 3) return false; // |x| >= 2^3, infinite or not a number
     const uint64_t m = (bits & 0xfffffffffffffull) | 0x10000000000000ull;
     const int right = 1075 - 60 - e;
@@ -318,6 +325,17 @@ LBM_HD LBM_INLINE bool energy_to_fix_many(double x, int64_t& out) {
     return energy_to_fix_bits((uint64_t)__double_as_longlong(x), out);
 #else
     return energy_to_fix(x, out);
+#endif
+}
+
+// energy_to_fix of `factor` x for a factor that is a power of two not below one, without the
+// multiplication on a GPU.
+LBM_HD LBM_INLINE bool scaled_to_fix(double x, double factor, int64_t& out) {
+#if LBM_ON_DEVICE
+    const int up = (int)((uint64_t)__double_as_longlong(factor) >> 52) - 1023;
+    return energy_to_fix_bits((uint64_t)__double_as_longlong(x), out, up);
+#else
+    return energy_to_fix(x * factor, out);
 #endif
 }
 

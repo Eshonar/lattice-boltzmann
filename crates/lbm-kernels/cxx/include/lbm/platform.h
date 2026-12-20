@@ -28,6 +28,15 @@
 #endif
 #endif
 
+// A part of a stage, large enough that its call costs nothing: inlined on the GPU, a function of
+// its own on the CPU, because MSVC takes more than linear time in the size of a function (with
+// every part inlined, the wall stages took it 10 minutes).
+#if defined(__CUDACC__)
+#define LBM_PART LBM_INLINE
+#else
+#define LBM_PART LBM_NOINLINE inline
+#endif
+
 // True only while nvcc compiles device code (not the host half of a .cu file).
 #if defined(__CUDA_ARCH__)
 #define LBM_ON_DEVICE 1

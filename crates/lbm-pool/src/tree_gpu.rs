@@ -1431,6 +1431,71 @@ impl crate::comp_wall::CompWallExec for GpuTree {
         // SAFETY: as comp_wall_stage.
         unsafe { w.get_i64(self.raw.as_ptr(), &raw, parity, buf) }
     }
+
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    fn comp_wall_set_columns(&mut self, w: &mut Self::CompWall, table: &crate::comp_wall::ColumnTable, refs: &[i64]) -> Result<(), KernelError> {
+        w.set_columns(self.device, table, refs)
+    }
+
+    fn comp_wall_read_columns(
+        &mut self,
+        w: &mut Self::CompWall,
+        f: &mut Self::CompStepFields,
+        parity: u8,
+        prm: &crate::comp_wall::LbmWallCompParams,
+    ) -> Result<(), KernelError> {
+        let raw = self.comp_fields(f, "GpuTree::comp_wall_read_columns")?;
+        // SAFETY: as comp_wall_stage.
+        unsafe { w.read_columns(self.raw.as_ptr(), &raw, parity, prm) }
+    }
+
+    fn comp_wall_step_columns(&mut self, w: &mut Self::CompWall, f: &mut Self::CompStepFields, parity: u8, first: bool) -> Result<(), KernelError> {
+        let raw = self.comp_fields(f, "GpuTree::comp_wall_step_columns")?;
+        // SAFETY: as comp_wall_stage.
+        unsafe { w.step_columns(self.raw.as_ptr(), &raw, parity, first) }
+    }
+
+    fn comp_wall_write_columns(
+        &mut self,
+        w: &mut Self::CompWall,
+        f: &mut Self::CompStepFields,
+        parity: u8,
+        prm: &crate::comp_wall::LbmWallCompParams,
+        cells: [u64; 2],
+    ) -> Result<(), KernelError> {
+        let raw = self.comp_fields(f, "GpuTree::comp_wall_write_columns")?;
+        // SAFETY: as comp_wall_stage.
+        unsafe { w.write_columns(self.raw.as_ptr(), &raw, parity, prm, cells) }
+    }
+
+    fn comp_wall_get_columns(
+        &mut self,
+        w: &mut Self::CompWall,
+        f: &mut Self::CompStepFields,
+        parity: u8,
+        sites: &[u32],
+        cells: &[u32],
+    ) -> Result<(Vec<f64>, Vec<f64>), KernelError> {
+        let raw = self.comp_fields(f, "GpuTree::comp_wall_get_columns")?;
+        // SAFETY: as comp_wall_stage.
+        unsafe { w.get_columns(self.raw.as_ptr(), &raw, parity, sites, cells) }
+    }
+
+    fn comp_wall_put_columns(
+        &mut self,
+        w: &mut Self::CompWall,
+        f: &mut Self::CompStepFields,
+        parity: u8,
+        sites: &[u32],
+        rows: &[f64],
+        cells: &[u32],
+        values: &[f64],
+    ) -> Result<(), KernelError> {
+        let raw = self.comp_fields(f, "GpuTree::comp_wall_put_columns")?;
+        // SAFETY: as comp_wall_stage.
+        unsafe { w.put_columns(self.raw.as_ptr(), &raw, parity, sites, rows, cells, values) }
+    }
+    // ==================== wall columns: end
 }
 
 // ==================== compressible walls on devices: begin (comp_wall.rs)

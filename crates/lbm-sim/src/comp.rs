@@ -204,6 +204,7 @@ pub fn kernel_params(par: &RefParams, storage: Storage) -> Result<comp::CompPara
         frac: 0,
         sa_scale: 1.0,
         sa_far: 0.0,
+        sigma_dist: 0.0,
         sa: 0,
         reserved: 0,
     }
@@ -1939,18 +1940,10 @@ fn drive<C: CompCase>(
     let mut faces_file = open_series(&faces_path(&layout), FACES_HEADER, first_step)?;
     // ==================== wall forces: begin (amr_pool.md 14.34)
     let forces_path = layout.root().join("forces.csv");
-    let mut forces_file = if control.config().output.forces.interval > 0 {
-        Some(open_series(&forces_path, FORCES_HEADER, first_step)?)
-    } else {
-        None
-    };
-    let mut surface_pvd = if control.config().output.surface.interval > 0 {
-        let mut index = PvdIndex::open(layout.surface_pvd_path())?;
-        index.truncate_after(sim.time());
-        Some(index)
-    } else {
-        None
-    };
+    // opened with the first row or file: both intervals can be set while the run goes on
+    let mut forces_file = None;
+    let mut surface_pvd = None;
+    let start_time = sim.time();
     let mut forces_reported = false;
     let mut surface_reported = false;
     // ==================== wall forces: end
@@ -2051,9 +2044,11 @@ fn drive<C: CompCase>(
             pvd.add(sim.time(), &pvd.relative(&path))?;
         }
         // ==================== wall forces: begin (amr_pool.md 14.34)
-        if let Some(file) = forces_file.as_mut()
-            && due(step, config.output.forces.interval)
-        {
+        if due(step, config.output.forces.interval) {
+            let file = match forces_file.as_mut() {
+                Some(file) => file,
+                None => forces_file.insert(open_series(&forces_path, FORCES_HEADER, first_step)?),
+            };
             match sim.forces(config)? {
                 Some(f) => writeln!(
                     file,
@@ -2077,9 +2072,15 @@ fn drive<C: CompCase>(
                 None => {}
             }
         }
-        if let Some(index) = surface_pvd.as_mut()
-            && due(step, config.output.surface.interval)
-        {
+        if due(step, config.output.surface.interval) {
+            let index = match surface_pvd.as_mut() {
+                Some(index) => index,
+                None => {
+                    let index = surface_pvd.insert(PvdIndex::open(layout.surface_pvd_path())?);
+                    index.truncate_after(start_time);
+                    index
+                }
+            };
             let path = layout.surface_path(step);
             match sim.write_surface(config, &path)? {
                 Some((_, written)) => {

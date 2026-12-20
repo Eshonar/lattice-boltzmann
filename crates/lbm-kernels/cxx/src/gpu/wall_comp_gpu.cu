@@ -3,6 +3,7 @@
 // copies of the tables and the buffers, and queues the stages on the stream of the level.
 #include <cuda_runtime.h>
 
+#include <cstring>
 #include <vector>
 
 #include "cuda_util.h"
@@ -35,6 +36,9 @@ struct lbm_wall_comp_gpu {
     double *sf_refl = nullptr, *sf_phi = nullptr, *sf_pu = nullptr, *sf_t = nullptr,
            *mix = nullptr;
     int64_t *mix_e = nullptr, *lk_flux = nullptr;
+    double* given = nullptr;  // [n][4] the stress of the wall columns
+    int64_t* cells = nullptr; // the list of their cells
+    uint64_t n_cells = 0;
     bool aa = false;
     int cur = 0;
 };
@@ -63,7 +67,15 @@ template <class T> int dev_upload(lbm_wall_comp_gpu& w, T** p, const T* src, siz
     return LBM_OK;
 }
 
+// The list of cells goes; its device is the current one.
+void free_cells(lbm_wall_comp_gpu* w) {
+    cudaFree(w->cells);
+    w->cells = nullptr;
+    w->n_cells = 0;
+}
+
 void free_level(lbm_wall_comp_gpu* w) {
+    free_cells(w);
     for (void* p : w->owned) cudaFree(p);
     delete w;
 }
@@ -142,6 +154,14 @@ int create_level(int32_t device, const lbm_wall_table* table, const lbm_wall_com
     if (rc == LBM_OK) rc = dev_alloc(*w, &w->mix, slots * wc::MIX);
     if (rc == LBM_OK) rc = dev_alloc(*w, &w->mix_e, slots * 2);
     if (rc == LBM_OK) rc = dev_alloc(*w, &w->lk_flux, (size_t)comp->n_links);
+    if (rc == LBM_OK) {
+        const std::vector<double> none(n * 4, -1.0); // no stress is given
+        rc = dev_alloc(*w, &w->given, n * 4);
+        if (rc == LBM_OK && n > 0) {
+            LBM_CUDA_CHECK(cudaMemcpy(w->given, none.data(), n * 4 * sizeof(double),
+                                      cudaMemcpyHostToDevice));
+        }
+    }
     if (rc == LBM_OK) LBM_CUDA_CHECK(cudaDeviceSynchronize());
     // ==================== wall level bytes: begin (amr_pool.md 14.49, C-D79)
     // the memory of a device is planned from wc::level_bytes: the level took just that
@@ -210,6 +230,7 @@ wc::CBuffers buffers_view(const lbm_wall_comp_gpu& w, const lbm_comp_view& on) {
     b.mix = w.mix;
     b.mix_e = w.mix_e;
     b.lk_flux = w.lk_flux;
+    b.given = w.given;
     return b;
 }
 
@@ -377,6 +398,7 @@ void* plain_buffer(const lbm_wall_comp_gpu& w, int32_t buf) {
     case LBM_WALL_COMP_BUF_RING_NU_T: return w.ring_nu_t;
     case LBM_WALL_COMP_BUF_LINK_FLUX: return w.lk_flux;
     case LBM_WALL_COMP_BUF_MIX_FLUX: return w.mix_e;
+    case LBM_WALL_COMP_BUF_STRESS: return w.given;
     default: return nullptr;
     }
 }
@@ -841,3 +863,173 @@ extern "C" int32_t lbm_wall_comp_gpu_set_rows_view(lbm_wall_comp_gpu* level,
     return transfer_rows(*level, *on, (cudaStream_t)stream, buf, rows, n_rows,
                          const_cast<void*>(src), values, true);
 }
+
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+
+namespace {
+
+__global__ void get_cells_kernel(lbm::wall::Table t, wc::CBuffers b, lbm_comp_params prm,
+                                 const int64_t* refs, int64_t n, double* values) {
+    const int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    wc::cell_values(t, b, prm, refs[k], values + wc::CELL_VALUES * k);
+}
+
+template <int L, class S>
+__global__ void put_cells_kernel(lbm::wall::Table t, wc::CBuffers b, lbm_comp_params prm, S st,
+                                 const int64_t* refs, int64_t n, bool with_f, const double* back) {
+    const int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    wc::put_cell<L>(t, b, prm, st, refs[k], with_f, back + wc::CELL_BACK * k);
+}
+
+__global__ void put_stress_kernel(double* given, const uint32_t* nodes, const double* stress,
+                                  int64_t n) {
+    const int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n) wc::put_stress(given, nodes[k], stress + 4 * k);
+}
+
+template <class S>
+void launch_put(int32_t layout, cudaStream_t stream, const lbm::wall::Table& t,
+                const wc::CBuffers& b, const lbm_comp_params& prm, const S& st,
+                const int64_t* refs, int64_t n, bool with_f, const double* back) {
+    switch (layout) {
+    case LBM_COMP_LAYOUT_AA_EVEN:
+        put_cells_kernel<lbm::comp::LAYOUT_AA_EVEN, S>
+            <<<blocks(n), BLOCK, 0, stream>>>(t, b, prm, st, refs, n, with_f, back);
+        break;
+    case LBM_COMP_LAYOUT_AA_ODD:
+        put_cells_kernel<lbm::comp::LAYOUT_AA_ODD, S>
+            <<<blocks(n), BLOCK, 0, stream>>>(t, b, prm, st, refs, n, with_f, back);
+        break;
+    default:
+        put_cells_kernel<lbm::comp::LAYOUT_TWO, S>
+            <<<blocks(n), BLOCK, 0, stream>>>(t, b, prm, st, refs, n, with_f, back);
+        break;
+    }
+}
+
+int check_cell_call(const lbm_wall_comp_gpu* level, const lbm_comp_view& on,
+                    const lbm_wall_comp_params* params, uint64_t begin, uint64_t end,
+                    const void* data, const char* who) {
+    if (int rc = wc::check_comp_params(params, who)) return rc;
+    if (params->comp.sa == LBM_COMP_SA_OFF) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the wall columns need the Spalart-Allmaras "
+                              "model", who);
+    }
+    if (int rc = wc::check_sa(params->comp, level->ccounts, on.nt && on.dist, who)) return rc;
+    return wc::check_cell_range(level->n_cells, begin, end, data, who);
+}
+
+int get_cells(lbm_wall_comp_gpu& w, const lbm_comp_view& on, cudaStream_t stream,
+              const lbm_wall_comp_params* params, uint64_t begin, uint64_t end, double* values) {
+    const int64_t n = (int64_t)(end - begin);
+    if (n == 0) return LBM_OK;
+    get_cells_kernel<<<blocks(n), BLOCK, 0, stream>>>(w.table, buffers_view(w, on), params->comp,
+                                                      w.cells + begin, n,
+                                                      values + wc::CELL_VALUES * begin);
+    LBM_CUDA_CHECK(cudaGetLastError());
+    return LBM_OK;
+}
+
+int put_cells(lbm_wall_comp_gpu& w, const lbm_comp_view& on, cudaStream_t stream,
+              const lbm_wall_comp_params* params, uint64_t begin, uint64_t end, bool with_f,
+              const double* back) {
+    const int64_t n = (int64_t)(end - begin);
+    if (n == 0) return LBM_OK;
+    const wc::CBuffers b = buffers_view(w, on);
+    const lbm_comp_params& prm = params->comp;
+    const int64_t* refs = w.cells + begin;
+    back += wc::CELL_BACK * begin;
+    if (!wc::fx_slots(prm)) {
+        launch_put(on.layout, stream, w.table, b, prm, lbm::StorageFp64{}, refs, n, with_f, back);
+    } else {
+        launch_put(on.layout, stream, w.table, b, prm, lbm::StorageFx64(wc::slot_frac(prm)), refs,
+                   n, with_f, back);
+    }
+    LBM_CUDA_CHECK(cudaGetLastError());
+    return LBM_OK;
+}
+
+int set_cells(lbm_wall_comp_gpu& w, const int64_t* refs, uint64_t n) {
+    LBM_CUDA_CHECK(cudaSetDevice(w.device));
+    LBM_CUDA_CHECK(cudaDeviceSynchronize());
+    free_cells(&w);
+    if (n == 0) return LBM_OK;
+    LBM_CUDA_CHECK(cudaMalloc((void**)&w.cells, n * sizeof(int64_t)));
+    w.n_cells = n;
+    LBM_CUDA_CHECK(cudaMemcpy(w.cells, refs, n * sizeof(int64_t), cudaMemcpyHostToDevice));
+    return LBM_OK;
+}
+
+} // namespace
+
+extern "C" int32_t lbm_wall_comp_gpu_set_cells(lbm_wall_comp_gpu* level, const int64_t* refs,
+                                               uint64_t n) {
+    const char* who = "lbm_wall_comp_gpu_set_cells";
+    if (!level) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: null level", who);
+    if (int rc = wc::check_cells(level->counts, refs, n, who)) return rc;
+    const int rc = set_cells(*level, refs, n);
+    if (rc != LBM_OK) free_cells(level);
+    return rc;
+}
+
+extern "C" int32_t lbm_wall_comp_gpu_get_cells(lbm_wall_comp_gpu* level, lbm_gpu_comp* on,
+                                               const lbm_wall_comp_params* params, uint64_t begin,
+                                               uint64_t end, double* values) {
+    const char* who = "lbm_wall_comp_gpu_get_cells";
+    lbm_comp_view v;
+    cudaStream_t stream = nullptr;
+    if (int rc = view_on(level, on, &v, &stream, who)) return rc;
+    if (int rc = check_cell_call(level, v, params, begin, end, values, who)) return rc;
+    return get_cells(*level, v, stream, params, begin, end, values);
+}
+
+extern "C" int32_t lbm_wall_comp_gpu_put_cells(lbm_wall_comp_gpu* level, lbm_gpu_comp* on,
+                                               const lbm_wall_comp_params* params, uint64_t begin,
+                                               uint64_t end, int32_t with_f, const double* back) {
+    const char* who = "lbm_wall_comp_gpu_put_cells";
+    lbm_comp_view v;
+    cudaStream_t stream = nullptr;
+    if (int rc = view_on(level, on, &v, &stream, who)) return rc;
+    if (int rc = check_cell_call(level, v, params, begin, end, back, who)) return rc;
+    return put_cells(*level, v, stream, params, begin, end, with_f != 0, back);
+}
+
+extern "C" int32_t lbm_wall_comp_gpu_get_cells_view(lbm_wall_comp_gpu* level,
+                                                    const lbm_comp_view* on, int32_t device,
+                                                    void* stream,
+                                                    const lbm_wall_comp_params* params,
+                                                    uint64_t begin, uint64_t end, double* values) {
+    const char* who = "lbm_wall_comp_gpu_get_cells_view";
+    if (int rc = view_given(level, on, device, who)) return rc;
+    if (int rc = check_cell_call(level, *on, params, begin, end, values, who)) return rc;
+    return get_cells(*level, *on, (cudaStream_t)stream, params, begin, end, values);
+}
+
+extern "C" int32_t lbm_wall_comp_gpu_put_cells_view(lbm_wall_comp_gpu* level,
+                                                    const lbm_comp_view* on, int32_t device,
+                                                    void* stream,
+                                                    const lbm_wall_comp_params* params,
+                                                    uint64_t begin, uint64_t end, int32_t with_f,
+                                                    const double* back) {
+    const char* who = "lbm_wall_comp_gpu_put_cells_view";
+    if (int rc = view_given(level, on, device, who)) return rc;
+    if (int rc = check_cell_call(level, *on, params, begin, end, back, who)) return rc;
+    return put_cells(*level, *on, (cudaStream_t)stream, params, begin, end, with_f != 0, back);
+}
+
+extern "C" int32_t lbm_wall_comp_gpu_put_stress(lbm_wall_comp_gpu* level, void* stream,
+                                                const uint32_t* nodes, const double* stress,
+                                                uint64_t n) {
+    const char* who = "lbm_wall_comp_gpu_put_stress";
+    if (!level) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: null level", who);
+    if (int rc = wc::check_stress(level->counts, nodes, stress, n, who)) return rc;
+    if (n == 0) return LBM_OK;
+    LBM_CUDA_CHECK(cudaSetDevice(level->device));
+    put_stress_kernel<<<blocks((int64_t)n), BLOCK, 0, (cudaStream_t)stream>>>(
+        level->given, nodes, stress, (int64_t)n);
+    LBM_CUDA_CHECK(cudaGetLastError());
+    return LBM_OK;
+}
+// ==================== wall columns: end

@@ -62,8 +62,9 @@ namespace wall_comp {
 // Bytes of the arrays of a wall level made from the two tables; the counts alone are read. The
 // copies of the tables' arrays, and the level's own buffers, all of 8-byte values: F twice, M,
 // A, E and nu~ of the secondary nodes; with one F buffer F of every node twice; post and refl; four
-// vectors and ten scalars per node; nu_t of the ring; refl, phi, pu and t of the surfels; the
-// mixing slots and their flux; the flux of the links. The GPU level checks what it allocated
+// vectors and ten scalars per node, and the given stress (4); nu_t of the ring; refl, phi, pu
+// and t of the surfels; the mixing slots and their flux; the flux of the links. The GPU level
+// checks what it allocated
 // against this count (wall_comp_gpu.cu, create_level), so the two cannot drift apart.
 inline uint64_t level_bytes(const lbm_wall_table& t, const lbm_wall_comp_table& ct, bool aa) {
     uint64_t b = 0;
@@ -82,7 +83,7 @@ inline uint64_t level_bytes(const lbm_wall_table& t, const lbm_wall_comp_table& 
     const uint64_t n = (uint64_t)t.n_nodes, sec = (uint64_t)t.n_secondary,
                    surf = (uint64_t)t.n_surfels, slots = (uint64_t)ct.n_slots;
     const uint64_t values = sec * (2 * Q + MC + 3) + (aa ? 2 * n * Q : 0) +
-                            n * (2 * Q + 4 * 3 + 10) + (uint64_t)ct.n_ring +
+                            n * (2 * Q + 4 * 3 + 10 + 4) + (uint64_t)ct.n_ring +
                             surf * (Q + 3 + 3 + 1) + slots * (MIX + 2) + (uint64_t)ct.n_links;
     return b + values * 8;
 }
@@ -113,6 +114,7 @@ inline int buf_width(int32_t buf) {
     case LBM_WALL_COMP_BUF_LINK_FLUX:
     case LBM_WALL_COMP_BUF_NT: return 1;
     case LBM_WALL_COMP_BUF_MIX_FLUX: return 2;
+    case LBM_WALL_COMP_BUF_STRESS: return 4;
     default: return 0;
     }
 }
@@ -310,6 +312,41 @@ inline int check_sa(const lbm_comp_params& c, const lbm_wall_comp_table& ct, boo
     }
     return LBM_OK;
 }
+
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+// The references of a list of cells: patch slots of the level, table nodes -1 - ref, CELL_AWAY.
+inline int check_cells(const lbm_wall_table& t, const int64_t* refs, uint64_t n, const char* who) {
+    if (n > 0 && !refs) return set_error(LBM_ERR_INVALID_ARG, "%s: refs is null", who);
+    const int64_t cells = t.n_patches * PATCH_CELLS;
+    for (uint64_t k = 0; k < n; ++k) {
+        if (refs[k] >= cells || (refs[k] < -t.n_nodes && refs[k] != CELL_AWAY)) {
+            return set_error(LBM_ERR_INVALID_ARG, "%s: cell %llu: reference %lld", who,
+                             (unsigned long long)k, (long long)refs[k]);
+        }
+    }
+    return LBM_OK;
+}
+
+// A range of the list and its values.
+inline int check_cell_range(uint64_t n, uint64_t begin, uint64_t end, const void* data,
+                            const char* who) {
+    if (begin > end || end > n || (end > begin && !data)) {
+        return set_error(LBM_ERR_INVALID_ARG, "%s: cells %llu..%llu of %llu", who,
+                         (unsigned long long)begin, (unsigned long long)end, (unsigned long long)n);
+    }
+    return LBM_OK;
+}
+
+// The nodes that get a wall stress.
+inline int check_stress(const lbm_wall_table& t, const void* nodes, const void* stress, uint64_t n,
+                        const char* who) {
+    if (n > (uint64_t)t.n_nodes || (n > 0 && (!nodes || !stress))) {
+        return set_error(LBM_ERR_INVALID_ARG, "%s: the stress of %llu nodes", who,
+                         (unsigned long long)n);
+    }
+    return LBM_OK;
+}
+// ==================== wall columns: end
 
 // The codec of the F slots the wall stages read and write: fp64, or Fx64 (frac 60 on the
 // integer path, wall_kernel.md 8.10).

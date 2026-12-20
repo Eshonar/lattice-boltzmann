@@ -57,16 +57,17 @@ __global__ void pass_kernel(lbm_pool_comp_fields f, lbm::comp::View v, S st, lbm
     }
 }
 
-// The collision pass: the viscosity of the cells of the patch and beside it once, in the
-// shared memory of the block (docs/spec/load_queue.md Q-D20).
+// The collision pass: Sutherland's viscosity of the cells of the patch and beside it once, in
+// the shared memory of the block (docs/spec/load_queue.md Q-D20).
 template <int L, class S>
 __global__ void collide_kernel(lbm_pool_comp_fields f, lbm::comp::View v, S st,
                                lbm_comp_params prm, lbm_comp_params no_entropy, int arg,
                                int parity, const uint64_t* slots, uint64_t begin, uint64_t n,
                                uint64_t* counter) {
-    using lbm::comp::NuOfPatch;
-    __shared__ double nu[NuOfPatch::CELLS];
+    using lbm::comp::MuOfPatch;
+    __shared__ double mu[MuOfPatch::CELLS];
     const unsigned c = threadIdx.x;
+    const bool table = MuOfPatch::needed(prm);
     for (uint64_t e = blockIdx.x; e < n; e += gridDim.x) {
         const uint64_t s = slots ? slots[begin + e] : begin + e;
         if (s >= f.n_slots) {
@@ -74,18 +75,22 @@ __global__ void collide_kernel(lbm_pool_comp_fields f, lbm::comp::View v, S st,
             continue;
         }
         if (f.slot_role[s] == LBM_POOL_SLOT_AWAY) continue;
-        nu[c] = NuOfPatch::of(v, prm, lbm::comp::CellRef{(lbm::patch_t)s, c});
-        for (int k = (int)c; k < NuOfPatch::SHELL; k += (int)lbm::PATCH_CELLS) {
-            int axis, dir;
-            const uint32_t at = NuOfPatch::under(k, axis, dir);
-            const lbm::comp::CellRef r =
-                lbm::comp::along(v, lbm::comp::CellRef{(lbm::patch_t)s, at}, axis, dir);
-            // a cell that reads it has the patch
-            if ((uint64_t)r.p < f.n_slots) nu[lbm::PATCH_CELLS + k] = NuOfPatch::of(v, prm, r);
+        if (table) {
+            mu[c] = lbm::comp::mu_at(v, prm, lbm::comp::CellRef{(lbm::patch_t)s, c});
+            for (int k = (int)c; k < MuOfPatch::SHELL; k += (int)lbm::PATCH_CELLS) {
+                int axis, dir;
+                const uint32_t at = MuOfPatch::under(k, axis, dir);
+                const lbm::comp::CellRef r =
+                    lbm::comp::along(v, lbm::comp::CellRef{(lbm::patch_t)s, at}, axis, dir);
+                // a cell that reads it has the patch
+                if ((uint64_t)r.p < f.n_slots) {
+                    mu[lbm::PATCH_CELLS + k] = lbm::comp::mu_at(v, prm, r);
+                }
+            }
         }
         __syncthreads();
         lbm::pool::comp_pass_at<L>(f, v, st, prm, no_entropy, LBM_POOL_COMP_COLLIDE, arg, parity,
-                                   (size_t)s, c, NuOfPatch{nu});
+                                   (size_t)s, c, MuOfPatch{mu});
         __syncthreads();
     }
 }

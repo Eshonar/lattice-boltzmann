@@ -12,6 +12,7 @@ use std::ptr::NonNull;
 
 use crate::comp::{CompLevel, CompParams, CompView, GpuCompLevel, RawGpuComp};
 use crate::error::{KernelError, check};
+use crate::wall_column::{CpuColumns, GpuColumns, Stream};
 use crate::wall_ffi::LbmWallTable;
 
 /// `lbm_wall_comp_table`: the compressible part of the table (host arrays; the create
@@ -203,6 +204,7 @@ fn buf_shape(buf: i32) -> Option<(usize, bool)> {
         LBM_WALL_COMP_BUF_T_DIR | LBM_WALL_COMP_BUF_EXCHANGE | LBM_WALL_COMP_BUF_FRICTION => (3, false),
         LBM_WALL_COMP_BUF_E | LBM_WALL_COMP_BUF_LINK_FLUX => (1, true),
         LBM_WALL_COMP_BUF_MIX_FLUX => (2, true),
+        LBM_WALL_COMP_BUF_STRESS => (4, false),
         LBM_WALL_COMP_BUF_A
         | LBM_WALL_COMP_BUF_U_TAU
         | LBM_WALL_COMP_BUF_NU_T
@@ -1040,3 +1042,290 @@ impl CpuCompWall {
     }
 }
 // ==================== ranges of a CPU stage: end
+
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+/// What the columns read of a cell: `drho`, `u`, `theta` and `nu~` in lattice units of the
+/// level (`LBM_WALL_COMP_CELL_VALUES`).
+pub const CELL_VALUES: usize = 6;
+/// What they give back: the change of `u` and the new `nu~` (`LBM_WALL_COMP_CELL_BACK`).
+pub const CELL_BACK: usize = 4;
+/// Four per table node: the wall stress given to it (`tau`, direction) in lattice units;
+/// `tau < 0`, as a level is made, leaves the node to the wall law.
+pub const LBM_WALL_COMP_BUF_STRESS: i32 = 21;
+
+/// A cell of the list that the level does not hold (`LBM_WALL_COMP_CELL_AWAY`).
+pub const CELL_AWAY: i64 = i64::MIN;
+
+unsafe extern "C" {
+    fn lbm_wall_comp_cpu_set_cells(level: *mut LbmWallCompCpu, refs: *const i64, n: u64) -> i32;
+    fn lbm_wall_comp_gpu_set_cells(level: *mut LbmWallCompGpu, refs: *const i64, n: u64) -> i32;
+    fn lbm_wall_comp_cpu_get_cells(
+        level: *const LbmWallCompCpu,
+        on: *const CompView,
+        params: *const LbmWallCompParams,
+        begin: u64,
+        end: u64,
+        values: *mut f64,
+    ) -> i32;
+    fn lbm_wall_comp_cpu_put_cells(
+        level: *mut LbmWallCompCpu,
+        on: *const CompView,
+        params: *const LbmWallCompParams,
+        begin: u64,
+        end: u64,
+        with_f: i32,
+        back: *const f64,
+    ) -> i32;
+    fn lbm_wall_comp_gpu_get_cells(
+        level: *mut LbmWallCompGpu,
+        on: *mut RawGpuComp,
+        params: *const LbmWallCompParams,
+        begin: u64,
+        end: u64,
+        values: *mut f64,
+    ) -> i32;
+    fn lbm_wall_comp_gpu_put_cells(
+        level: *mut LbmWallCompGpu,
+        on: *mut RawGpuComp,
+        params: *const LbmWallCompParams,
+        begin: u64,
+        end: u64,
+        with_f: i32,
+        back: *const f64,
+    ) -> i32;
+    fn lbm_wall_comp_gpu_get_cells_view(
+        level: *mut LbmWallCompGpu,
+        on: *const CompView,
+        device: i32,
+        stream: *mut c_void,
+        params: *const LbmWallCompParams,
+        begin: u64,
+        end: u64,
+        values: *mut f64,
+    ) -> i32;
+    fn lbm_wall_comp_gpu_put_cells_view(
+        level: *mut LbmWallCompGpu,
+        on: *const CompView,
+        device: i32,
+        stream: *mut c_void,
+        params: *const LbmWallCompParams,
+        begin: u64,
+        end: u64,
+        with_f: i32,
+        back: *const f64,
+    ) -> i32;
+    fn lbm_wall_comp_cpu_put_stress(level: *mut LbmWallCompCpu, nodes: *const u32, stress: *const f64, n: u64) -> i32;
+    fn lbm_wall_comp_gpu_put_stress(
+        level: *mut LbmWallCompGpu,
+        stream: *mut c_void,
+        nodes: *const u32,
+        stress: *const f64,
+        n: u64,
+    ) -> i32;
+}
+
+/// `range` lies in the first `n` entries of the list.
+fn cell_range(range: &std::ops::Range<u64>, n: usize, who: &str) -> Result<(), KernelError> {
+    if range.start > range.end || range.end > n as u64 {
+        return Err(KernelError::invalid(format!("{who}: the cells {range:?} of {n}")));
+    }
+    Ok(())
+}
+
+impl CpuCompWall {
+    /// The cells that the columns know, in place of the list before: `refs[k] >= 0` is a patch
+    /// slot of the level (patch * 64 + cell) that holds no table node, [`CELL_AWAY`] a cell the
+    /// level does not hold, any other `refs[k] < 0` table node `-1 - refs[k]`.
+    pub fn set_cells(&mut self, refs: &[i64]) -> Result<(), KernelError> {
+        // SAFETY: live handle; refs holds its length of values.
+        check(unsafe { lbm_wall_comp_cpu_set_cells(self.raw.as_ptr(), refs.as_ptr(), refs.len() as u64) })
+    }
+
+    /// What the columns read of the entries `range` of the list, after stage MACRO.
+    pub fn get_cells(
+        &self,
+        level: &mut CompLevel,
+        prm: &LbmWallCompParams,
+        range: std::ops::Range<u64>,
+        columns: &mut CpuColumns,
+    ) -> Result<(), KernelError> {
+        cell_range(&range, columns.counts().cells, "CpuCompWall::get_cells")?;
+        let view = level.checked_view(&prm.comp)?;
+        // SAFETY: live handles; the view's buffers belong to `level`; the columns hold the
+        // values of the range.
+        check(unsafe { lbm_wall_comp_cpu_get_cells(self.raw.as_ptr(), &view, prm, range.start, range.end, columns.ports.values) })
+    }
+
+    /// The changes of the columns into the entries `range`, before stage WALL_FUNCTION: `M`,
+    /// `A`, `nu~` and with `with_f` the populations. Without it the entries are copies of
+    /// another device's cells.
+    pub fn put_cells(
+        &mut self,
+        level: &mut CompLevel,
+        prm: &LbmWallCompParams,
+        range: std::ops::Range<u64>,
+        with_f: bool,
+        columns: &CpuColumns,
+    ) -> Result<(), KernelError> {
+        cell_range(&range, columns.counts().under, "CpuCompWall::put_cells")?;
+        let view = level.checked_view(&prm.comp)?;
+        // SAFETY: live handles; the view's buffers belong to `level`, held mutably; the columns
+        // hold the changes of the range.
+        check(unsafe {
+            let back = columns.ports.back;
+            lbm_wall_comp_cpu_put_cells(self.raw.as_ptr(), &view, prm, range.start, range.end, i32::from(with_f), back)
+        })
+    }
+
+    /// The wall stress of the columns into their table nodes, before stage WALL_FUNCTION.
+    pub fn put_stress(&mut self, columns: &CpuColumns) -> Result<(), KernelError> {
+        let p = &columns.ports;
+        // SAFETY: live handles; the columns hold a stress for each of their nodes.
+        check(unsafe { lbm_wall_comp_cpu_put_stress(self.raw.as_ptr(), p.nodes, p.stress, columns.counts().walls as u64) })
+    }
+}
+
+/// A wall level and the arrays of its columns for the ranges of a loop over the cells.
+#[derive(Clone, Copy)]
+pub(crate) struct CellRanges {
+    wall: *mut LbmWallCompCpu,
+    values: *mut f64,
+    back: *const f64,
+}
+// SAFETY: the ranges of one loop read and write the entries of their own cells only.
+unsafe impl Send for CellRanges {}
+unsafe impl Sync for CellRanges {}
+
+impl CellRanges {
+    /// [`CpuCompWall::get_cells`] on the buffers of `view`.
+    ///
+    /// # Safety
+    /// As [`CpuCompWall::set_view`]; the range lies in the list; nothing writes `M` at the same
+    /// time, and the ranges that run at the same time do not overlap.
+    pub(crate) unsafe fn get(
+        self,
+        view: *const CompView,
+        prm: &LbmWallCompParams,
+        begin: u64,
+        end: u64,
+    ) -> Result<(), KernelError> {
+        // SAFETY: live handles; the caller vouches for the view and the range.
+        check(unsafe { lbm_wall_comp_cpu_get_cells(self.wall, view, prm, begin, end, self.values) })
+    }
+
+    /// [`CpuCompWall::put_cells`] on the buffers of `view`.
+    ///
+    /// # Safety
+    /// As [`CellRanges::get`].
+    pub(crate) unsafe fn put(
+        self,
+        view: *const CompView,
+        prm: &LbmWallCompParams,
+        begin: u64,
+        end: u64,
+        with_f: bool,
+    ) -> Result<(), KernelError> {
+        // SAFETY: as get.
+        check(unsafe { lbm_wall_comp_cpu_put_cells(self.wall, view, prm, begin, end, i32::from(with_f), self.back) })
+    }
+}
+
+impl CpuCompWall {
+    /// The handles for the ranges of a loop over the cells; wall and columns are held mutably
+    /// while they run.
+    pub(crate) fn cell_ranges(&mut self, columns: &mut CpuColumns) -> CellRanges {
+        CellRanges { wall: self.raw.as_ptr(), values: columns.ports.values, back: columns.ports.back }
+    }
+}
+
+impl GpuCompWall {
+    /// As [`CpuCompWall::set_cells`]; takes 8 bytes of the device for each.
+    pub fn set_cells(&mut self, refs: &[i64]) -> Result<(), KernelError> {
+        // SAFETY: live handle; refs holds its length of values.
+        check(unsafe { lbm_wall_comp_gpu_set_cells(self.raw.as_ptr(), refs.as_ptr(), refs.len() as u64) })
+    }
+
+    /// As [`CpuCompWall::get_cells`], queued on the level's stream.
+    pub fn get_cells(
+        &mut self,
+        level: &mut GpuCompLevel,
+        prm: &LbmWallCompParams,
+        range: std::ops::Range<u64>,
+        columns: &mut GpuColumns,
+    ) -> Result<(), KernelError> {
+        cell_range(&range, columns.counts().cells, "GpuCompWall::get_cells")?;
+        // SAFETY: live handles; the columns hold the values of the range.
+        check(unsafe { lbm_wall_comp_gpu_get_cells(self.raw.as_ptr(), level.raw(), prm, range.start, range.end, columns.ports.values) })
+    }
+
+    /// As [`CpuCompWall::put_cells`], queued on the level's stream.
+    pub fn put_cells(
+        &mut self,
+        level: &mut GpuCompLevel,
+        prm: &LbmWallCompParams,
+        range: std::ops::Range<u64>,
+        with_f: bool,
+        columns: &GpuColumns,
+    ) -> Result<(), KernelError> {
+        cell_range(&range, columns.counts().under, "GpuCompWall::put_cells")?;
+        // SAFETY: live handles; the columns hold the changes of the range.
+        check(unsafe {
+            let back = columns.ports.back;
+            lbm_wall_comp_gpu_put_cells(self.raw.as_ptr(), level.raw(), prm, range.start, range.end, i32::from(with_f), back)
+        })
+    }
+
+    /// As [`CpuCompWall::put_stress`], queued on `stream`.
+    pub fn put_stress(&mut self, stream: Stream, columns: &GpuColumns) -> Result<(), KernelError> {
+        let p = &columns.ports;
+        // SAFETY: live handles; the columns hold a stress for each of their nodes.
+        check(unsafe { lbm_wall_comp_gpu_put_stress(self.raw.as_ptr(), stream.0, p.nodes, p.stress, columns.counts().walls as u64) })
+    }
+
+    /// [`GpuCompWall::get_cells`] on the device buffers of `view`, queued on `stream`.
+    ///
+    /// # Safety
+    /// As [`GpuCompWall::set_view`]; the columns are on `device`.
+    pub(crate) unsafe fn get_cells_view(
+        &mut self,
+        view: *const CompView,
+        device: i32,
+        stream: *mut c_void,
+        prm: &LbmWallCompParams,
+        range: std::ops::Range<u64>,
+        columns: &mut GpuColumns,
+    ) -> Result<(), KernelError> {
+        cell_range(&range, columns.counts().cells, "GpuCompWall::get_cells_view")?;
+        // SAFETY: live handles; the caller vouches for the view and the stream; the columns hold
+        // the values of the range.
+        check(unsafe {
+            let values = columns.ports.values;
+            lbm_wall_comp_gpu_get_cells_view(self.raw.as_ptr(), view, device, stream, prm, range.start, range.end, values)
+        })
+    }
+
+    /// [`GpuCompWall::put_cells`] on the device buffers of `view`, queued on `stream`.
+    ///
+    /// # Safety
+    /// As [`GpuCompWall::get_cells_view`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn put_cells_view(
+        &mut self,
+        view: *const CompView,
+        device: i32,
+        stream: *mut c_void,
+        prm: &LbmWallCompParams,
+        range: std::ops::Range<u64>,
+        with_f: bool,
+        columns: &GpuColumns,
+    ) -> Result<(), KernelError> {
+        cell_range(&range, columns.counts().under, "GpuCompWall::put_cells_view")?;
+        // SAFETY: live handles; the caller vouches for the view and the stream; the columns hold
+        // the changes of the range.
+        check(unsafe {
+            let (back, with_f) = (columns.ports.back, i32::from(with_f));
+            lbm_wall_comp_gpu_put_cells_view(self.raw.as_ptr(), view, device, stream, prm, range.start, range.end, with_f, back)
+        })
+    }
+}
+// ==================== wall columns: end

@@ -47,7 +47,7 @@ use crate::collide::{CellExtras, collide_at, equilibrium};
 use crate::force::{ForceStep, add_work, box_centre, kick_velocity};
 use crate::params::{CompParams, DefectScheme, EnergyScheme, Sensor};
 use crate::thermo::{
-    ENERGY_NONE, energy_to_f64, energy_to_fix_checked, entropy_of, internal_energy, kinematic_viscosity,
+    ENERGY_NONE, dynamic_viscosity, energy_to_f64, energy_to_fix_checked, entropy_of, internal_energy, kinematic_viscosity,
     kinetic_energy, rho_pow, sound_speed, theta_from_internal, theta_of,
 };
 
@@ -1970,7 +1970,7 @@ impl CompSim {
             e_fv: ENERGY_NONE,
         };
         let a_new = if par.entropy && par.gamma != 1.0 {
-            let (a, heat) = self.entropy_step(x, grad.as_ref(), &ex, &col);
+            let (a, heat) = self.entropy_step(x, grad.as_ref(), &col);
             diag.heat = heat;
             a
         } else {
@@ -1985,7 +1985,6 @@ impl CompSim {
         &self,
         x: usize,
         grad: Option<&Gradients<f64>>,
-        ex: &CellExtras,
         col: &crate::collide::CompCollision,
     ) -> (f64, f64) {
         let par = &self.par;
@@ -2034,9 +2033,12 @@ impl CompSim {
             let rho = 1.0 + m[M_DRHO];
             let theta = m[M_THETA];
             let gamma = par.gamma;
+            let inv_pr = 1.0 / par.prandtl;
             // conduction: sum over axes of the face fluxes kappa (theta_nb - theta)
-            let kappa_t = rho * col.nu_t / par.prandtl_t;
-            let kappa_c = rho * ex.nu / par.prandtl + kappa_t;
+            let mu = dynamic_viscosity(par, rho, theta);
+            let mu_t = rho * col.nu_t;
+            let kappa_t = mu_t / par.prandtl_t;
+            let kappa_c = mu * inv_pr + kappa_t;
             let mut cond = 0.0;
             for axis in 0..3 {
                 if self.n[axis] == 1 {
@@ -2046,7 +2048,7 @@ impl CompSim {
                     let j = self.nb(x, axis, dir);
                     let mj = &self.mac[j];
                     let rj = 1.0 + mj[M_DRHO];
-                    let kj = rj * kinematic_viscosity(par, rj, mj[M_THETA]) / par.prandtl + kappa_t;
+                    let kj = dynamic_viscosity(par, rj, mj[M_THETA]) * inv_pr + kappa_t;
                     cond += 0.5 * (kappa_c + kj) * (mj[M_THETA] - theta);
                 }
             }
@@ -2060,8 +2062,7 @@ impl CompSim {
                     ss += s * s;
                 }
             }
-            let mu = rho * (ex.nu + col.nu_t);
-            let phi = 2.0 * mu * (ss - div * div / 3.0) + rho * col.zeta * div * div;
+            let phi = 2.0 * (mu + mu_t) * (ss - div * div * (1.0 / 3.0)) + rho * col.zeta * div * div;
             heat = a0 / (rho * theta) * (gamma * cond + 3.0 * (gamma - 1.0) * phi);
             a += heat;
         }

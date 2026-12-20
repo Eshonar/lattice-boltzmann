@@ -38,6 +38,7 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn collect(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -52,6 +53,33 @@ fn collect(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
+}
+
+/// `make(i)` for every `i < n` on the threads cargo gives a build (`NUM_JOBS`), the results in
+/// order: the units of either library are compiled side by side, the longest of them take
+/// minutes.
+fn side_by_side<T: Send>(n: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let jobs = env::var("NUM_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).clamp(1, n.max(1));
+    let next = AtomicUsize::new(0);
+    let mut made: Vec<(usize, T)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..jobs)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut own = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            return own;
+                        }
+                        own.push((i, make(i)));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().expect("a unit of the kernels did not compile")).collect()
+    });
+    made.sort_by_key(|m| m.0);
+    made.into_iter().map(|m| m.1).collect()
 }
 
 /// The definitions of LBM_CXX_DEFINES as `(name, value)`.
@@ -254,7 +282,6 @@ fn main() {
     cpu.cpp(true)
         .std("c++20")
         .include(&include)
-        .files(&cpu_sources)
         .warnings(true);
     if msvc {
         cpu.flag_if_supported("/arch:AVX2")
@@ -269,7 +296,8 @@ fn main() {
     }
     // Kernels are numerics: always optimise them, even in a debug build of the Rust side.
     cpu.opt_level(3);
-    cpu.compile("lbm_kernels_cpu");
+    let objects = side_by_side(cpu_sources.len(), |i| cpu.clone().file(&cpu_sources[i]).compile_intermediates());
+    cpu.objects(objects.into_iter().flatten()).compile("lbm_kernels_cpu");
 
     // ---------------------------------------------------------------- GPU library
     let mut gpu_sources = Vec::new();
@@ -311,7 +339,9 @@ fn main() {
         "liblbm_kernels_gpu.a"
     });
 
-    let mut cmd = Command::new(&nvcc);
+    // the arguments and the environment of every call of nvcc
+    let mut args: Vec<OsString> = Vec::new();
+    let mut envs: Vec<(OsString, OsString)> = Vec::new();
     if msvc {
         // nvcc drives cl.exe for the host half of each .cu file; hand it the MSVC environment.
         let cl = cc::windows_registry::find_tool(&target, "cl.exe").expect(
@@ -322,7 +352,7 @@ fn main() {
             if k.eq_ignore_ascii_case("PATH") {
                 path_var = v.to_os_string();
             } else {
-                cmd.env(k, v);
+                envs.push((k.to_os_string(), v.to_os_string()));
             }
         }
         let cl_dir = cl.path().parent().unwrap().to_path_buf();
@@ -331,46 +361,69 @@ fn main() {
         if let Some(p) = env::var_os("PATH") {
             paths.extend(env::split_paths(&p));
         }
-        cmd.env("PATH", env::join_paths(paths).unwrap());
-        cmd.arg("--use-local-env");
+        envs.push(("PATH".into(), env::join_paths(paths).unwrap()));
+        args.push("--use-local-env".into());
     }
 
-    cmd.arg("-lib")
-        .arg("-o")
-        .arg(&gpu_lib)
-        .arg("-O3")
-        .arg("-std=c++20")
-        .arg(format!("-arch={arch}"))
-        .arg(format!("--fmad={}", if fmad { "true" } else { "false" }))
+    args.extend([
+        "-O3".into(),
+        "-std=c++20".into(),
+        format!("-arch={arch}").into(),
+        format!("--fmad={}", if fmad { "true" } else { "false" }).into(),
         // Lets lbm_gpu_fmad_enabled() report how this library was built.
-        .arg(format!("-DLBM_GPU_FMAD={}", if fmad { 1 } else { 0 }))
-        .arg("-I")
-        .arg(&include);
+        format!("-DLBM_GPU_FMAD={}", if fmad { 1 } else { 0 }).into(),
+        "-I".into(),
+        include.clone().into_os_string(),
+    ]);
     for (name, value) in &defines {
-        cmd.arg(match value {
-            Some(v) => format!("-D{name}={v}"),
-            None => format!("-D{name}"),
+        args.push(match value {
+            Some(v) => format!("-D{name}={v}").into(),
+            None => format!("-D{name}").into(),
         });
     }
-    cmd.arg("-Xcompiler");
+    args.push("-Xcompiler".into());
     if msvc {
         // Match Rust's CRT choice (dynamic, release) so the two halves link together.
-        cmd.arg("/MD,/EHsc,/utf-8,/fp:precise,/W3");
+        args.push("/MD,/EHsc,/utf-8,/fp:precise,/W3".into());
     } else {
         // unverified: see the header of this file
-        cmd.arg("-fPIC,-ffp-contract=off");
+        args.push("-fPIC,-ffp-contract=off".into());
     }
     // ==================== patch pool of device-resident AMR: begin (docs/spec/amr_pool.md)
     // CUB and the rest of CCCL (pool_gpu.cu) need MSVC's standard-conforming preprocessor; it
     // changes macro expansion only, not code generation.
     if msvc {
-        cmd.arg("-Xcompiler").arg("/Zc:preprocessor");
+        args.extend(["-Xcompiler".into(), "/Zc:preprocessor".into()]);
     }
     // ==================== patch pool of device-resident AMR: end
-    cmd.args(&gpu_sources);
-
-    let status = cmd.status().expect("failed to launch nvcc");
-    assert!(status.success(), "nvcc failed");
+    let call = |what: &dyn Fn(&mut Command), unit: &Path| {
+        let mut cmd = Command::new(&nvcc);
+        cmd.envs(envs.iter().map(|(k, v)| (k, v))).args(&args);
+        what(&mut cmd);
+        let status = cmd.status().expect("failed to launch nvcc");
+        assert!(status.success(), "nvcc failed: {}", unit.display());
+    };
+    let objects = side_by_side(gpu_sources.len(), |i| {
+        let unit = &gpu_sources[i];
+        let object = out_dir
+            .join(unit.file_stem().expect("a source file"))
+            .with_extension(if msvc { "obj" } else { "o" });
+        call(
+            &|cmd| {
+                cmd.arg("-c").arg("-o").arg(&object).arg(unit);
+            },
+            unit,
+        );
+        object
+    });
+    // ar adds to an archive that is there
+    let _ = std::fs::remove_file(&gpu_lib);
+    call(
+        &|cmd| {
+            cmd.arg("-lib").arg("-o").arg(&gpu_lib).args(&objects);
+        },
+        &gpu_lib,
+    );
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=lbm_kernels_gpu");

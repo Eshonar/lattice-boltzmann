@@ -234,15 +234,15 @@ template <int L, class S, class N>
 LBM_HD LBM_INLINE void comp_collide_at(const lbm_pool_comp_fields& f, const comp::View& v,
                                        const S& st, const lbm_comp_params& prm,
                                        const lbm_comp_params& no_entropy, bool stale, size_t s,
-                                       uint32_t c, const N& nu) {
+                                       uint32_t c, const N& visc) {
     const int d = comp_depth(f, v.nbr, s, c);
     const int reach = stale ? 2 : 4;
     if (d + 1 > reach) return;
     const lbm_comp_params& p = d + 2 <= reach ? prm : no_entropy;
     if constexpr (CompIsInt<S>::value) {
-        comp::ci::collide_cell<L>(v, p, (patch_t)s, c, nu);
+        comp::ci::collide_cell<L>(v, p, (patch_t)s, c, visc);
     } else {
-        comp::collide_cell<L>(v, st, p, (patch_t)s, c, nu);
+        comp::collide_cell<L>(v, st, p, (patch_t)s, c, visc);
     }
 }
 
@@ -279,11 +279,12 @@ LBM_HD LBM_INLINE void comp_flux_at(const lbm_pool_comp_fields& f, const comp::V
 // layout a cell that is not real and lies at depth 4 has no macroscopic pass: its values may
 // lie in a missing patch, and nothing valid reads its M (14.16). A stale ghost
 // (`comp_stale_ghost`) has none beyond depth 2, where its F is not valid (C-D20).
-template <int L, class S, class N = comp::NuHere>
+template <int L, class S, class N = comp::MuHere>
 LBM_HD LBM_INLINE void comp_pass_at(const lbm_pool_comp_fields& f, const comp::View& v,
                                     const S& st, const lbm_comp_params& prm,
                                     const lbm_comp_params& no_entropy, int pass, int arg,
-                                    int parity, size_t s, uint32_t c, const N& nu = N{}) {
+                                    int parity, size_t s, uint32_t c,
+                                    const N& visc = N{}) {
     // the cells of the wall stages (14.21), as the pass loops of a level skip them
     if (pass != LBM_POOL_COMP_COPY && comp::wall_cell(v, (patch_t)s, c)) return;
     // a patch another buffer computes in this window (load movement, 14.40)
@@ -302,7 +303,7 @@ LBM_HD LBM_INLINE void comp_pass_at(const lbm_pool_comp_fields& f, const comp::V
         }
         break;
     case LBM_POOL_COMP_COLLIDE:
-        comp_collide_at<L>(f, v, st, prm, no_entropy, stale, s, c, nu);
+        comp_collide_at<L>(f, v, st, prm, no_entropy, stale, s, c, visc);
         break;
     case LBM_POOL_COMP_FLUX: comp_flux_at<L>(f, v, st, prm, parity, s, c); break;
     case LBM_POOL_COMP_ENERGY:

@@ -479,6 +479,25 @@ extern "C" int32_t lbm_cpu_comp_int_collide_cell(const lbm_comp_params* params,
     return LBM_OK;
 }
 
+extern "C" int32_t lbm_cpu_comp_int_advect(const int64_t* u, const int64_t* g,
+                                           const int64_t* nodes, int32_t clip, int64_t* out) {
+    namespace ci = lbm::comp::ci;
+    if (!u || !nodes || !out) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "lbm_cpu_comp_int_advect: null pointer");
+    }
+    ci::I64 uu[3], gg[9], d[3], at;
+    for (int b = 0; b < 3; ++b) uu[b] = ci::I64(u[b]);
+    for (int i = 0; g && i < 9; ++i) gg[i] = ci::I64(g[i]);
+    ci::departure(uu, g ? gg : nullptr, d);
+    const bool limit = clip != 0;
+    const auto node = [nodes](int dx, int dy, int dz, int64_t* x) {
+        *x = nodes[(dx + 2) + 5 * (dy + 2) + 25 * (dz + 2)];
+    };
+    ci::advect<1>(d, &limit, node, &at);
+    *out = at.v;
+    return LBM_OK;
+}
+
 extern "C" int32_t lbm_cpu_comp_int_carried(const lbm_comp_params* params, int32_t axis,
                                             const lbm_comp_int_face* face, const int64_t* post,
                                             const double* a_x, int64_t* out, int32_t* out_ok) {

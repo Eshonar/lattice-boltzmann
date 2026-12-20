@@ -36,6 +36,10 @@ typedef struct lbm_indicator_params {
     double amp_min;
     // kappa*^2 = (2 pi / N)^2: the largest wave number with N cells per wavelength.
     double kappa2;
+    // Squared weights of the relative density and temperature gradients in eta^2 (12.1): 1 takes
+    // them as they are, 0 leaves the variable out.
+    double rho_weight2;
+    double theta_weight2;
     // Shock sensor (lbm/comp.h sensor_of): flags LBM_COMP_SENSOR, LBM_COMP_DUCROS, gamma,
     // sensor_s0 and sensor_s1 are read; flags 0 turns it off.
     lbm_comp_params comp;
@@ -43,8 +47,8 @@ typedef struct lbm_indicator_params {
 
 // What one patch asks for.
 typedef struct lbm_indicator_out {
-    double eta;  // max over its fluid cells of max(|grad u|_F / c_s, |grad rho| / rho,
-                 // |grad theta| / theta)
+    double eta;  // max over its fluid cells of max(|grad u|_F / c_s, w_rho |grad rho| / rho,
+                 // w_theta |grad theta| / theta) with the weights of the parameters
     double d2;   // max of k^2 / kappa*^2 over the cells with an acoustic demand; 0 none
     double amp2; // max of A^2 over the acoustic candidates (sensor off, k >= kappa*); 0 none
     int32_t j;   // max levels the acoustic demand asks for: >= 1 refine, 0 keep, -1 none

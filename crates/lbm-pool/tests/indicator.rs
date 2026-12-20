@@ -83,7 +83,7 @@ fn params(amp_min: f64) -> IndicatorParams {
     IndicatorParams {
         amp_min,
         cells_per_wave: 16.0,
-        comp: CompParams::default(),
+        ..IndicatorParams::default()
     }
 }
 
@@ -174,6 +174,46 @@ fn eta_of_a_shear_and_a_density_wave() {
     assert!((top - want).abs() < 1e-3 * want, "eta {top} for {want}");
 }
 
+/// The weights of the density and the temperature (14.58): eta is the largest of the velocity's
+/// part and the weighted parts of the other two, weight 1 gives the bits of the plain maximum
+/// and weight 0 leaves the variable out.
+#[test]
+fn each_variable_has_its_own_weight() {
+    let k = 2.0 * std::f64::consts::PI / 32.0;
+    let (u, r, t) = (0.001, 0.004, 0.002);
+    let eta = |amp: [f64; 3], weights: [f64; 2]| {
+        let mut lv = Level::periodic([8, 1, 1], 6);
+        // one wave in every variable, so all gradients are largest in the same cells
+        lv.fill(|x| {
+            let w = (k * x[0]).sin();
+            vec![amp[1] * w, 0.0, amp[0] * w, 0.0, 1.0 + amp[2] * w, 1.0]
+        });
+        let prm = IndicatorParams {
+            rho_weight: weights[0],
+            theta_weight: weights[1],
+            ..params(0.0)
+        };
+        let out = cpu_indicator(&lv.fields(), &prm, None, 8, Split::serial()).unwrap();
+        out.iter().map(|o| o.eta).collect::<Vec<_>>()
+    };
+    let top = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
+    let only_u = eta([u, 0.0, 0.0], [1.0, 1.0]);
+    let only_r = eta([0.0, r, 0.0], [1.0, 1.0]);
+    let only_t = eta([0.0, 0.0, t], [1.0, 1.0]);
+    // density above velocity (1.7e-3) and temperature here
+    let all = eta([u, r, t], [1.0, 1.0]);
+    for p in 0..8 {
+        let want = only_u[p].max(only_r[p]).max(only_t[p]);
+        assert_eq!(all[p].to_bits(), want.to_bits(), "patch {p}: weight 1 is the plain maximum");
+    }
+    assert_eq!(eta([u, r, t], [0.0, 1.0]), only_t, "density left out: the temperature leads");
+    assert_eq!(eta([u, r, t], [0.0, 0.0]), only_u, "only the velocity is left");
+    let twice = eta([0.0, r, 0.0], [2.0, 1.0]);
+    assert!((top(&twice) / top(&only_r) - 2.0).abs() < 1e-12);
+    let five = eta([u, r, t], [1.0, 5.0]);
+    assert!((top(&five) / top(&only_t) - 5.0).abs() < 1e-12);
+}
+
 /// A compression ramp with the sensor on: the shock band is the patches where psi > 0, and
 /// those cells ask nothing of the acoustic demand.
 #[test]
@@ -257,6 +297,7 @@ fn cpu_splits_and_gpu_agree() {
                 flags: flag::SENSOR | flag::DUCROS,
                 ..CompParams::default()
             };
+            (prm.rho_weight, prm.theta_weight) = (30.0, 7.0);
         }
         let list: Vec<u64> = (0..np as u64).filter(|p| p % 3 != 1).rev().collect();
         let f = lv.fields();

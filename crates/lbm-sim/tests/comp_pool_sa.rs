@@ -10,6 +10,15 @@
 //! (S5); `lbm run` takes the case, writes `nu_tilde` and the model's eddy viscosity and turns
 //! the model on from a checkpoint without it (S6); and what the model cannot take is refused
 //! (S7).
+//!
+//! `LBM_SA_MODEL=sa-ddes` runs every test with the DDES of the aligned shielding instead
+//! (turbulence.md 3.2): the shielding reads the wall distance of the cell's own patch only, so
+//! the bits must not depend on the device a patch is on or on its moves (S1, S3, S8).
+//!
+//! `LBM_SA_COLUMNS=1` runs every test with the wall columns (`turbulence.wall_columns`,
+//! `docs/spec/wall_column.md`): one solver for all devices, so the bits must not depend on the
+//! devices either. Without it the tests that end in `with_wall_columns` run S1, S3, S4 and S8
+//! with them.
 
 mod common;
 
@@ -39,6 +48,18 @@ const CENTRE: [f64; 3] = [1.4, 0.35, 0.5];
 /// Periods of the periodic axes y and z, m.
 const PERIOD: f64 = 1.0;
 
+/// The model's name in the case files: `sa`, or `LBM_SA_MODEL` (`sa` or `sa-ddes`).
+fn model() -> String {
+    let m = std::env::var("LBM_SA_MODEL").unwrap_or_else(|_| "sa".into());
+    assert!(m == "sa" || m == "sa-ddes", "LBM_SA_MODEL=sa|sa-ddes, not {m}");
+    m
+}
+
+/// Whether the cases have the wall columns: `LBM_SA_COLUMNS=1`.
+fn columns() -> bool {
+    std::env::var("LBM_SA_COLUMNS").is_ok_and(|v| v == "1")
+}
+
 fn gpu_present() -> bool {
     let present = gpu_count().is_ok_and(|n| n > 0);
     if !present {
@@ -51,7 +72,7 @@ fn gpu_present() -> bool {
 /// at both x faces, y and z periodic; a sphere of radius [`RADIUS`] at [`CENTRE`] with the wall
 /// model; refinement down to `max_level` (a regrid every 4 steps); the integer path. With `sa`
 /// the Spalart-Allmaras model. `extra` goes before `[compressible]`.
-fn case_text(out: &Path, max_level: u8, sa: bool, extra: &str) -> String {
+fn case_text(out: &Path, max_level: u8, sa: bool, wall_columns: bool, extra: &str) -> String {
     format!(
         r#"
 [case]
@@ -96,9 +117,10 @@ surface = "wall_model"
 "#,
         out = out.display().to_string().replace('\\', "/"),
         turbulence = if sa {
-            "[turbulence]\nmodel = \"sa\"\n"
+            let columns = if wall_columns { "wall_columns = true\n" } else { "" };
+            format!("[turbulence]\nmodel = \"{}\"\n{columns}", model())
         } else {
-            ""
+            String::new()
         },
         x = CENTRE[0],
         y = CENTRE[1],
@@ -118,10 +140,15 @@ fn fp64(text: &str) -> String {
 /// The case in `dir` (with the sphere's surface file) and its configuration; `int` for the
 /// integer path.
 fn case(dir: &Path, max_level: u8, sa: bool, extra: &str, int: bool) -> (PathBuf, Config) {
+    case_with(dir, max_level, sa, columns(), extra, int)
+}
+
+/// [`case`] with or without the wall columns.
+fn case_with(dir: &Path, max_level: u8, sa: bool, wall_columns: bool, extra: &str, int: bool) -> (PathBuf, Config) {
     let mesh = shapes::icosphere(vec3(0.0, 0.0, 0.0), 1.0, 4);
     write_stl_binary(&dir.join("sphere.stl"), &mesh).expect("sphere is written");
     let path = dir.join("case.toml");
-    let text = case_text(&dir.join("out"), max_level, sa, extra);
+    let text = case_text(&dir.join("out"), max_level, sa, wall_columns, extra);
     let text = if int { text } else { fp64(&text) };
     std::fs::write(&path, &text).expect("case is written");
     (path, Config::from_toml_str(&text).expect("valid case"))
@@ -264,6 +291,11 @@ fn same(a: &Record, b: &Record, what: &str) {
         a.walls.nt.len() == b.walls.nt.len() && differ == 0,
         "{what}: nu~ of {differ} table nodes differs"
     );
+    let (p, q) = (&a.walls.columns, &b.walls.columns);
+    assert!(
+        p.started == q.started && bits(&p.rows) == bits(&q.rows),
+        "{what}: the wall columns differ"
+    );
     assert_eq!(a.energy, b.energy, "{what}: total energy");
     assert_eq!(a.counters, b.counters, "{what}: face counters");
     assert_eq!(a.range, b.range, "{what}: range records");
@@ -345,12 +377,22 @@ fn spread(states: &[PatchState], far: f64) -> (f64, f64, usize) {
 /// counters.
 #[test]
 fn s1_the_model_gives_the_same_bits_on_every_device_and_balances() {
+    every_device_the_same_bits(columns());
+}
+
+/// S1 with the wall columns.
+#[test]
+fn s1_with_wall_columns() {
+    every_device_the_same_bits(true);
+}
+
+fn every_device_the_same_bits(wall_columns: bool) {
     const STEPS: u64 = 8;
     let gpu = gpu_present();
     for (int, max_level) in [(true, 1u8), (true, 2), (false, 1), (false, 2)] {
         let arith = if int { "int64" } else { "fp64" };
-        let dir = fresh_dir(&format!("comp_pool_sa_s1_{arith}_{max_level}"));
-        let (_, config) = case(&dir, max_level, true, "", int);
+        let dir = fresh_dir(&format!("comp_pool_sa_s1_{arith}_{max_level}{}", if wall_columns { "_columns" } else { "" }));
+        let (_, config) = case_with(&dir, max_level, true, wall_columns, "", int);
         let mut owners = vec![(Owner::Cpu, 1usize), (Owner::Cpu, 3)];
         if gpu {
             owners.push((Owner::Gpu, 1));
@@ -560,10 +602,20 @@ fn device_sets() -> Vec<(&'static str, Vec<PoolDevice>, Vec<f64>)> {
 /// nodes, the wall distance; the integer path on two and three levels and fp64 on two.
 #[test]
 fn s3_several_devices_give_the_bits_of_one_with_the_model() {
+    several_devices_the_bits_of_one(columns());
+}
+
+/// S3 with the wall columns.
+#[test]
+fn s3_with_wall_columns() {
+    several_devices_the_bits_of_one(true);
+}
+
+fn several_devices_the_bits_of_one(wall_columns: bool) {
     for (int, max_level) in [(true, 2u8), (true, 1), (false, 1)] {
         let arith = if int { "int64" } else { "fp64" };
-        let dir = fresh_dir(&format!("comp_pool_sa_s3_{arith}_{max_level}"));
-        let (_, config) = case(&dir, max_level, true, "", int);
+        let dir = fresh_dir(&format!("comp_pool_sa_s3_{arith}_{max_level}{}", if wall_columns { "_columns" } else { "" }));
+        let (_, config) = case_with(&dir, max_level, true, wall_columns, "", int);
         let mut one = one_device(&config, &dir);
         let mut want = Vec::new();
         advance(&mut one, &config, 8, &mut want);
@@ -597,11 +649,21 @@ fn s3_several_devices_give_the_bits_of_one_with_the_model() {
 /// finest level went through the buffer.
 #[test]
 fn s8_load_movement_carries_the_model() {
+    load_movement(columns());
+}
+
+/// S8 with the wall columns.
+#[test]
+fn s8_with_wall_columns() {
+    load_movement(true);
+}
+
+fn load_movement(wall_columns: bool) {
     let mut all = 0u64;
     for (int, max_level) in [(true, 2u8), (true, 1), (false, 1)] {
         let arith = if int { "int64" } else { "fp64" };
-        let dir = fresh_dir(&format!("comp_pool_sa_s8_{arith}_{max_level}"));
-        let (_, config) = case(&dir, max_level, true, "", int);
+        let dir = fresh_dir(&format!("comp_pool_sa_s8_{arith}_{max_level}{}", if wall_columns { "_columns" } else { "" }));
+        let (_, config) = case_with(&dir, max_level, true, wall_columns, "", int);
         let mut one = one_device(&config, &dir);
         let mut want = Vec::new();
         advance(&mut one, &config, 8, &mut want);
@@ -643,10 +705,20 @@ fn s8_load_movement_carries_the_model() {
 /// written on several devices and read on one.
 #[test]
 fn s4_a_checkpoint_continues_with_the_model() {
+    checkpoint_continues(columns());
+}
+
+/// S4 with the wall columns.
+#[test]
+fn s4_with_wall_columns() {
+    checkpoint_continues(true);
+}
+
+fn checkpoint_continues(wall_columns: bool) {
     for (int, max_level) in [(true, 2u8), (false, 1)] {
         let arith = if int { "int64" } else { "fp64" };
-        let dir = fresh_dir(&format!("comp_pool_sa_s4_{arith}"));
-        let (_, config) = case(&dir, max_level, true, "", int);
+        let dir = fresh_dir(&format!("comp_pool_sa_s4_{arith}{}", if wall_columns { "_columns" } else { "" }));
+        let (_, config) = case_with(&dir, max_level, true, wall_columns, "", int);
         let mut straight = built(&config, &dir, Owner::Cpu, 2);
         let mut want = Vec::new();
         advance(&mut straight, &config, 10, &mut want);
@@ -711,6 +783,31 @@ fn s4_a_checkpoint_continues_with_the_model() {
             "{arith}: a checkpoint of {name} at step 5 continued to step 10 on one device: the same mesh and bits"
         );
     }
+}
+
+/// Checkpoints between runs with and without the wall columns (docs/spec/wall_column.md 5). A
+/// file with them continues without. A file without them continues with columns that start anew
+/// if its grid has the patches they read; the grid of the run without columns lacks some, and
+/// the file is refused with the reason.
+#[test]
+fn s4_checkpoints_between_runs_with_and_without_wall_columns() {
+    let dir = fresh_dir("comp_pool_sa_s4_between");
+    let config = |on: bool| case_with(&dir, 2, true, on, "", true).1;
+    let write = |on: bool| {
+        let c = config(on);
+        let mut run = built(&c, &dir, Owner::Cpu, 2);
+        advance(&mut run, &c, 5, &mut Vec::new());
+        let store = CheckpointStore::new(dir.join(if on { "chk_on" } else { "chk_off" }));
+        run.write_checkpoint(&store, &c, false).expect("checkpoint").path
+    };
+    let (with, without) = (write(true), write(false));
+    let mut off = built(&config(false), &dir, Owner::Cpu, 2);
+    off.restore(&with).expect("a file with the columns continues without them");
+    advance(&mut off, &config(false), 3, &mut Vec::new());
+    let mut on = built(&config(true), &dir, Owner::Cpu, 2);
+    let e = on.restore(&without).expect_err("the grid lacks patches of the columns").to_string();
+    println!("{e}");
+    assert!(e.contains("turbulence.wall_columns"), "{e}");
 }
 
 /// S5: checkpoints across the models. A file written without the model read by a run with
@@ -846,7 +943,7 @@ fn s6_lbm_run_turns_the_model_on_from_a_checkpoint_without_it() {
     let out = dir.join("out");
     let text = |sa: bool, steps: u64| {
         let extra = format!("{files}{}", if sa { slice } else { "" });
-        case_text(&out, 1, sa, &extra).replace("max_steps = 1000", &format!("max_steps = {steps}"))
+        case_text(&out, 1, sa, columns(), &extra).replace("max_steps = 1000", &format!("max_steps = {steps}"))
     };
     let run = |text: String| {
         std::fs::write(&path, text).unwrap();
@@ -920,7 +1017,7 @@ fn s6_lbm_run_turns_the_model_on_from_a_checkpoint_without_it() {
 #[test]
 fn s7_refusals() {
     let out = Path::new("out");
-    let good = case_text(out, 1, true, "");
+    let good = case_text(out, 1, true, columns(), "");
     Config::from_toml_str(&good).expect("the case of the tests");
     let single = good.replace("max_level = 1\n", "max_level = 0\n");
     let e = Config::from_toml_str(&single).expect_err("a single level");
@@ -930,10 +1027,18 @@ fn s7_refusals() {
     let e = Config::from_toml_str(&no_slip).expect_err("bodies without the wall model");
     println!("no_slip: {e}");
     assert!(e.to_string().contains("turbulence.model"), "{e}");
-    let unknown = good.replace("model = \"sa\"", "model = \"k-omega\"");
+    let named = format!("model = \"{}\"", model());
+    let unknown = good.replace(&named, "model = \"k-omega\"");
+    assert_ne!(unknown, good);
     let e = Config::from_toml_str(&unknown).expect_err("an unknown model");
     println!("unknown model: {e}");
-    let subgrid = good.replace("model = \"sa\"", "model = \"subgrid\"");
+    let columns = case_text(out, 1, true, true, "");
+    Config::from_toml_str(&columns).expect("the case with the wall columns");
+    let e = Config::from_toml_str(&columns.replace(&named, "model = \"subgrid\"")).expect_err("columns without nu~");
+    println!("wall columns without the model: {e}");
+    assert!(e.to_string().contains("turbulence.wall_columns"), "{e}");
+    let good = case_text(out, 1, true, false, "");
+    let subgrid = good.replace(&named, "model = \"subgrid\"");
     let config = Config::from_toml_str(&subgrid).expect("the subgrid model by name");
     assert_eq!(
         config.pool_bytes_per_cell() + 12,

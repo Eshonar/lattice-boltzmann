@@ -269,7 +269,8 @@ LBM_HD LBM_INLINE void defect_source(const View& v, CellRef r, const Mac& m,
         const double mach = speed / sound_speed(m.theta, prm.gamma);
         const double lo = prm.upwind_lo, hi = prm.upwind_hi;
         if (hi > lo) {
-            beta = clamp01((mach - lo) / (hi - lo));
+            // 0 up to lo without the division
+            if (mach > lo) beta = clamp01((mach - lo) / (hi - lo));
         } else if (mach >= lo) {
             beta = 1.0;
         }
@@ -318,27 +319,35 @@ LBM_HD LBM_INLINE Stencil1 axis_stencil(double d) {
     return s;
 }
 
-// The molecular viscosity of a cell and of the cells beside it, as the collision pass asks
-// for it: computed where it is used.
-struct NuHere {
-    LBM_HD LBM_INLINE double self(const lbm_comp_params& prm, uint32_t, double rho,
-                                  double theta) const {
-        return kinematic_viscosity(prm, rho, theta);
+// The molecular dynamic viscosity of a cell from M. A constant one reads nothing.
+LBM_HD LBM_INLINE double mu_at(const View& v, const lbm_comp_params& prm, CellRef r) {
+    if (prm.visc == LBM_COMP_VISC_DYNAMIC) return prm.nu;
+    return dynamic_viscosity(prm, 1.0 + mval(v, r, MC_DRHO), mval(v, r, MC_THETA));
+}
+
+// The dynamic viscosity of a cell and of the cells beside it, as the collision pass asks for
+// it: computed where it is used.
+struct MuHere {
+    LBM_HD LBM_INLINE double self(const View& v, const lbm_comp_params& prm, CellRef r) const {
+        return mu_at(v, prm, r);
     }
-    LBM_HD LBM_INLINE double beside(const lbm_comp_params& prm, uint32_t, int, int, double rho,
-                                    double theta) const {
-        return kinematic_viscosity(prm, rho, theta);
+    LBM_HD LBM_INLINE double beside(const View& v, const lbm_comp_params& prm, CellRef,
+                                    CellRef n, int, int) const {
+        return mu_at(v, prm, n);
     }
 };
 
-// The same values computed once for all cells of a patch: on a GPU seven evaluations a cell
-// become two and a half (docs/spec/load_queue.md Q-D20). Cells 0 .. 63 of the patch, then the
-// 6 x 16 cells beside its faces.
-struct NuOfPatch {
+// The same values computed once for all cells of a patch: on a GPU seven evaluations of
+// Sutherland's law a cell become two and a half (docs/spec/load_queue.md Q-D20). Cells 0 .. 63
+// of the patch, then the 6 x 16 cells beside its faces. The other laws cost less than the table.
+struct MuOfPatch {
     static constexpr int SHELL = 6 * 16;
     static constexpr int CELLS = PATCH_CELLS + SHELL;
-    const double* nu; // [CELLS]
+    const double* mu; // [CELLS], filled only where needed()
 
+    static LBM_HD LBM_INLINE bool needed(const lbm_comp_params& prm) {
+        return prm.visc == LBM_COMP_VISC_SUTHERLAND;
+    }
     // The place of the cell beside cell c along `axis` (dir = -1 or 1).
     static LBM_HD LBM_INLINE int place(uint32_t c, int axis, int dir) {
         const int x[3] = {(int)(c & 3u), (int)((c >> 2) & 3u), (int)(c >> 4)};
@@ -357,26 +366,19 @@ struct NuOfPatch {
         if (axis == 1) return i + 4 * end + 16 * j;
         return i + 4 * j + 16 * end;
     }
-    static LBM_HD LBM_INLINE double of(const View& v, const lbm_comp_params& prm, CellRef r) {
-        return kinematic_viscosity(prm, 1.0 + mval(v, r, MC_DRHO), mval(v, r, MC_THETA));
+    LBM_HD LBM_INLINE double self(const View& v, const lbm_comp_params& prm, CellRef r) const {
+        return needed(prm) ? mu[r.c] : mu_at(v, prm, r);
     }
-    LBM_HD LBM_INLINE double self(const lbm_comp_params&, uint32_t c, double, double) const {
-        return nu[c];
-    }
-    LBM_HD LBM_INLINE double beside(const lbm_comp_params&, uint32_t c, int axis, int dir, double,
-                                    double) const {
-        return nu[place(c, axis, dir)];
+    LBM_HD LBM_INLINE double beside(const View& v, const lbm_comp_params& prm, CellRef r,
+                                    CellRef n, int axis, int dir) const {
+        return needed(prm) ? mu[place(r.c, axis, dir)] : mu_at(v, prm, n);
     }
 };
 
-// The new entropy variable of a cell (lbm_comp::CompSim::entropy_step): semi-Lagrangian
-// advection, clipped to the cells around the departure point, plus conduction and
-// dissipation.
-template <class N = NuHere>
-LBM_HD LBM_INLINE double entropy_step(const View& v, CellRef r, const Mac& m, const double* G,
-                                      bool has_grad, const lbm_comp_extras& ex,
-                                      const lbm_comp_collision& col, const lbm_comp_params& prm,
-                                      const N& nu = N{}) {
+// The entropy variable at the departure point of a cell: semi-Lagrangian advection, clipped to
+// the cells around that point.
+LBM_HD LBM_INLINE double entropy_advect(const View& v, CellRef r, const Mac& m, const double* G,
+                                        bool has_grad, const lbm_comp_params& prm) {
     const double a0 = m.a;
     double d[3] = {-m.u[0], -m.u[1], -m.u[2]};
     if (has(prm, LBM_COMP_SECOND_ORDER) && has_grad) {
@@ -412,34 +414,52 @@ LBM_HD LBM_INLINE double entropy_step(const View& v, CellRef r, const Mac& m, co
         if (a < lo) a = lo;
         if (a > hi) a = hi;
     }
+    return a;
+}
+
+// What conduction and dissipation add to the entropy variable of a cell with gradients in the
+// step whose collision had the eddy viscosity nu_t and the bulk viscosity zeta.
+template <class N>
+LBM_HD LBM_INLINE double entropy_heat(const View& v, CellRef r, const Mac& m, const double* G,
+                                      double nu_t, double zeta, const lbm_comp_params& prm,
+                                      const N& visc) {
+    const double rho = 1.0 + m.drho;
+    const double theta = m.theta;
+    const double gamma = prm.gamma;
+    const double inv_pr = 1.0 / prm.prandtl;
+    const double mu = visc.self(v, prm, r);
+    const double mu_t = rho * nu_t;
+    const double kappa_t = mu_t / prm.prandtl_t;
+    const double kappa_c = mu * inv_pr + kappa_t;
+    double cond = 0.0;
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int dir = -1; dir <= 1; dir += 2) {
+            const CellRef n = along(v, r, axis, dir);
+            const double kj = visc.beside(v, prm, r, n, axis, dir) * inv_pr + kappa_t;
+            cond += 0.5 * (kappa_c + kj) * (mval(v, n, MC_THETA) - theta);
+        }
+    }
+    const double div = G[0] + G[4] + G[8];
+    double ss = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            const double s = 0.5 * (G[3 * i + k] + G[3 * k + i]);
+            ss += s * s;
+        }
+    }
+    const double phi =
+        2.0 * (mu + mu_t) * (ss - div * div * (1.0 / 3.0)) + rho * zeta * div * div;
+    return m.a / (rho * theta) * (gamma * cond + 3.0 * (gamma - 1.0) * phi);
+}
+
+// The new entropy variable of a cell (lbm_comp::CompSim::entropy_step).
+template <class N = MuHere>
+LBM_HD LBM_INLINE double entropy_step(const View& v, CellRef r, const Mac& m, const double* G,
+                                      bool has_grad, const lbm_comp_collision& col,
+                                      const lbm_comp_params& prm, const N& visc = N{}) {
+    double a = entropy_advect(v, r, m, G, has_grad, prm);
     if (has(prm, LBM_COMP_HEAT) && has_grad) {
-        const double rho = 1.0 + m.drho;
-        const double theta = m.theta;
-        const double gamma = prm.gamma;
-        const double kappa_t = rho * col.nu_t / prm.prandtl_t;
-        const double kappa_c = rho * ex.nu / prm.prandtl + kappa_t;
-        double cond = 0.0;
-        for (int axis = 0; axis < 3; ++axis) {
-            for (int dir = -1; dir <= 1; dir += 2) {
-                const CellRef n = along(v, r, axis, dir);
-                const double rj = 1.0 + mval(v, n, MC_DRHO);
-                const double tj = mval(v, n, MC_THETA);
-                const double kj = rj * nu.beside(prm, r.c, axis, dir, rj, tj) / prm.prandtl + kappa_t;
-                cond += 0.5 * (kappa_c + kj) * (tj - theta);
-            }
-        }
-        const double div = G[0] + G[4] + G[8];
-        double ss = 0.0;
-        for (int i = 0; i < 3; ++i) {
-            for (int k = 0; k < 3; ++k) {
-                const double s = 0.5 * (G[3 * i + k] + G[3 * k + i]);
-                ss += s * s;
-            }
-        }
-        const double mu = rho * (ex.nu + col.nu_t);
-        const double phi = 2.0 * mu * (ss - div * div / 3.0) + rho * col.zeta * div * div;
-        const double heat = a0 / (rho * theta) * (gamma * cond + 3.0 * (gamma - 1.0) * phi);
-        a += heat;
+        a += entropy_heat(v, r, m, G, col.nu_t, col.zeta, prm, visc);
     }
     return a;
 }
@@ -447,10 +467,10 @@ LBM_HD LBM_INLINE double entropy_step(const View& v, CellRef r, const Mac& m, co
 // The fp64 inputs of the collision of a cell besides its populations: the gradients (zero
 // without has_grad), and the temperature, viscosity, defect source, sensor viscosity and blend
 // factor in `ex`.
-template <class N = NuHere>
+template <class N = MuHere>
 LBM_HD LBM_INLINE void cell_inputs(const View& v, CellRef self, const Mac& m,
                                    const lbm_comp_params& prm, bool has_grad, double* G,
-                                   double* grho, lbm_comp_extras& ex, const N& nu = N{}) {
+                                   double* grho, lbm_comp_extras& ex, const N& visc = N{}) {
     const double rho = 1.0 + m.drho;
     const double theta = m.theta;
     for (int i = 0; i < 9; ++i) G[i] = 0.0;
@@ -466,8 +486,15 @@ LBM_HD LBM_INLINE void cell_inputs(const View& v, CellRef self, const Mac& m,
         sigma = fmin(sigma, schedule_at(prm, speed / sound_speed(theta, prm.gamma)));
     }
     if (psi > 0.0) sigma -= (sigma - prm.sigma_shock) * psi;
+    // under the wall columns the stress comes from the velocity gradient alone: the columns give
+    // the cells their velocity, and a stress left over from the velocity before would carry
+    // momentum out of them (docs/spec/wall_column.md)
+    if (prm.sigma_dist > 0.0 &&
+        (double)v.dist[(size_t)self.p * PATCH_CELLS + self.c] < prm.sigma_dist) {
+        sigma = 0.0;
+    }
     ex.theta = theta;
-    ex.nu = nu.self(prm, self.c, rho, theta);
+    ex.nu = prm.visc == LBM_COMP_VISC_KINEMATIC ? prm.nu : visc.self(v, prm, self) / rho;
     ex.source[0] = 0.0;
     ex.source[1] = 0.0;
     ex.source[2] = 0.0;
@@ -600,6 +627,36 @@ LBM_HD LBM_INLINE double sa_distance(const View& v, CellRef r) {
     return (double)v.dist[(size_t)r.p * PATCH_CELLS + r.c];
 }
 
+// Twice the gradient of the wall distance in cell r, from the distances of its own patch: the
+// cells on both sides, at the edge of the patch the cell itself in place of the one beyond it
+// (the distances of another patch may not be on the device; lbm_wall::sa::patch_difference).
+LBM_HD LBM_INLINE void sa_wall_normal(const View& v, CellRef r, double* n) {
+    const float* d = v.dist + (size_t)r.p * PATCH_CELLS;
+    for (int a = 0; a < 3; ++a) {
+        const uint32_t s = 1u << (2 * a);
+        const uint32_t i = (r.c >> (2 * a)) & 3u;
+        const double lo = (double)d[i > 0 ? r.c - s : r.c];
+        const double hi = (double)d[i < 3 ? r.c + s : r.c];
+        n[a] = (i == 0 || i == 3 ? 2.0 : 1.0) * (hi - lo);
+    }
+}
+
+// Length of the model in cell r, which has no wall node (spec 3.2): the wall distance, and with
+// LBM_COMP_SA_DDES that of DDES with the aligned shielding. x is nu~ before the step, u, G and
+// nu are those of the cell's collision (WallSim::sa_model_eddy, sa_node_with).
+LBM_HD LBM_INLINE double sa_length(const View& v, const lbm_comp_params& prm, CellRef r,
+                                   const double* u, const double* G, double nu, double x) {
+    const double d = sa_distance(v, r);
+    if (prm.sa != LBM_COMP_SA_DDES) return d;
+    double gg = 0.0;
+    for (int k = 0; k < 9; ++k) gg += G[k] * G[k];
+    double n[3];
+    sa_wall_normal(v, r, n);
+    const double c = sa::C_SHIELD * sa::flow_alignment(u, n);
+    const double f_d = sa::shield(sa::eddy_viscosity(x, nu), nu, sqrt(gg), d, c);
+    return sa::ddes_length(d, f_d, x / nu);
+}
+
 // The values two cells away along the axes, in the order of sa_six.
 LBM_HD LBM_INLINE void sa_second(const View& v, const lbm_comp_params& prm, CellRef r,
                                  double* far) {
@@ -609,14 +666,12 @@ LBM_HD LBM_INLINE void sa_second(const View& v, const lbm_comp_params& prm, Cell
     }
 }
 
-// The new nu~ of a cell of class cubic in the lattice units of the level: G and `nu` (the
-// molecular viscosity) are those of the cell's collision.
-LBM_HD LBM_INLINE double sa_step_cubic(const View& v, const lbm_comp_params& prm, CellRef r,
-                                       const Mac& m, const double* G, double nu) {
-    const double x = sa_value(v, prm, r);
-    double dep[3];
-    sa::departure(m.u, G, dep);
-    const double advected = sa_advect_cubic(v, prm, r, dep, x);
+// The new nu~ of a cell of class cubic in the lattice units of the level from its value x of the
+// step and its value at the departure point: G and `nu` (the molecular viscosity) are those of
+// the cell's collision.
+LBM_HD LBM_INLINE double sa_advance(const View& v, const lbm_comp_params& prm, CellRef r,
+                                    const Mac& m, const double* G, double nu, double x,
+                                    double advected) {
     double nb[6];
     for (int a = 0; a < 3; ++a) {
         nb[2 * a] = sa_value(v, prm, along(v, r, a, -1));
@@ -624,7 +679,16 @@ LBM_HD LBM_INLINE double sa_step_cubic(const View& v, const lbm_comp_params& prm
     }
     double far[6];
     sa_second(v, prm, r, far);
-    return sa::step(nu, x, advected, nb, sa::vorticity(G), sa_distance(v, r), far);
+    return sa::step(nu, x, advected, nb, sa::vorticity(G), sa_length(v, prm, r, m.u, G, nu, x),
+                    far);
+}
+
+// The same with the advection in fp64.
+LBM_HD LBM_INLINE double sa_step_cubic(const View& v, const lbm_comp_params& prm, CellRef r,
+                                       const Mac& m, const double* G, double nu, double x) {
+    double dep[3];
+    sa::departure(m.u, G, dep);
+    return sa_advance(v, prm, r, m, G, nu, x, sa_advect_cubic(v, prm, r, dep, x));
 }
 
 // Stores nu~ of cell r given in the lattice units of the level.
@@ -636,15 +700,15 @@ LBM_HD LBM_INLINE void sa_store(const View& v, const lbm_comp_params& prm, CellR
 // Collision pass for one cell (lbm_comp::CompSim::update_cell, then the push). With the
 // Spalart-Allmaras model the cell is one of class cubic without a wall function: every cell
 // that sees a wall or has a cell that is not full within two cells is the wall stage's.
-template <int L, class S, class N = NuHere>
+template <int L, class S, class N = MuHere>
 LBM_HD LBM_INLINE void collide_cell(const View& v, const S& st, const lbm_comp_params& prm,
-                                    patch_t p, uint32_t c, const N& nu = N{}) {
+                                    patch_t p, uint32_t c, const N& visc = N{}) {
     const CellRef self{p, c};
     const Mac m = load_mac(v, self);
     const bool has_grad = has(prm, LBM_COMP_USE_GRAD);
     double G[9], grho[3];
     lbm_comp_extras ex;
-    cell_inputs(v, self, m, prm, has_grad, G, grho, ex, nu);
+    cell_inputs(v, self, m, prm, has_grad, G, grho, ex, visc);
 
     double f[Q], out[Q], x[3];
     load_f<L>(v, st, self, f);
@@ -653,18 +717,19 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const S& st, const lbm_comp_p
     if (sa_on(prm)) {
         // the model's eddy viscosity joins the viscosity of the collision, WALE is left out
         // (CompWallSim::collide_node); ex keeps the molecular one for the A step
-        const double nu_t = sa::eddy_viscosity(sa_value(v, prm, self), ex.nu);
+        const double x0 = sa_value(v, prm, self);
+        const double nu_t = sa::eddy_viscosity(x0, ex.nu);
         lbm_comp_extras exc = ex;
         exc.nu = ex.nu + nu_t;
         collide_with(prm, f, exc, G, grho, has_grad, x, out, col, false);
         col.nu_t = nu_t;
-        if (!sa_hold(prm)) sa_store(v, prm, self, sa_step_cubic(v, prm, self, m, G, ex.nu));
+        if (!sa_hold(prm)) sa_store(v, prm, self, sa_step_cubic(v, prm, self, m, G, ex.nu, x0));
     } else {
         collide(prm, f, ex, G, grho, has_grad, x, out, col);
     }
 
     const double a_new = (has(prm, LBM_COMP_ENTROPY) && prm.gamma != 1.0)
-                             ? entropy_step(v, self, m, G, has_grad, ex, col, prm, nu)
+                             ? entropy_step(v, self, m, G, has_grad, col, prm, visc)
                              : m.a;
 
     // in the AA pattern the cell writes exactly the elements it read: no other cell of the

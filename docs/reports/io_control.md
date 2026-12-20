@@ -54,6 +54,9 @@ TCP 제어 서버, 중지 처리. 두 크레이트는 격자, 커널, 시간 루
 | `amr.max_cells`, `amr.memory_gb`, `amr.quality`, `amr.buffer_width` | 다음 재격자화부터 쓰인다 |
 | `amr.regrid_interval` | 레벨별 재격자화 주기 배열. l번째 값이 레벨 l의 주기이고 단위는 그 레벨의 스텝이다 |
 | `amr.sensors.*` | 세분화 센서의 가중치 |
+| `compressible.amr.flow_threshold`, `density_threshold`, `temperature_threshold`, `acoustic_threshold`, `cells_per_wave`, `merge_ratio` | 압축성 실행의 세분화 문턱 (`amr_pool.md` 14.58). 다음 재격자화부터 쓰인다 |
+| `compressible.amr.flow_max_level` | 그 문턱이 나누는 가장 잔 레벨. 그보다 잔 레벨은 벽 둘레에만 있다 (`amr_pool.md` 14.60) |
+| `compressible.amr.threshold_distance` | 벽에서 이 거리(m)를 넘으면 흐름의 문턱이 거리에 비례해 커진다 (`amr_pool.md` 14.61) |
 | `collision.sigma`, `collision.wale_constant` | 응력 혼합 계수, WALE 상수 |
 | `fluid.viscosity`, `fluid.bulk_viscosity_ratio` | 동점성 계수(m²/s), 체적 점성 비 ζ/ν |
 | `startup.ramp_time` | 지령 속도를 0에서 목표까지 부드럽게 올리는 시간(s). 바꾼 값은 그 뒤에 시작하는 가속에 쓰인다 |

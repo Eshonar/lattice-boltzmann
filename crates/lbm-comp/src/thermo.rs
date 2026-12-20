@@ -147,18 +147,26 @@ pub fn theta_from_internal(rho: f64, rho_e: f64, gamma: f64) -> f64 {
 
 /// Adiabatic sound speed `sqrt(gamma theta / 3)`. For `gamma == 1` the isothermal one.
 pub fn sound_speed(theta: f64, gamma: f64) -> f64 {
-    (gamma * theta / 3.0).sqrt()
+    (gamma * theta * (1.0 / 3.0)).sqrt()
+}
+
+/// Molecular dynamic viscosity `rho nu` of a cell.
+pub fn dynamic_viscosity(par: &CompParams, rho: f64, theta: f64) -> f64 {
+    match par.visc {
+        ViscLaw::Kinematic => par.base.nu * rho,
+        ViscLaw::Dynamic => par.base.nu,
+        ViscLaw::Sutherland { theta_ref, s } => {
+            let t = theta / theta_ref;
+            par.base.nu * t * t.sqrt() * (1.0 + s) / (t + s)
+        }
+    }
 }
 
 /// Molecular kinematic viscosity of a cell.
 pub fn kinematic_viscosity(par: &CompParams, rho: f64, theta: f64) -> f64 {
     match par.visc {
         ViscLaw::Kinematic => par.base.nu,
-        ViscLaw::Dynamic => par.base.nu / rho,
-        ViscLaw::Sutherland { theta_ref, s } => {
-            let t = theta / theta_ref;
-            par.base.nu * t * t.sqrt() * (1.0 + s) / (t + s) / rho
-        }
+        _ => dynamic_viscosity(par, rho, theta) / rho,
     }
 }
 

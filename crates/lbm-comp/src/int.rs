@@ -9,9 +9,13 @@
 //! changes of `crate::collide` (spec 3 to 5): the theta equilibrium, the defect source and
 //! the relaxation rates of the cell.
 //!
-//! What stays fp64 (spec 17.2): the scalars of a cell or a face that are not sums over the
-//! 27 directions (temperature, viscosity, subgrid viscosity, sensor, blend factor, defect
-//! source, relaxation rates, the Gibbs coefficients and the heat flux of a face). They are
+//! The temperature, the entropy variable and `rho^(gamma - 1)` of a cell are integers too (spec
+//! 17.3), and so is the interpolation of the entropy variable and of `nu~` at the departure
+//! point of a cell (spec 17.7); the M buffer holds their fp64 values.
+//!
+//! What stays fp64 (spec 17.2): the other scalars of a cell or a face that are not sums over
+//! the 27 directions (viscosity, subgrid viscosity, sensor, blend factor, defect source,
+//! relaxation rates, the Gibbs coefficients and the heat flux of a face). They are
 //! computed with correctly rounded operations in a fixed order and converted once to the
 //! integer coefficients of [`IntCoef`]; every implementation then gets the same bits.
 //!
@@ -25,10 +29,9 @@ use lbm_core::{C, Q};
 use lbm_ref::fx::raise_overflow;
 use lbm_ref::{Dd, LINES, Lattice, Real, mi};
 
-use crate::collide::rates;
 use crate::force::{ForceStep, forced};
 use crate::params::CompParams;
-use crate::thermo::{ENERGY_NONE, rho_pow};
+use crate::thermo::{ENERGY_NONE, rational_exponent};
 
 /// Fractional bits of every integer of this path (`fixedpoint.md` section 1, S = W = 60).
 pub const BITS: u32 = 60;
@@ -165,6 +168,11 @@ pub struct IntConsts {
     pub two_thirds: i64,
     pub four_thirds: i64,
     pub inv27: i64,
+    /// `1 / q` for `q` = 1 to 8 (index `q`; 0 at index 0).
+    pub inverse: [i64; 9],
+    /// `1 / 23` and `1 / 33` of the start of [`rho_powers`].
+    pub inv23: i64,
+    pub inv33: i64,
     /// `K[axis][line]` of `collision.md` section 6.
     pub k: [[i64; 9]; 3],
     /// Lattice weights `w_q`.
@@ -184,6 +192,9 @@ impl IntConsts {
             two_thirds: r(2, 3),
             four_thirds: r(4, 3),
             inv27: r(1, 27),
+            inverse: std::array::from_fn(|q| if q == 0 { 0 } else { r(1, q as i64) }),
+            inv23: r(1, 23),
+            inv33: r(1, 33),
             k: lat.k.map(|row| row.map(fix_dd)),
             w: lat.w.map(fix_dd),
         }
@@ -254,7 +265,7 @@ pub struct IntMacro {
     pub a: f64,
     /// Total energy after the pass (`ENERGY_NONE` if it cannot be represented).
     pub e: i64,
-    /// `rho^(gamma - 1)` of the fp64 density.
+    /// `rho^(gamma - 1)`, `to_f64` of the integer.
     pub rpow: f64,
     /// Range bits R1, R2, R4 (of the force), R6.
     pub range: u8,
@@ -308,6 +319,44 @@ pub fn kinetic(rho: i64, u: &[i64; 3]) -> i64 {
     half(mul(u2, rho))
 }
 
+/// `rho^(p / q)` and its inverse by Newton's iteration on `z = rho^(-p / q)` without a division,
+/// `z <- z + z (1 - rho^p z^q) / q`, `rho^(p / q) = rho^p z^(q - 1)` (spec 17.3;
+/// `0 < p / q < 2 / 3`). The products `z^i rho^ceil(p i / q)`, which are
+/// `rho^(ceil(p i / q) - p i / q)`, stay below 2 for every density R1 lets through.
+pub fn rho_powers(rho: i64, p: u32, q: u32, k: &IntConsts) -> (i64, i64) {
+    let (p, q) = (i64::from(p), i64::from(q));
+    let part = k.inverse[q as usize];
+    // the start: log2 rho = e + (m - 1) and 2^t = 2^floor(t) (1 + frac(t)), each with half its
+    // largest error taken off (1 / 23, one part in 33); five steps bring the 5 % left below 2^-60
+    let e = (0..4).filter(|&i| rho < k.one >> i).count() as i64;
+    let m = rho.wrapping_shl(e as u32);
+    let log2 = m.wrapping_sub(k.one).wrapping_sub(e * k.one).wrapping_add(k.inv23);
+    let t = mul(log2, p * part).wrapping_neg();
+    let whole = t >> BITS;
+    let one_frac = (t & (k.one - 1)) + k.one;
+    let start = one_frac - mul(one_frac, k.inv33);
+    let mut z = if whole >= 0 { start.wrapping_shl(whole as u32) } else { start >> -whole };
+    let mut step = 0;
+    loop {
+        let zr = mul(z, rho);
+        // up to z^(q - 1) rho^p: the exponent of rho grows where ceil(p i / q) does
+        let mut y = zr;
+        let mut left = q - p;
+        for _ in 2..q {
+            left -= p;
+            y = mul(y, if left < 0 { zr } else { z });
+            if left < 0 {
+                left += q;
+            }
+        }
+        if step == 5 {
+            return (y, z);
+        }
+        z = add(z, mul(mul(z, sub(k.one, mul(y, z))), part));
+        step += 1;
+    }
+}
+
 /// The macroscopic pass of a cell (spec 17.3): density and velocity from the integers, the
 /// temperature from the total energy `e` where `e - rho |w|^2 / 2 > 0` and from the entropy
 /// variable `a` elsewhere. `E` pairs with the stored velocity `w` (force.md 2.3); M takes
@@ -326,32 +375,37 @@ pub fn macros(
     let (v, u, range_v) = velocity(m0, &j, qinv, force);
     let mut range = force.range | range_v;
     let ke = kinetic(rho, &v);
-    let rho_f = to_f64(rho);
-    let rpow = rho_pow(rho_f, gamma);
-    let internal = if e == ENERGY_NONE {
-        None
-    } else {
-        let rho_e = e.wrapping_sub(ke);
-        // a wrapped difference means an energy far outside the range: no internal energy
-        (e.checked_sub(ke).is_some() && rho_e > 0).then_some(rho_e)
-    };
-    let (theta, a_new, e_new) = match internal {
-        Some(rho_e) => {
-            let theta = to_f64(rho_e) * (3.0 * (gamma - 1.0)) / rho_f;
-            (theta, theta / rpow, e)
+    let (p, q) = rational_exponent(gamma).expect("gamma - 1 = p / q");
+    let (power, inverse) = rho_powers(rho, p, q, k);
+    let rpow = to_f64(power);
+    // a wrapped difference means an energy far outside the range: no internal energy
+    let internal = if e == ENERGY_NONE { None } else { e.checked_sub(ke) };
+    let (theta, a_new, e_new) = match internal.filter(|&d| d > 0) {
+        Some(d) => {
+            // theta = 3 (gamma - 1) rho e / rho, A = theta / rho^(gamma - 1)
+            let g3 = i64::from(3 * p) * k.inverse[q as usize];
+            let theta = over_rho(mul(d, g3), qinv);
+            // the temperature up to 2, and the entropy variable that the face sums carry up to
+            // 3; compared before the products that may leave the format, the first on quarters
+            let quarter = mul(d >> 2, g3);
+            let three = power.wrapping_add(power).wrapping_add(power);
+            if theta <= 0 || quarter > rho >> 1 || theta > three {
+                range |= range::THERMAL;
+            }
+            (to_f64(theta), to_f64(mul(theta, inverse)), e)
         }
         None => {
             let theta = a * rpow;
-            let inner = rho_f * theta / (3.0 * (gamma - 1.0));
+            let inner = to_f64(rho) * theta / (3.0 * (gamma - 1.0));
             let e_new = fix(inner)
                 .and_then(|v| v.checked_add(ke))
                 .unwrap_or(ENERGY_NONE);
+            if !(theta > 0.0 && theta <= 2.0 && a <= 3.0) {
+                range |= range::THERMAL;
+            }
             (theta, a, e_new)
         }
     };
-    if !(theta > 0.0 && theta <= 2.0 && a_new <= 3.0) {
-        range |= range::THERMAL;
-    }
     IntMacro {
         drho: m0,
         u,
@@ -409,17 +463,23 @@ pub struct IntCoef {
 pub const NU_MAX: f64 = 3.0 / 16.0;
 
 /// The fp64 coefficients of a cell and their integers (spec 17.4), with the range bit R4 when
-/// one of them is outside its bound or not finite. Operation order: `rates` of the fp64
-/// kernel, then `CS = (theta / omega1) * (1/3)`, `CB = ((theta g_b) / omega2) * (2/9)`.
+/// one of them is outside its bound or not finite. With `omega1 = 1 / (3 nu / theta + 1/2)` and
+/// `omega2 = 1 / ((9/2) zeta / (theta g_b) + 1/2)` the stress coefficients are
+/// `theta / (3 omega1) = nu + theta / 6` and `(2/9) theta g_b / omega2 = zeta + theta g_b / 9`:
+/// a division is left only in each rate.
 pub fn coefficients(par: &CompParams, s: &CellScalars, k: &IntConsts) -> (IntCoef, u8) {
     let nu_eff = s.nu + s.nu_t;
-    let (omega1, omega2, _) = rates(par, s.theta, nu_eff, s.zeta_a);
-    let gb = par.bulk_factor();
-    let cs = s.theta / omega1 * (1.0 / 3.0);
-    let cb = s.theta * gb / omega2 * (2.0 / 9.0);
-    let hw1 = 0.5 * omega1;
-    let hw2 = 0.5 * omega2;
-    let th3 = (s.theta - 1.0) / 3.0;
+    let tg = s.theta * par.bulk_factor();
+    let hw1 = s.theta / (nu_eff * 6.0 + s.theta);
+    let cs = nu_eff + s.theta * (1.0 / 6.0);
+    let (hw2, cb) = match par.base.omega2 {
+        Some(w) => (0.5 * w, tg / w * (2.0 / 9.0)),
+        None => {
+            let zeta = par.base.bulk_ratio * nu_eff + s.zeta_a;
+            (tg / (zeta * 9.0 + tg), zeta + tg * (1.0 / 9.0))
+        }
+    };
+    let th3 = (s.theta - 1.0) * (1.0 / 3.0);
     let mut ok = nu_eff <= NU_MAX
         && cb <= 2.0
         && (cb * s.trace).abs() <= 0.5
@@ -731,6 +791,76 @@ fn closure_and_back(
 /// Weights of the paths of a population that changes `k + 1` coordinates, in sixths: the
 /// share `s! (k - s)! / (k + 1)!` of the orders that cross this face after `s` others.
 const PATH6: [[i64; 3]; 3] = [[6, 0, 0], [3, 3, 0], [2, 1, 2]];
+
+/// Interpolation stencil of one axis (spec 17.7): the nodes `i0 - 1 .. i0 + 2` with cubic
+/// Lagrange weights, the departure clipped to the bracket `[-1, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntStencil {
+    pub i0: i32,
+    pub w: [i64; 4],
+}
+
+/// The stencil of a departure coordinate `d` relative to the cell.
+pub fn stencil(d: i64, k: &IntConsts) -> IntStencil {
+    let (mut i0, mut t) = (d >> BITS, d & (k.one - 1));
+    if i0 < -1 {
+        (i0, t) = (-1, 0);
+    } else if i0 > 0 {
+        (i0, t) = (0, k.one);
+    }
+    let (m1, p1) = (t - k.one, t + k.one);
+    let m2 = m1 - k.one;
+    let (a, b) = (mul(t, m1), mul(p1, m2));
+    let w = [
+        -mul(mul(a, m2), k.sixth),
+        half(mul(b, m1)),
+        -half(mul(b, t)),
+        mul(mul(a, p1), k.sixth),
+    ];
+    IntStencil { i0: i0 as i32, w }
+}
+
+/// The departure point `-u + (u . grad) u / 2` of a cell relative to it; without a gradient
+/// `-u`.
+pub fn departure(u: &[i64; 3], grad: Option<&IntGrad>) -> [i64; 3] {
+    [0, 1, 2].map(|b| match grad {
+        Some(g) => {
+            let turn = add(add(mul(u[0], g.u[0][b]), mul(u[1], g.u[1][b])), mul(u[2], g.u[2][b]));
+            add(-u[b], half(turn))
+        }
+        None => -u[b],
+    })
+}
+
+/// The value of a field at the departure point `d` of a cell (spec 17.7): cubic interpolation
+/// over 4^3 nodes, one axis after the other, of the differences from the cell's own value;
+/// with `clip` limited to the 2^3 nodes around the point. `node` gives the field at an offset
+/// (-2 to 2) from the cell.
+pub fn advect(d: &[i64; 3], clip: bool, k: &IntConsts, node: impl Fn([i32; 3]) -> i64) -> i64 {
+    let [sx, sy, sz] = d.map(|v| stencil(v, k));
+    let own = node([0; 3]);
+    let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+    let mut sum = 0i64;
+    for kz in 0..4 {
+        let mut plane = 0i64;
+        for ky in 0..4 {
+            let mut line = 0i64;
+            for kx in 0..4 {
+                let at = |s: &IntStencil, n: usize| s.i0 - 1 + n as i32;
+                let v = node([at(&sx, kx), at(&sy, ky), at(&sz, kz)]);
+                line = add(line, mul(sx.w[kx], sub(v, own)));
+                if [kx, ky, kz].iter().all(|n| (1..=2).contains(n)) {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            plane = add(plane, mul(sy.w[ky], line));
+        }
+        sum = add(sum, mul(sz.w[kz], plane));
+    }
+    let a = add(own, sum);
+    if clip { a.clamp(lo, hi) } else { a }
+}
 
 /// The fp64 scalars of a face (spec 6.4) that the integer carried sum takes.
 #[derive(Clone, Copy, Debug, PartialEq)]

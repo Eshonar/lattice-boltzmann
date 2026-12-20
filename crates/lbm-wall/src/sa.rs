@@ -1,12 +1,13 @@
 //! Spalart-Allmaras one-equation model of the boundary layer and the shielding function of
-//! DDES (`docs/spec/turbulence.md` 2, 3, 5): the functions of one node, with `+ - * /`, `sqrt`
-//! and the deterministic `exp` and `ln` of [`crate::detmath`] only, every operation in a fixed
-//! order, so that the kernels can give the same bits (spec 9).
+//! DDES (`docs/spec/turbulence.md` 2, 3, 5): the functions of one node, with `+ - * /`, `sqrt`,
+//! [`inverse_sixth_root`] and the deterministic `exp` of [`crate::detmath`] only, every operation
+//! in a fixed order, so that the kernels can give the same bits (spec 9). Divisions are few: one
+//! costs a GPU as much as eight or nine multiplications (`docs/spec/compressible.md` 17.2).
 //!
 //! The model is SA without the `f_t2` term, with the limiter of the modified vorticity of
 //! Allmaras, Johnson and Spalart (2012). All values are in lattice units of the node's level.
 
-use crate::detmath::{det_exp, det_ln};
+use crate::detmath::det_exp;
 
 // The viscous damping `f_v1`, its constant, the eddy viscosity and the floor at zero are
 // lbm-comp's: its level coupling needs them too (spec 9.5).
@@ -33,20 +34,48 @@ pub const C_DES: f64 = 0.65;
 /// `f_w` in the equilibrium of the model's LES mode (low-Reynolds correction `psi`).
 pub const F_W_STAR: f64 = 0.424;
 
+/// `1 / kappa^2`.
+pub const INV_K2: f64 = 1.0 / (KAPPA * KAPPA);
+/// `c_v1^3`.
+pub const C_V1_3: f64 = C_V1 * C_V1 * C_V1;
+/// `(1 + c_w3^6)^(1/6)`.
+pub const ROOT_65: f64 = 2.0051747451504216;
+
+/// `x^(-1/6)` for `x > 0` by Newton's iteration, from the exponent (`lbm/root.h`).
+#[inline(always)]
+pub fn inverse_sixth_root(x: f64) -> f64 {
+    let b = x.to_bits();
+    // 1 / 6 of the bits: 1/8 + 1/32 + 1/128 + ..
+    let six = (b >> 3) + (b >> 5) + (b >> 7) + (b >> 9) + (b >> 11) + (b >> 13);
+    let mut y = f64::from_bits(0x4a97_4000_0000_0000u64.wrapping_sub(six));
+    for _ in 0..5 {
+        let y2 = y * y;
+        y *= (7.0 - x * (y2 * y2 * y2)) * (1.0 / 6.0);
+    }
+    y
+}
+
 /// Destruction constant `c_w1 = c_b1 / kappa^2 + (1 + c_b2) / sigma`.
 pub fn c_w1() -> f64 {
     C_B1 / (KAPPA * KAPPA) + (1.0 + C_B2) / SIGMA
 }
 
-/// `f_v2 = 1 - chi / (1 + chi f_v1)`.
+/// `f_v2 = 1 - chi / (1 + chi f_v1)`, with one division.
 pub fn f_v2(chi: f64) -> f64 {
-    1.0 - chi / (1.0 + chi * f_v1(chi))
+    let c3 = chi * chi * chi;
+    let v = c3 + C_V1_3;
+    1.0 - chi * v / (v + chi * c3)
 }
 
-/// Modified vorticity `S~ = Omega + nu~ f_v2 / (kappa^2 d^2)`, limited as in the 2012 paper
-/// (never negative; at least `0.1 Omega`).
-pub fn s_tilde(omega: f64, nu_tilde: f64, nu: f64, d: f64) -> f64 {
-    let sbar = nu_tilde * f_v2(nu_tilde / nu) / (KAPPA * KAPPA * d * d);
+/// `nu~ / (kappa^2 d^2)`: the argument `s` of [`s_tilde`] and [`f_w`].
+pub fn wall_vorticity(nu_tilde: f64, d: f64) -> f64 {
+    nu_tilde * (INV_K2 * (1.0 / (d * d)))
+}
+
+/// Modified vorticity `S~ = Omega + s f_v2(chi)` with `s` = [`wall_vorticity`] and
+/// `chi = nu~ / nu`, limited as in the 2012 paper (never negative; at least `0.1 Omega`).
+pub fn s_tilde(omega: f64, s: f64, chi: f64) -> f64 {
+    let sbar = s * f_v2(chi);
     if sbar >= -C_2 * omega {
         omega + sbar
     } else {
@@ -55,11 +84,12 @@ pub fn s_tilde(omega: f64, nu_tilde: f64, nu: f64, d: f64) -> f64 {
 }
 
 /// Destruction function `f_w = g [(1 + c_w3^6) / (g^6 + c_w3^6)]^(1/6)` with
-/// `g = r + c_w2 (r^6 - r)`, `r = min(nu~ / (S~ kappa^2 d^2), 10)` (`r = 10` where `S~ = 0`).
-pub fn f_w(nu_tilde: f64, s_tilde: f64, d: f64) -> f64 {
+/// `g = r + c_w2 (r^6 - r)`, `r = min(s / S~, 10)`, `s` = [`wall_vorticity`] (`r = 10` where
+/// `S~ = 0`).
+pub fn f_w(s: f64, s_tilde: f64) -> f64 {
     let mut r = 10.0;
     if s_tilde > 0.0 {
-        let q = nu_tilde / (s_tilde * (KAPPA * KAPPA * d * d));
+        let q = s / s_tilde;
         if q < 10.0 {
             r = q;
         }
@@ -67,8 +97,7 @@ pub fn f_w(nu_tilde: f64, s_tilde: f64, d: f64) -> f64 {
     let r2 = r * r;
     let g = r + C_W2 * (r2 * r2 * r2 - r);
     let g2 = g * g;
-    let h = (1.0 + C_W3_6) / (g2 * g2 * g2 + C_W3_6);
-    g * det_exp(det_ln(h) / 6.0)
+    g * (ROOT_65 * inverse_sixth_root(g2 * g2 * g2 + C_W3_6))
 }
 
 /// Shielding function of DDES, `f_d = 1 - tanh((8 r_d)^3)` with
@@ -122,7 +151,7 @@ pub fn flow_alignment(u: [f64; 3], n: [f64; 3]) -> f64 {
     if uu <= 0.0 || nn <= 0.0 {
         return 1.0;
     }
-    let cos = (1.0 - un * un / (uu * nn)).max(0.0).sqrt();
+    let cos = floor0(1.0 - un * un / (uu * nn)).sqrt();
     if cos >= COS_ALIGNED {
         1.0
     } else if cos <= COS_DETACHED {
@@ -142,9 +171,25 @@ pub fn psi(chi: f64) -> f64 {
 }
 
 /// Length of the model in DDES, `d~ = d - f_d max(0, d - C_DES psi delta)`; `delta` is the
-/// cell edge.
+/// cell edge. Computed as `f_d l + (1 - f_d) d` with `l = C_DES psi delta < d`: the
+/// difference of two large numbers would leave no length at all in a cell without a wall
+/// (`d = 1e30`).
 pub fn ddes_length(d: f64, f_d: f64, chi: f64, delta: f64) -> f64 {
-    d - f_d * floor0(d - C_DES * psi(chi) * delta)
+    let l = C_DES * psi(chi) * delta;
+    if d > l { f_d * l + (1.0 - f_d) * d } else { d }
+}
+
+/// Offsets along an axis of the two cells whose wall distances give the direction to the
+/// wall in a cell at the place `i` (0 to 3) of its patch of 4 cells, and the factor that
+/// brings their difference to two cells: the cells on both sides, at the edge of the patch
+/// the cell itself in place of the one beyond it. A cell of the kernels then reads the
+/// distances of its own patch alone (spec 9.3).
+pub fn patch_difference(i: i64) -> (i64, i64, f64) {
+    match i {
+        0 => (0, 1, 2.0),
+        3 => (-1, 0, 2.0),
+        _ => (-1, 1, 1.0),
+    }
 }
 
 /// Largest coefficient (before the division by [`SIGMA`]) a face between neighbours takes: the
@@ -169,7 +214,7 @@ pub fn diffusion(nu: f64, x: f64, nb: &[f64; 6], far: Option<&[f64; 6]>) -> f64 
             sum += (c - FACE_MAX) * 0.25 * (v - x);
         }
     }
-    sum / SIGMA
+    sum * (1.0 / SIGMA)
 }
 
 /// One step of a node (spec 5.3): `x` is `nu~` at the node before the step, `advected` its
@@ -184,9 +229,11 @@ pub fn step(
     omega: f64,
     d: f64,
 ) -> f64 {
-    let st = s_tilde(omega, x, nu, d);
+    let y2 = 1.0 / (d * d);
+    let s = x * (INV_K2 * y2);
+    let st = s_tilde(omega, s, x / nu);
     let production = C_B1 * st * x;
-    let rate = c_w1() * f_w(x, st, d) * x / (d * d);
+    let rate = c_w1() * f_w(s, st) * x * y2;
     floor0((advected + diffusion(nu, x, nb, far) + production) / (1.0 + rate))
 }
 
@@ -286,13 +333,33 @@ mod tests {
     }
 
     #[test]
+    fn the_distances_of_a_patch_give_the_direction_to_the_wall() {
+        // a plane wall: twice its normal at every place of the patch
+        let n = [2.0 / 7.0, -3.0 / 7.0, 6.0 / 7.0];
+        let d = |c: [i64; 3]| 40.0 + c[0] as f64 * n[0] + c[1] as f64 * n[1] + c[2] as f64 * n[2];
+        for k in 0..64i64 {
+            let c = [k % 4, (k / 4) % 4, k / 16];
+            for a in 0..3 {
+                let (lo, hi, w) = patch_difference(c[a]);
+                let at = |o: i64| {
+                    let mut p = c;
+                    p[a] += o;
+                    assert!((0..4).contains(&p[a]), "a cell of another patch");
+                    d(p)
+                };
+                assert!((w * (at(hi) - at(lo)) - 2.0 * n[a]).abs() < 1e-13);
+            }
+        }
+    }
+
+    #[test]
     fn functions_at_their_limits() {
         // r = 1: g = 1, f_w = 1
         let (nt, d) = (0.01, 2.0);
-        let st = nt / (KAPPA * KAPPA * d * d);
-        assert!((f_w(nt, st, d) - 1.0).abs() < 1e-14);
+        let s = wall_vorticity(nt, d);
+        assert!((f_w(s, s) - 1.0).abs() < 1e-14);
         // r = 10 where S~ = 0, and the largest f_w
-        let top = f_w(nt, 0.0, d);
+        let top = f_w(s, 0.0);
         assert!(
             (top - (1.0f64 + 64.0).powf(1.0 / 6.0)).abs() < 1e-5,
             "{top}"
@@ -312,6 +379,12 @@ mod tests {
         assert_eq!(psi(0.0), 10.0);
         assert_eq!(ddes_length(5.0, 0.0, 100.0, 1.0), 5.0);
         assert!((ddes_length(5.0, 1.0, 1e6, 1.0) - C_DES).abs() < 1e-6);
+        assert_eq!(ddes_length(0.5, 1.0, 1e6, 1.0), 0.5);
+        // the published form where it has digits, and a length in a cell without a wall
+        let (d, f, chi) = (7.3, 0.37, 40.0);
+        let published = d - f * (d - C_DES * psi(chi));
+        assert!((ddes_length(d, f, chi, 1.0) - published).abs() < 1e-14);
+        assert_eq!(ddes_length(1e30, 1.0, chi, 1.0), C_DES * psi(chi));
     }
 
     #[test]
@@ -324,10 +397,11 @@ mod tests {
         let v = |yy: f64| KAPPA * ut * yy;
         let x = v(y);
         let omega = ut / (KAPPA * y);
-        let st = s_tilde(omega, x, nu, y);
+        let s = wall_vorticity(x, y);
+        let st = s_tilde(omega, s, x / nu);
         assert!((st / omega - 1.0).abs() < 1e-6);
         let production = C_B1 * st * x;
-        let destruction = c_w1() * f_w(x, st, y) * (x / y) * (x / y);
+        let destruction = c_w1() * f_w(s, st) * (x / y) * (x / y);
         // the field varies along one axis only
         let nb = [v(y - 1.0), v(y + 1.0), x, x, x, x];
         let diff = diffusion(nu, x, &nb, None);
@@ -373,8 +447,8 @@ mod tests {
         let (nu, s, dt) = (1e-9, 0.02, C_DES);
         let x = C_B1 / (c_w1() * F_W_STAR) * s * dt * dt;
         assert!((x / s - 0.0417).abs() < 2e-4, "{}", x / s);
-        let st = s_tilde(s, x, nu, dt);
-        let fw = f_w(x, st, dt);
+        let near = wall_vorticity(x, dt);
+        let fw = f_w(near, s_tilde(s, near, x / nu));
         assert!((fw - F_W_STAR).abs() < 5e-3, "{fw}");
     }
 

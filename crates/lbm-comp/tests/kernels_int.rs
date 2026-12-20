@@ -184,6 +184,22 @@ fn single_cells_are_bit_identical_to_lbm_comp_int() {
         none += usize::from(c.is_none());
     }
     println!("carried sum: 2000 faces bit-identical ({none} not representable)");
+
+    // a field at the departure point, with departures beyond the bracket too
+    for i in 0..3000 {
+        let speed = if i % 5 == 0 { 1.4 } else { 0.6 };
+        let u = [0, 1, 2].map(|_| grid(speed * rng.next()));
+        let mut g = IntGrad::default();
+        g.u.iter_mut().flatten().for_each(|v| *v = grid(0.05 * rng.next()));
+        let flat: [i64; 9] = std::array::from_fn(|n| g.u[n / 3][n % 3]);
+        let nodes: [i64; 125] = std::array::from_fn(|_| grid(0.7 + 0.4 * rng.next()));
+        let (second, clip) = (i % 3 != 0, i % 2 == 0);
+        let d = int::departure(&u, second.then_some(&g));
+        let r = int::advect(&d, clip, &k, |o| nodes[((o[0] + 2) + 5 * (o[1] + 2) + 25 * (o[2] + 2)) as usize]);
+        let c = comp::int::advect(&u, second.then_some(&flat), &nodes, clip).expect("advect");
+        assert_eq!(c, r, "advection, case {i}");
+    }
+    println!("advection: 3000 departure points bit-identical");
 }
 
 /// One periodic-box case of the integer path.

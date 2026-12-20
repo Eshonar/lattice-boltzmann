@@ -123,8 +123,9 @@ impl SaRef {
                     }
                     _ => tau(y[j]) / (nu + sa::eddy_viscosity(nt[j], nu)),
                 };
-                let st = sa::s_tilde(omega, nt[j], nu, y[j]);
-                let fw = sa::f_w(nt[j], st, y[j]);
+                let s = sa::wall_vorticity(nt[j], y[j]);
+                let st = sa::s_tilde(omega, s, nt[j] / nu);
+                let fw = sa::f_w(s, st);
                 let k = sa::c_w1() * fw / (y[j] * y[j]);
                 a[j] = -cm;
                 c[j] = -cp;

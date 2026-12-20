@@ -35,7 +35,9 @@
 
 #include "comp_int.h"
 #include "step_comp.h"
+#include "wall_column.h"
 #include "wall_step.h"
+#include "lbm_wall.h"
 
 namespace lbm {
 namespace wall_comp {
@@ -124,6 +126,7 @@ struct CBuffers {
     double* mix;        // [slots][MIX]
     int64_t* mix_e;     // [slots][2] energy pairs (em, ew), FLUX_NONE when not representable
     int64_t* lk_flux;   // [L] energy flux of the links, FLUX_NONE when not representable
+    const double* given; // [n][4] wall stress given to the node (tau, direction), tau < 0: none
 };
 
 struct CParams {
@@ -279,7 +282,7 @@ LBM_HD LBM_INLINE double theta_eq(double rho, const double (*phi)[3], int q) {
 // M, A and V E of table node i (CompWallSim::macro_pass, spec 8.3): the temperature from
 // E / V where it leaves a positive internal energy (A rewritten), else from A (E rewritten).
 template <class S>
-LBM_HD LBM_INLINE void kc1_macro(const wall::Table& t, const CTable& ct, const CBuffers& b,
+LBM_HD LBM_PART void kc1_macro(const wall::Table& t, const CTable& ct, const CBuffers& b,
                                  const lbm_comp_params& prm, const S& st, int64_t i) {
     const int64_t ref = t.node_slot[i];
     const int64_t fr = wall::f_ref(t, b.w, i);
@@ -337,7 +340,7 @@ LBM_HD LBM_INLINE void kc1_macro(const wall::Table& t, const CTable& ct, const C
 // Ring cell r: the macroscopic pass of step_comp.h (the integer one of comp_int.h on the
 // integer path) with the synchronised A and E.
 template <int L, class S>
-LBM_HD LBM_INLINE void kc1_ring(const CTable& ct, const CBuffers& b, const lbm_comp_params& prm,
+LBM_HD LBM_PART void kc1_ring(const CTable& ct, const CBuffers& b, const lbm_comp_params& prm,
                                 const S& st, int64_t r) {
     const CellRef c = cell_of(ct.ring_slot[r]);
     if (int_path(prm)) {
@@ -356,7 +359,7 @@ LBM_HD LBM_INLINE void kc1_ring(const CTable& ct, const CBuffers& b, const lbm_c
 // (WallSim::sa_boundary_with, turbulence.md 4.1): kappa u_tau sqrt(rho_w / rho) d, or the
 // curve through the value of the node's sampling node; into nu~ and its copy in M. No other
 // node of the stage reads that copy (a sampling node solves the model).
-LBM_HD LBM_INLINE void kc2_wall_function(const wall::Table& t, const CTable& ct,
+LBM_HD LBM_PART void kc2_wall_function(const wall::Table& t, const CTable& ct,
                                          const CBuffers& b, const CParams& cp, int64_t i) {
     double* td = b.w.t_dir + 3 * i;
     if (!(t.kind[i] & wall::KIND_WALL_LAW)) {
@@ -402,7 +405,18 @@ LBM_HD LBM_INLINE void kc2_wall_function(const wall::Table& t, const CTable& ct,
     const double beta = sqrt(k / (2.0 * theta_w));
     const double bu = beta * speed;
     const double u_s = bu > 0.0 ? wall::det_asin(bu) / beta : speed;
-    const double ut = wall::u_tau(cp.law, u_s, t.sample_y[i], nu_w);
+    // the stress of the wall columns where the node has one (docs/spec/wall_column.md), else
+    // that of the law
+    const double* given = b.given + 4 * i;
+    double ut;
+    if (given[0] >= 0.0) {
+        ut = sqrt(given[0] / rho_w);
+        td[0] = given[1];
+        td[1] = given[2];
+        td[2] = given[3];
+    } else {
+        ut = wall::u_tau(cp.law, u_s, t.sample_y[i], nu_w);
+    }
     b.w.u_tau[i] = ut;
     b.theta_w[i] = theta_w;
     b.rho_w[i] = rho_w;
@@ -423,6 +437,117 @@ LBM_HD LBM_INLINE void kc2_wall_function(const wall::Table& t, const CTable& ct,
         cm_store(b, ref, comp::MC_NT, stored);
     }
 }
+
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+// What the columns (lbm/wall_column.h) read and write of the level after stage MACRO. A cell they
+// know is `ref` >= 0, a patch slot of the level (patch * 64 + cell), ref < 0 table node -1 - ref,
+// or CELL_AWAY, one the level does not hold.
+
+constexpr int CELL_VALUES = LBM_WALL_COMP_CELL_VALUES;
+constexpr int CELL_BACK = LBM_WALL_COMP_CELL_BACK;
+constexpr int64_t CELL_AWAY = LBM_WALL_COMP_CELL_AWAY;
+
+// Where M of the cell is.
+LBM_HD LBM_INLINE int64_t cell_ref(const wall::Table& t, int64_t ref) {
+    return ref < 0 ? t.node_slot[-1 - ref] : ref;
+}
+
+// What the columns read of a cell: drho, u, theta and nu~ (lattice units of the level).
+LBM_HD LBM_INLINE void cell_values(const wall::Table& t, const CBuffers& b,
+                                   const lbm_comp_params& prm, int64_t ref, double* out) {
+    if (ref == CELL_AWAY) return;
+    const int64_t at = cell_ref(t, ref);
+    out[0] = cm_load(b, at, comp::MC_DRHO);
+    for (int a = 0; a < 3; ++a) out[1 + a] = cm_load(b, at, 1 + a);
+    out[4] = cm_load(b, at, comp::MC_THETA);
+    out[5] = sa_load(b, prm, at);
+}
+
+// The wall stress of the columns (size, direction) into table node i.
+LBM_HD LBM_INLINE void put_stress(double* given, uint32_t i, const double* stress) {
+    for (int a = 0; a < 4; ++a) given[4 * (size_t)i + a] = stress[a];
+}
+
+// Adds d to the 27 slots `at` of the populations f of one cell; the values d have no sum.
+LBM_HD LBM_INLINE void add_f(const StorageFp64& st, void* const* f, const size_t* at,
+                             const double* d, const lbm_comp_params& prm, uint32_t& flags) {
+    (void)prm;
+    (void)flags;
+    for (int q = 0; q < Q; ++q) st.store(f[0], at[q], st.load(f[0], at[q]) + d[q]);
+}
+
+// The integers: each value rounded, the population at rest takes what the others are given, so
+// that the cell keeps its mass to the last unit; R5 as put_f.
+LBM_HD LBM_INLINE void add_f(const StorageFx64& st, void* const* f, const size_t* at,
+                             const double* d, const lbm_comp_params& prm, uint32_t& flags) {
+    constexpr int REST = (Q - 1) / 2;
+    int64_t* x = static_cast<int64_t*>(f[0]);
+    int64_t sum = 0;
+    for (int q = 0; q < Q; ++q) {
+        if (q == REST) continue;
+        int64_t v = 0;
+        if (fabs(d[q]) < 1.0) {
+            v = round_to_i64(d[q] * st.scale);
+        } else {
+            flags |= comp::ci::R5;
+        }
+        sum = comp::wrap_add(sum, v);
+        x[at[q]] = comp::wrap_add(x[at[q]], v);
+    }
+    x[at[REST]] = comp::wrap_sub(x[at[REST]], sum);
+    if (!int_path(prm)) return;
+    for (int q = 0; q < Q; ++q) {
+        if (ik::outside(x[at[q]], comp::ci::BITS - ik::r5_exp(q))) flags |= comp::ci::R5;
+    }
+}
+
+// What the columns give a cell: `back` = change of the velocity (3) and the new nu~ (lattice units of
+// the level). The density and the energy E stay; the temperature follows from E with the new
+// velocity, the entropy variable from it, and with `with_f` the populations take the difference
+// of the equilibria (CompWallSim::step_columns). Without it: a copy of another device's cell, of
+// which the device reads M alone.
+template <int L, class S>
+LBM_HD LBM_PART void put_cell(const wall::Table& t, const CBuffers& b, const lbm_comp_params& prm,
+                              const S& st, int64_t ref, bool with_f, const double* back) {
+    if (ref == CELL_AWAY) return;
+    double d[CELL_BACK];
+    for (int k = 0; k < CELL_BACK; ++k) d[k] = back[k];
+    const int64_t at = cell_ref(t, ref);
+    const comp::Mac m = cmac(b, at);
+    const double rho = 1.0 + m.drho;
+    double u[3];
+    for (int a = 0; a < 3; ++a) u[a] = m.u[a] + d[a];
+    const double theta = m.theta - 1.5 * (prm.gamma - 1.0) * (dot3(u, u) - dot3(m.u, m.u));
+    const double a = theta / m.rpow;
+    const double nt = d[3] / prm.sa_scale;
+    for (int k = 0; k < 3; ++k) cm_store(b, at, 1 + k, u[k]);
+    cm_store(b, at, comp::MC_THETA, theta);
+    cm_store(b, at, comp::MC_A, a);
+    cm_store(b, at, comp::MC_NT, nt);
+    *a_ptr(b, at) = a;
+    *nt_ptr(b, at) = nt;
+    if (!with_f) return;
+    double p0[3][3], p1[3][3], df[Q];
+    for (int k = 0; k < 3; ++k) {
+        theta_phi(m.u[k], m.theta / 3.0, p0[k]);
+        theta_phi(u[k], theta / 3.0, p1[k]);
+    }
+    for (int q = 0; q < Q; ++q) df[q] = theta_eq(rho, p1, q) - theta_eq(rho, p0, q);
+    size_t where[Q];
+    void* f = const_cast<void*>(b.v.f_src);
+    if (ref < 0) {
+        const int64_t fr = wall::f_ref(t, b.w, -1 - ref);
+        if (fr < 0) f = const_cast<void*>(b.w.s_src);
+        for (int q = 0; q < Q; ++q) where[q] = fr < 0 ? wall::s_index(fr, q) : wall::f_index(fr, q);
+    } else {
+        const CellRef self = cell_of(ref);
+        for (int q = 0; q < Q; ++q) where[q] = comp::pre_at<L>(b.v, self, q);
+    }
+    uint32_t flags = 0;
+    add_f(st, &f, where, df, prm, flags);
+    comp::ci::record(b.v.range, flags);
+}
+// ==================== wall columns: end
 
 // ------------------------------------------------------------------ C3 collision
 
@@ -449,7 +574,7 @@ LBM_HD LBM_INLINE wall::Nb cneighbour(const wall::Table& t, const CBuffers& b, i
 }
 
 // Velocity and density gradient of table node i (wall::gradient_node on the compressible M).
-LBM_HD LBM_INLINE void cgradient_node(const wall::Table& t, const CBuffers& b, int64_t i,
+LBM_HD LBM_PART void cgradient_node(const wall::Table& t, const CBuffers& b, int64_t i,
                                       double* G, double* grho) {
     const int64_t ref = t.node_slot[i];
     const double drho = cm_load(b, ref, 0);
@@ -496,7 +621,7 @@ LBM_HD LBM_INLINE double cdefect_flux(const CBuffers& b, int64_t ref, int axis,
 
 // Defect source of table node i (CompWallSim::defect_source): an axis with a solid
 // neighbour on either side gets none.
-LBM_HD LBM_INLINE void cdefect_source(const wall::Table& t, const CBuffers& b, int64_t i,
+LBM_HD LBM_PART void cdefect_source(const wall::Table& t, const CBuffers& b, int64_t i,
                                       const comp::Mac& m, const lbm_comp_params& prm, double* s) {
     s[0] = 0.0;
     s[1] = 0.0;
@@ -542,7 +667,7 @@ LBM_HD LBM_INLINE void cdefect_source(const wall::Table& t, const CBuffers& b, i
 // viscosity of 8.6 instead of WALE. The post-collision values go to `post`, and into F at
 // t + 1 of a regular cell where the node sends to one (out_slot; AA: the place of the parity).
 template <class S>
-LBM_HD LBM_INLINE void kc3_collide(const wall::Table& t, const CTable& ct, const CBuffers& b,
+LBM_HD LBM_PART void kc3_collide(const wall::Table& t, const CTable& ct, const CBuffers& b,
                                    const CParams& cp, const S& st, int64_t i) {
     const lbm_comp_params& prm = cp.prm;
     const int64_t ref = t.node_slot[i];
@@ -559,6 +684,8 @@ LBM_HD LBM_INLINE void kc3_collide(const wall::Table& t, const CTable& ct, const
         sigma = fmin(sigma, comp::schedule_at(prm, speed / comp::sound_speed(theta, prm.gamma)));
     }
     if (psi > 0.0) sigma -= (sigma - prm.sigma_shock) * psi;
+    // under the wall columns no stress memory, as comp::cell_inputs
+    if (prm.sigma_dist > 0.0 && ct.sa_dist[i] < prm.sigma_dist) sigma = 0.0;
     const double nu = comp::kinematic_viscosity(prm, rho, theta);
     lbm_comp_extras ex;
     ex.theta = theta;
@@ -599,7 +726,8 @@ LBM_HD LBM_INLINE void kc3_collide(const wall::Table& t, const CTable& ct, const
         // slope of its wall law for the vorticity and its wall curve in the cells that are
         // not full. A device's own nodes only: the nu~ of the nodes it collides for another
         // device (T3) comes from their owner with the wall exchange (wall_kernel.md 8.11),
-        // and their stencils may leave the cells the device holds
+        // and their stencils may leave the cells the device holds. A wall node keeps the wall
+        // distance with DDES too (spec 3.2)
         const uint8_t cls = ct.sa_class[i];
         const double x0 = sa_load(b, prm, ref);
         const double d = ct.sa_dist[i];
@@ -679,13 +807,13 @@ LBM_HD LBM_INLINE void kc3_collide(const wall::Table& t, const CTable& ct, const
 // The step of nu~ of ring cell r from its value x0 of the step (WallSim::sa_node_with of a
 // node without a wall function): cubic as an ordinary cell, quadratic, or upwind over its six
 // neighbours, which are all nodes. fp64 on both paths.
-LBM_HD LBM_INLINE void sa_ring_step(const CTable& ct, const CBuffers& b,
+LBM_HD LBM_PART void sa_ring_step(const CTable& ct, const CBuffers& b,
                                     const lbm_comp_params& prm, CellRef self, int64_t r,
                                     const comp::Mac& m, const double* G, double nu, double x0) {
     const uint8_t cls = ct.sa_ring[r];
     double x1;
     if (cls == SA_CUBIC) {
-        x1 = comp::sa_step_cubic(b.v, prm, self, m, G, nu);
+        x1 = comp::sa_step_cubic(b.v, prm, self, m, G, nu, x0);
     } else {
         double advected, nb[6];
         if (cls == SA_QUADRATIC) {
@@ -705,7 +833,8 @@ LBM_HD LBM_INLINE void sa_ring_step(const CTable& ct, const CBuffers& b,
             }
             advected = comp::sa_advect_upwind(nb, m.u, x0);
         }
-        x1 = sa::step(nu, x0, advected, nb, sa::vorticity(G), comp::sa_distance(b.v, self));
+        x1 = sa::step(nu, x0, advected, nb, sa::vorticity(G),
+                      comp::sa_length(b.v, prm, self, m.u, G, nu, x0));
     }
     comp::sa_store(b.v, prm, self, x1);
 }
@@ -714,7 +843,7 @@ LBM_HD LBM_INLINE void sa_ring_step(const CTable& ct, const CBuffers& b,
 // and the eddy viscosity the links of the cell use. On the integer path the collision and
 // push of comp_int.h's collide_cell, again without the entropy step.
 template <int L, class S>
-LBM_HD LBM_INLINE void kc3_ring(const CTable& ct, const CBuffers& b, const lbm_comp_params& prm,
+LBM_HD LBM_PART void kc3_ring(const CTable& ct, const CBuffers& b, const lbm_comp_params& prm,
                                 const S& st, int64_t r) {
     const CellRef self = cell_of(ct.ring_slot[r]);
     const comp::Mac m = comp::load_mac(b.v, self);
@@ -802,7 +931,7 @@ LBM_HD LBM_INLINE void cgibbs(const comp::Mac& m, const lbm_comp_params& prm, do
 // T_s; then the mixing slots of the surfel (its overlaps summed per node in entry order), the
 // entropy A_in that closes the surfel's energy, and the energy pairs (em, ew) of every slot
 // node other than the surfel's own (fixed point; zero for the own node).
-LBM_HD LBM_INLINE void kc4_surfel(const wall::Table& t, const CTable& ct, const CBuffers& b,
+LBM_HD LBM_PART void kc4_surfel(const wall::Table& t, const CTable& ct, const CBuffers& b,
                                   const lbm_comp_params& prm, int64_t s) {
     double* r = b.w.sf_refl + (size_t)Q * s;
     double* phi = b.w.sf_phi + 3 * s;
@@ -993,7 +1122,7 @@ LBM_HD LBM_INLINE void kc4_surfel(const wall::Table& t, const CTable& ct, const 
 // reflect_pass): wall elements: the overlap-weighted mean of the surfels' values, the theta
 // bounce-back where no surfel reaches; bounce-back with the theta weights (5.1, D3), at a cut
 // node with the mass-neutral lambda. Every other reflected value is zero.
-LBM_HD LBM_INLINE void kc4_reflect(const wall::Table& t, const CBuffers& b, int64_t i) {
+LBM_HD LBM_PART void kc4_reflect(const wall::Table& t, const CBuffers& b, int64_t i) {
     const uint8_t kind = t.kind[i];
     double* refl = b.w.refl + (size_t)Q * i;
     double* ex = b.w.exch + 3 * i;
@@ -1071,7 +1200,7 @@ LBM_HD LBM_INLINE void kc4_reflect(const wall::Table& t, const CBuffers& b, int6
 // the integer (it was checked when the cell wrote it), on fp64 slots the same bits as a load and
 // store. The other values are stored with put_f (the R5 check of the integer path, 8.10).
 template <class S>
-LBM_HD LBM_INLINE void kc5_gather(const wall::Table& t, const CBuffers& b,
+LBM_HD LBM_PART void kc5_gather(const wall::Table& t, const CBuffers& b,
                                   const lbm_comp_params& prm, const S& st, int64_t i) {
     double dst[Q];
     wall::k6_values(t, b.w, st, i, dst);
@@ -1103,7 +1232,7 @@ LBM_HD LBM_INLINE void kc5_gather(const wall::Table& t, const CBuffers& b,
 // pressure work -3 w~_q(T_f) c_q,axis (c_q . (pu)_f), conduction and anti-diffusion scaled
 // by `keep`.
 template <int L, class S>
-LBM_HD LBM_INLINE bool face_flux_mixed(const comp::View& v, const S& st,
+LBM_HD LBM_PART bool face_flux_mixed(const comp::View& v, const S& st,
                                        const lbm_comp_params& prm, CellRef l, int axis,
                                        double keep, const uint8_t* excl, int64_t& out) {
     const comp::FaceTerms ft = comp::face_terms(v, prm, l, axis);
@@ -1160,7 +1289,7 @@ LBM_HD LBM_INLINE bool face_flux_mixed(const comp::View& v, const S& st,
 // Ring cell r: the fluxes through its +x, +y, +z faces (none: zero; plain: step_comp.h's
 // face_flux, comp_int.h's on the integer path; mixed: face_flux_mixed).
 template <int L, class S>
-LBM_HD LBM_INLINE void kc6_ring(const CTable& ct, const CBuffers& b, const lbm_comp_params& prm,
+LBM_HD LBM_PART void kc6_ring(const CTable& ct, const CBuffers& b, const lbm_comp_params& prm,
                                 const S& st, int64_t r) {
     const CellRef self = cell_of(ct.ring_slot[r]);
     for (int axis = 0; axis < 3; ++axis) {
@@ -1201,7 +1330,7 @@ LBM_HD LBM_INLINE double mean_a(const CBuffers& b, const int64_t* ref, const dou
 // pressure work -6 o w~_q(T) (c . pu), and the link's share 6 w_q o of the anti-diffusion of A
 // and of conduction, summed in this order.
 template <int L, class S>
-LBM_HD LBM_INLINE void kc6_link(const wall::Table& t, const CTable& ct, const CBuffers& b,
+LBM_HD LBM_PART void kc6_link(const wall::Table& t, const CTable& ct, const CBuffers& b,
                                 const lbm_comp_params& prm, const S& st, int64_t l) {
     const int64_t ia = ct.lk_a[l], ib = ct.lk_b[l];
     const int q = ct.lk_q[l];
@@ -1275,7 +1404,7 @@ LBM_HD LBM_INLINE bool add_items(const CTable& ct, const CBuffers& b, int64_t i,
 
 // V E of table node i (CompWallSim::energy_pass): plus its links and mixing pairs, minus the
 // work u_w . F_b of a moving wall, plus the work of the body force times V.
-LBM_HD LBM_INLINE void kc7_node(const wall::Table& t, const CTable& ct, const CBuffers& b,
+LBM_HD LBM_PART void kc7_node(const wall::Table& t, const CTable& ct, const CBuffers& b,
                                 const lbm_comp_params& prm, int64_t i) {
     const int64_t ref = t.node_slot[i];
     int64_t* ep = e_ptr(b, ref);
@@ -1298,7 +1427,7 @@ LBM_HD LBM_INLINE void kc7_node(const wall::Table& t, const CTable& ct, const CB
 }
 
 // E of ring cell r: step_comp.h's energy_cell (six faces and the body force) plus its links.
-LBM_HD LBM_INLINE void kc7_ring(const wall::Table& t, const CTable& ct, const CBuffers& b,
+LBM_HD LBM_PART void kc7_ring(const wall::Table& t, const CTable& ct, const CBuffers& b,
                                 const lbm_comp_params& prm, int64_t r) {
     const CellRef c = cell_of(ct.ring_slot[r]);
     comp::energy_cell(b.v, prm, c.p, c.c);

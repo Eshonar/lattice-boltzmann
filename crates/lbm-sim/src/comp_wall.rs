@@ -130,7 +130,21 @@ pub struct WallState {
     /// The stored `nu~` of the Spalart-Allmaras model per table node, in the lattice units of
     /// level 0 (`docs/spec/turbulence.md` 9.5); empty without the model.
     pub nt: Vec<f64>,
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    pub columns: ColumnState,
+    // ==================== wall columns: end
 }
+
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+/// The state of the wall columns between steps.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColumnState {
+    /// The rows of every column of the whole walls; empty: the columns start anew.
+    pub rows: Vec<f64>,
+    /// They have had their first step.
+    pub started: bool,
+}
+// ==================== wall columns: end
 
 /// [`WallState`] with the populations as raw slots of the level's storage, as the checkpoint
 /// keeps them (`docs/spec/wall_kernel.md` 8.10).
@@ -517,7 +531,7 @@ impl CompWalls {
         let WallSlots { f: slots, a, e } = self.slots(level, kp)?;
         let mut f = vec![0.0; slots.len()];
         cell::decode(self.storage, &slots, &mut f)?;
-        Ok(WallState { f, a, e, nt: Vec::new() })
+        Ok(WallState { f, a, e, ..WallState::default() })
     }
 
     /// Level slot of every table node (`-1 - k` for node `k` of the secondary buffer).

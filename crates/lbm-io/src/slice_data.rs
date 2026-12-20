@@ -552,6 +552,26 @@ pub struct PlotOptions {
     /// the wall is the surface of the geometry file and not the steps of the cells.
     pub bodies: Vec<[f64; 4]>,
     pub body_color: [u8; 3],
+    /// Draw the edges of the cells, found from the level under each pixel of the data
+    /// ([`SliceData::level`]) and the grid of the run (see [`CellGrid`]).
+    pub grid: Option<CellGrid>,
+}
+
+/// Where the cells of a run lie in the plane of a slice: a cell of level `l` is a square of
+/// `dx0 / 2^l` whose corners are at whole multiples of that size from `origin`, the corner of
+/// the domain along the two image axes.
+///
+/// Each cell is drawn with its left and bottom edge, one pixel wide, in its own colour
+/// darkened to 3/5 where it is at least two drawn pixels across them: a cell
+/// always shows its colour, and a region of cells only two pixels across keeps its hue. The
+/// neighbours supply the other two edges. Two pixels of the data lie in one cell when they
+/// have the same level and the same cell of that level, so the edges are exact where the
+/// pixels are no larger than the finest cells and lie on their grid. Pixels without a fluid
+/// cell get no edges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CellGrid {
+    pub origin: [f64; 2],
+    pub dx0: f64,
 }
 
 impl Default for PlotOptions {
@@ -568,8 +588,77 @@ impl Default for PlotOptions {
             text_scale: None,
             bodies: Vec::new(),
             body_color: COLOR_MASKED,
+            grid: None,
         }
     }
+}
+
+/// Draws the left and the bottom edges of the cells into `draw`, the drawing of the pixels
+/// `i0..i1` by `j0..j1` of `data` at `scale` drawn pixels per pixel, its row 0 at the top
+/// (see [`CellGrid`]).
+fn draw_cell_edges(
+    draw: &mut [u8],
+    draw_w: usize,
+    data: &SliceData,
+    (i0, i1, j0, j1): (usize, usize, usize, usize),
+    scale: usize,
+    grid: CellGrid,
+) -> Result<(), SliceError> {
+    if data.level.len() != data.width * data.height {
+        return Err(SliceError::BadOption("cell edges need the levels of the pixels: the file has none".into()));
+    }
+    if !(grid.dx0.is_finite() && grid.dx0 > 0.0 && grid.origin.iter().all(|v| v.is_finite())) {
+        return Err(SliceError::BadOption(format!("cell grid {grid:?} needs a finite corner and dx0 > 0")));
+    }
+    let px = data.pixel_size;
+    // the drawn pixels on an edge, marked first so that a corner is darkened once
+    let mut edge = vec![false; draw.len() / 3];
+    // the cell of `level` along an axis that holds the point `at` (m) of that axis
+    let cell = |level: u8, at: f64, axis: usize| ((at - grid.origin[axis]) / (grid.dx0 / f64::from(1u32 << level))).floor() as i64;
+    let centre = |n: usize, axis: usize| data.origin[axis] + (n as f64 + 0.5) * px;
+    let level = |i: usize, j: usize| data.level[j * data.width + i];
+    // the level and the cell along `axis` of the neighbour before pixel (i, j) along that
+    // axis; where it has none, the cell of the pixel's level that holds the point one pixel
+    // before its centre: so an edge is drawn there only where a face of that level lies
+    let before = |i: usize, j: usize, axis: usize| -> (u8, i64) {
+        let own = level(i, j);
+        let (n, back) = if axis == 0 { (i, i.checked_sub(1).map(|b| level(b, j))) } else { (j, j.checked_sub(1).map(|b| level(i, b))) };
+        match back {
+            Some(l) if l != NO_LEVEL => (l, cell(l, centre(n - 1, axis), axis)),
+            _ => (own, cell(own, centre(n, axis) - px, axis)),
+        }
+    };
+    for (row, j) in (j0..j1).rev().enumerate() {
+        for (k, i) in (i0..i1).enumerate() {
+            let l = level(i, j);
+            if l == NO_LEVEL || l >= 31 {
+                continue;
+            }
+            // the edges are drawn only where the cell is at least two drawn pixels across
+            if grid.dx0 / f64::from(1u32 << l) / px * (scale as f64) < 2.0 - 1e-9 {
+                continue;
+            }
+            if before(i, j, 0) != (l, cell(l, centre(i, 0), 0)) {
+                for y in row * scale..(row + 1) * scale {
+                    edge[y * draw_w + k * scale] = true;
+                }
+            }
+            if before(i, j, 1) != (l, cell(l, centre(j, 1), 1)) {
+                let y = (row + 1) * scale - 1;
+                edge[y * draw_w + k * scale..y * draw_w + (k + 1) * scale].fill(true);
+            }
+        }
+    }
+    for (pixel, _) in draw.as_chunks_mut::<3>().0.iter_mut().zip(&edge).filter(|(_, e)| **e) {
+        let dark = edge_color([pixel[0], pixel[1], pixel[2]]);
+        pixel.copy_from_slice(&dark);
+    }
+    Ok(())
+}
+
+/// The colour of the edge of a cell of colour `c` ([`CellGrid`]).
+fn edge_color(c: [u8; 3]) -> [u8; 3] {
+    c.map(|v| ((u16::from(v) * 3 + 2) / 5) as u8)
 }
 
 /// The segments in which `plane` cuts `triangles`, as `[u0, v0, u1, v1]` in the image axes of
@@ -763,6 +852,9 @@ pub fn render_values(data: &SliceData, values: &[f32], options: &PlotOptions) ->
                 }
             }
         }
+    }
+    if let Some(grid) = options.grid {
+        draw_cell_edges(&mut draw, draw_w, data, (i0, i1, j0, j1), scale, grid)?;
     }
     let corner = (data.origin[0] + i0 as f64 * px, data.origin[1] + j0 as f64 * px);
     fill_bodies(&mut draw, draw_w, draw_h, corner, px / scale as f64, &options.bodies, options.body_color);
@@ -1052,6 +1144,57 @@ mod tests {
         assert_eq!(image.extent, [12.0, 15.0, 21.0, 23.0]);
         assert_eq!(image.data_range, Some((2.0, 4.0)));
         assert_eq!(image.pixel(1, 1), Colormap::Grey.color(0.3));
+    }
+
+    #[test]
+    fn cell_edges_follow_the_levels_of_the_pixels() {
+        // the left half in cells of level 1 (2 pixels), the right half of level 0 (4 pixels)
+        let (mut data, _) = ramp();
+        for j in 0..4 {
+            for i in 0..4 {
+                data.level[j * 8 + i] = 1;
+            }
+        }
+        data.level[3 * 8 + 6] = NO_LEVEL;
+        let mut values = vec![0.0f32; 32];
+        values[3 * 8 + 6] = f32::NAN;
+        let grid = CellGrid { origin: [10.0, 20.0], dx0: 4.0 };
+        let options = PlotOptions {
+            colormap: Colormap::Viridis,
+            range: ColorRange::Fixed { min: 0.0, max: 1.0 },
+            scale: 2,
+            colorbar: false,
+            grid: Some(grid),
+            ..PlotOptions::default()
+        };
+        let image = render_values(&data, &values, &options).unwrap();
+        let line = edge_color(Colormap::Viridis.color(0.0));
+        assert_ne!(line, Colormap::Viridis.color(0.0));
+        let is_edge = |x: u32, y: u32| image.pixel(x, y) == line;
+        // left edges of the columns 0 and 2 (level 1) and 4 (level 0), over all rows
+        for y in 0..8 {
+            assert!(is_edge(0, y) && is_edge(4, y) && is_edge(8, y), "row {y}");
+            // inside the cells of level 0, above the bottom edge of the data (row 7)
+            assert!(y == 7 || (!is_edge(12, y) && !is_edge(14, y)), "row {y}");
+        }
+        // bottom edges: of the rows 0 and 2 for level 1, of the row 0 only for level 0
+        assert!(is_edge(5, 7) && is_edge(5, 3) && !is_edge(5, 1) && !is_edge(5, 5));
+        assert!(is_edge(10, 7) && !is_edge(10, 3) && !is_edge(10, 1));
+        // a pixel without a fluid cell has no edges
+        assert_eq!(image.pixel(12, 1), COLOR_EMPTY);
+
+        // a cell below two drawn pixels across gets none
+        let one = render_values(&data, &values, &PlotOptions { scale: 1, ..options.clone() }).unwrap();
+        assert!(one.pixel(2, 0) == line && one.pixel(4, 0) == line && one.pixel(5, 0) != line);
+        let coarse = CellGrid { dx0: 2.0, ..grid };
+        let one = render_values(&data, &values, &PlotOptions { scale: 1, grid: Some(coarse), ..options.clone() }).unwrap();
+        assert!(one.pixel(1, 0) != line && one.pixel(4, 0) == line);
+        // a corner is darkened once
+        assert_eq!(image.pixel(8, 7), line);
+
+        // the levels are needed
+        data.level.clear();
+        assert!(matches!(render_values(&data, &values, &options), Err(SliceError::BadOption(_))));
     }
 
     #[test]

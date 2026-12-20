@@ -349,13 +349,70 @@ fn the_macroscopic_pass_takes_the_temperature_from_the_energy() {
         // without an energy: from the entropy variable, and the energy written
         let f = int::macros(&c.df, &IntForce::NONE, ENERGY_NONE, 0.9, &par, &k);
         let t = 0.9 * rho_pow(to_f64(int::density(m0, &k).0), gamma);
-        assert_eq!(f.theta, t);
+        assert!((f.theta - t).abs() < 1e-15);
         assert_ne!(f.e, ENERGY_NONE);
         let back = int::macros(&c.df, &IntForce::NONE, f.e, 0.0, &par, &k);
         assert!((back.theta - t).abs() < 1e-14);
     }
     println!("temperature from the energy against the fp64 state: largest difference {worst:.2e} (tolerance 1e-14)");
     assert!(worst < 1e-14);
+}
+
+#[test]
+fn the_powers_of_the_density_follow_the_fp64_power() {
+    // spec 17.3: rho^(p / q) and its inverse over R1, every gamma - 1 = p / q below 2 / 3 that
+    // the kernels take
+    let k = IntConsts::new();
+    let mut worst = [0.0f64; 2];
+    for q in 2..=8u32 {
+        for p in (1..q).filter(|p| 3 * p < 2 * q) {
+            for i in 0..=20_000 {
+                let drho = int::R1_LOW.wrapping_neg() + ((int::R1_LOW + int::R1_HIGH) / 20_000) * i;
+                let (rho, _) = int::density(drho, &k);
+                let (y, z) = int::rho_powers(rho, p, q, &k);
+                let want = to_f64(rho).powf(f64::from(p) / f64::from(q));
+                worst[0] = worst[0].max((to_f64(y) / want - 1.0).abs());
+                worst[1] = worst[1].max((to_f64(z) * want - 1.0).abs());
+            }
+        }
+    }
+    println!(
+        "rho^(p / q), rho^(-p / q) in the integers against powf: largest relative differences {:.2e}, {:.2e} \
+         (tolerance 1e-15)",
+        worst[0], worst[1]
+    );
+    assert!(worst.iter().all(|&w| w < 1e-15));
+    assert_eq!(int::rho_powers(k.one, 2, 5, &k).0, k.one);
+}
+
+#[test]
+fn the_advection_follows_the_fp64_weights() {
+    // spec 17.7: a product of three cubics, which the interpolation gives exactly, at random
+    // points; without the limit it is the polynomial, with it one of the values around the
+    // point where the polynomial leaves them
+    let k = IntConsts::new();
+    let mut rng = Rng(0x0adc_1234_5678_0009);
+    let mut worst = 0.0f64;
+    for _ in 0..5000 {
+        let c: [[f64; 4]; 3] = [(); 3].map(|_| [0.8, 0.2 * rng.next(), 0.05 * rng.next(), 0.02 * rng.next()]);
+        let value = |x: [f64; 3]| (0..3).map(|a| c[a][0] + x[a] * (c[a][1] + x[a] * (c[a][2] + x[a] * c[a][3]))).product::<f64>();
+        let u = [0, 1, 2].map(|_| 0.75 * rng.next());
+        let d = int::departure(&u.map(|v| fix(v).unwrap()), None);
+        let node = |o: [i32; 3]| fix(value(o.map(f64::from))).unwrap();
+        let got = to_f64(int::advect(&d, false, &k, node));
+        worst = worst.max((got - value(u.map(|v| -v))).abs());
+        let limited = int::advect(&d, true, &k, node);
+        let around: Vec<i64> = (0..8)
+            .map(|n| node([0, 1, 2].map(|a| (-u[a]).floor() as i32 + ((n >> a) & 1))))
+            .collect();
+        assert!(around.iter().any(|v| *v <= limited) && around.iter().any(|v| *v >= limited));
+    }
+    println!("advection of a cubic, integer against its value: largest difference {worst:.2e} (tolerance 1e-15)");
+    assert!(worst < 1e-15);
+    // a field without a gradient stays as it is, and a point beyond the bracket takes the node
+    let far = [fix(-1.5).unwrap(), 0, 0];
+    assert_eq!(int::advect(&far, true, &k, |_| 12_345), 12_345);
+    assert_eq!(int::advect(&far, true, &k, |o| i64::from(o[0]) + 5), 4);
 }
 
 #[test]

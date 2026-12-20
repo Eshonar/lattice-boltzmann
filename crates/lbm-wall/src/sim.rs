@@ -12,6 +12,7 @@
 //! 7. wall model: the density of the mass exchange between wall-model nodes
 //!    (`docs/spec/wall.md` 5.2a), `w_q drho_b` on every direction.
 
+use crate::column::WallColumns;
 use crate::geom::{AxisKind, WallGeometry};
 use crate::wallmodel::Spalding;
 use lbm_core::force::{Force, ForceError, ForceStep};
@@ -107,7 +108,9 @@ pub enum SaOuter {
     BlendWale,
     /// DDES with the shielding of Wagner, Anderson, Wang and Vatsa (2026):
     /// `f_d = 1 - tanh((50 beta r_d)^3)`, `beta` from the angle between the velocity and the
-    /// wall ([`crate::sa::flow_alignment`]; walls at rest).
+    /// wall ([`crate::sa::flow_alignment`]; walls at rest). The nodes at the wall (cut cells
+    /// and those that collect particles from it) keep the wall distance. This is the form of
+    /// the kernels (spec 9.3).
     DdesAligned,
 }
 
@@ -417,6 +420,10 @@ pub struct NodeWall {
 
 /// The stepper.
 pub struct WallSim {
+    /// The wall columns (`docs/spec/wall_column.md`) and the stress and direction they give the
+    /// wall nodes in this step.
+    columns: Option<WallColumns>,
+    column_stress: Vec<Option<(f64, [f64; 3])>>,
     geo: WallGeometry,
     lat: Lattice<f64>,
     params: Params<f64>,
@@ -446,8 +453,9 @@ pub struct WallSim {
     sa_class: Vec<u8>,
     sa_stencil: Vec<[u32; 125]>,
     sa_fd: Vec<f64>,
-    /// Direction of the gradient of the wall distance ([`SaOuter::DdesAligned`] only).
-    sa_normal: Vec<[f64; 3]>,
+    /// Direction of the gradient of the wall distance ([`SaOuter::DdesAligned`] only),
+    /// `None` in the nodes at the wall, which keep the wall distance.
+    sa_normal: Vec<Option<[f64; 3]>>,
     sa_scratch: Vec<(f64, f64)>,
     /// True for the nodes that carry `nu~` with the velocity slope of the wall law.
     sa_band: Vec<bool>,
@@ -599,6 +607,8 @@ impl WallSim {
             basis: vec![([0.0; 3], [0.0; 3]); nn],
             cap_inv: vec![[0.0; 3]; nn],
             steps: 0,
+            columns: None,
+            column_stress: Vec::new(),
             geo,
         };
         sim.prepare();
@@ -1444,16 +1454,21 @@ impl WallSim {
         self.sa_normal = if model.outer == SaOuter::DdesAligned {
             (0..nn)
                 .map(|b| {
-                    if self.wall[b].area > 0.0 {
-                        return self.wall[b].normal;
+                    let node = &geo.nodes[b];
+                    if node.cut || self.collects[b] || geo.nodes_of(node.cell).len() > 1 {
+                        return None;
                     }
-                    let c = geo.nodes[b].centroid;
-                    [0, 1, 2].map(|k| {
-                        let (mut lo, mut hi) = (c, c);
-                        lo[k] -= 0.5;
-                        hi[k] += 0.5;
-                        (model.distance)(hi) - (model.distance)(lo)
-                    })
+                    // the differences the kernels take from the distances they store
+                    let frame = self.cell_frame.cell(node.cell);
+                    let at = |a: usize, o: i64| {
+                        let mut p = node.cell.map(|v| v as f64 + 0.5);
+                        p[a] += o as f64;
+                        f64::from((model.distance)(p) as f32)
+                    };
+                    Some([0, 1, 2].map(|a| {
+                        let (lo, hi, w) = crate::sa::patch_difference(frame[a].rem_euclid(4));
+                        w * (at(a, hi) - at(a, lo))
+                    }))
                 })
                 .collect()
         } else {
@@ -1545,6 +1560,74 @@ impl WallSim {
         &self.nu_tilde
     }
 
+    /// The wall columns of the next steps ([`WallColumns::new`] on this geometry), which take
+    /// the place of the wall function where they stand (`docs/spec/wall_column.md`). They need
+    /// the Spalart-Allmaras model.
+    pub fn set_columns(&mut self, columns: Option<WallColumns>) {
+        assert!(columns.is_none() || self.sa.is_some(), "the wall columns need the Spalart-Allmaras model");
+        self.column_stress = Vec::new();
+        self.columns = columns;
+    }
+
+    pub fn columns(&self) -> Option<&WallColumns> {
+        self.columns.as_ref()
+    }
+
+    /// Whether the stress of node `b` comes from the velocity gradient alone in the collision:
+    /// the columns give it its velocity, and a stress left over from the velocity before would
+    /// carry momentum out of the region under them.
+    pub(crate) fn under_columns(&self, b: usize) -> bool {
+        self.columns.as_ref().is_some_and(|c| self.sa_dist[b] < c.height())
+    }
+
+    /// The step of the columns from the values of the nodes (`value`: density, velocity,
+    /// temperature); their wall stress is kept for the wall nodes, and the nodes under them get
+    /// their `nu~`. The changes of the velocities, for the caller to put into the nodes.
+    pub(crate) fn advance_columns(&mut self, value: impl Fn(usize) -> [f64; 5]) -> Vec<(u32, [f64; 3])> {
+        let Some(mut c) = self.columns.take() else {
+            return Vec::new();
+        };
+        let v: Vec<[f64; crate::column::CELL_VALUES]> = c
+            .cells()
+            .iter()
+            .map(|q| {
+                let m = value(q.node as usize);
+                [m[0], m[1], m[2], m[3], m[4], self.nu_tilde[q.node as usize]]
+            })
+            .collect();
+        let mut du = Vec::new();
+        if c.step(&v) {
+            for (q, d) in c.cells().iter().zip(c.back()) {
+                self.nu_tilde[q.node as usize] = d[3];
+                du.push((q.node, [d[0], d[1], d[2]]));
+            }
+        }
+        self.column_stress = vec![None; self.geo.nodes.len()];
+        for (b, t, d) in c.stress() {
+            self.column_stress[b as usize] = Some((t, d));
+        }
+        self.columns = Some(c);
+        du
+    }
+
+    /// The columns of an incompressible step, after its macroscopic values.
+    fn step_columns(&mut self) {
+        let mac = std::mem::take(&mut self.mac);
+        let du = self.advance_columns(|b| [mac[b][0], mac[b][1], mac[b][2], mac[b][3], 1.0]);
+        self.mac = mac;
+        for (b, d) in du {
+            let b = b as usize;
+            let m = self.mac[b];
+            let (u0, rho) = ([m[1], m[2], m[3]], 1.0 + m[0]);
+            let u1 = [0, 1, 2].map(|k| u0[k] + d[k]);
+            let (e0, e1) = (equilibrium(&self.lat, rho, &u0), equilibrium(&self.lat, rho, &u1));
+            for q in 0..Q {
+                self.f[b][q] += e1[q] - e0[q];
+            }
+            self.mac[b] = [m[0], u1[0], u1[1], u1[2]];
+        }
+    }
+
     /// Sets `nu~` of every node from the position of its centroid (after
     /// [`WallSim::set_spalart_allmaras`]). The nodes of the wall function and the boundary
     /// nodes get their own values at the start of the next step.
@@ -1567,6 +1650,13 @@ impl WallSim {
     /// model.
     pub fn sa_distances(&self) -> &[f64] {
         &self.sa_dist
+    }
+
+    /// The wall distance at the centre of `cell` as the kernels store it for every cell of a
+    /// patch, fluid or not. `None` without the model.
+    pub fn sa_cell_distance(&self, cell: [i64; 3]) -> Option<f32> {
+        let model = self.sa.as_ref()?;
+        Some((model.distance)(cell.map(|v| v as f64 + 0.5)) as f32)
     }
 
     /// Shielding function `f_d` of the last step per node (0 in nodes of the wall function).
@@ -1896,6 +1986,9 @@ impl WallSim {
             let speed = (m[1] * m[1] + m[2] * m[2] + m[3] * m[3]).sqrt();
             par.sigma = par.sigma.min(rule(speed));
         }
+        if self.under_columns(b) {
+            par.sigma = 0.0;
+        }
         let g = self.use_gradient.then_some(&grad);
         let out = collide(&self.lat, &self.f[b], g, &self.cell_force(b, &self.step_force), &par).f;
         (out, nu_t, par.sigma)
@@ -1947,8 +2040,11 @@ impl WallSim {
             }
         }
         let fd = if sa.outer == SaOuter::DdesAligned {
+            let Some(normal) = self.sa_normal[b] else {
+                return (nut, 0.0);
+            };
             let m = &self.mac[b];
-            let beta = crate::sa::flow_alignment([m[1], m[2], m[3]], self.sa_normal[b]);
+            let beta = crate::sa::flow_alignment([m[1], m[2], m[3]], normal);
             let strength = crate::sa::C_SHIELD_ALIGNED * beta;
             crate::sa::shield(nut, nu, gg.sqrt(), self.sa_dist[b], strength)
         } else {
@@ -2883,13 +2979,16 @@ impl WallSim {
                 self.mac[b] = self.ghost_macro(b);
             }
         }
+        self.step_columns();
         // 2. wall model
         if matches!(self.rule, WallRule::WallModel { .. }) {
             let mut ut = vec![(0.0, [0.0; 3]); nn];
             for_each_node(&mut ut, |b, u| *u = self.wall_function(b));
-            for (w, (u, d)) in self.wall.iter_mut().zip(ut) {
-                w.u_tau = u;
-                w.t_dir = d;
+            for (b, (w, (u, d))) in self.wall.iter_mut().zip(ut).enumerate() {
+                (w.u_tau, w.t_dir) = match self.column_stress.get(b) {
+                    Some(Some((tau, dir))) => (tau.sqrt(), *dir),
+                    _ => (u, d),
+                };
             }
         }
         if self.sa.is_some() {

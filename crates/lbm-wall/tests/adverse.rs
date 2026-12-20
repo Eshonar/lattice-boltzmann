@@ -222,8 +222,9 @@ fn reference(
                     let conv = vv[j] / (y[j + 1] - y[j - 1]);
                     let ui = un[j].max(1e-6 * u0);
                     let omega = ((un[j + 1] - un[j - 1]) / (y[j + 1] - y[j - 1])).abs();
-                    let st = sa::s_tilde(omega, lag[j], nu, y[j]);
-                    let fw = sa::f_w(lag[j], st, y[j]);
+                    let s = sa::wall_vorticity(lag[j], y[j]);
+                    let st = sa::s_tilde(omega, s, lag[j] / nu);
+                    let fw = sa::f_w(s, st);
                     // destruction k x^2 about the last sweep: 2 k lag x - k lag^2
                     let k = sa::c_w1() * fw / (y[j] * y[j]);
                     a[j] = -cm - conv;
@@ -269,8 +270,9 @@ fn reference(
                         break;
                     }
                     let dudy = (uu[j + 1] - uu[j - 1]) / (y[j + 1] - y[j - 1]);
-                    let st = sa::s_tilde(dudy.abs(), nt[j], nu, y[j]);
-                    let fw = sa::f_w(nt[j], st, y[j]);
+                    let s = sa::wall_vorticity(nt[j], y[j]);
+                    let st = sa::s_tilde(dudy.abs(), s, nt[j] / nu);
+                    let fw = sa::f_w(s, st);
                     let sc = ut.powi(4) / nu;
                     let prod = sa::C_B1 * st * nt[j] / sc;
                     let dest = sa::c_w1() * fw * (nt[j] / y[j]).powi(2) / sc;

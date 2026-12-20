@@ -35,7 +35,10 @@ use lbm_kernels::{KernelError, Storage, cell};
 use lbm_mesh::PatchKey;
 use lbm_pool::comp_open::{FACES, Face, Layer, OpenTables, PaddedBox};
 use lbm_pool::comp_step::{CompMultiStep, CompStepFields, M_ROWS};
-use lbm_pool::comp_wall::{CompWallExec, CompWalls, LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_E, LBM_WALL_COMP_BUF_F};
+use lbm_pool::comp_wall::{
+    CELL_AWAY, ColumnPart, ColumnRows, CompWallExec, CompWalls, LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_E, LBM_WALL_COMP_BUF_F,
+};
+use lbm_kernels::wall_column::columns_bytes;
 use lbm_kernels::wall_comp::{
     LBM_WALL_COMP_BUF_EXCHANGE, LBM_WALL_COMP_BUF_M, LBM_WALL_COMP_BUF_NT, LBM_WALL_COMP_BUF_NU_W, LBM_WALL_COMP_BUF_T_DIR, LBM_WALL_COMP_BUF_TAU_W,
     LBM_WALL_COMP_BUF_THETA_W, LBM_WALL_COMP_BUF_U_TAU,
@@ -43,11 +46,14 @@ use lbm_kernels::wall_comp::{
 use lbm_pool::tree::{self, DecideOptions, Forest, List, Pool as PoolKind, TreeBox, TreeExec};
 use lbm_pool::comp_move::SA_DIST_FAR;
 use lbm_pool::{CpuTree, Split};
-use lbm_wall::{AxisKind, CellFrame, CompWallSim, Face as BoxFace, SaOuter, SaWallNodes, SpalartAllmaras, WallGeometry, WallRule, WallSim, WholeTable};
+use lbm_wall::{
+    AxisKind, CellFrame, ColumnFluid, ColumnMesh, ColumnOptions, CompWallSim, Face as BoxFace, Held, SaOuter, SaWallNodes, SpalartAllmaras,
+    WallGeometry, WallRule, WallSim, WholeTable,
+};
 use rayon::prelude::*;
 
 use super::kernel_params;
-use crate::comp_wall::{MARGIN, NodeValues, WallState, ffi_comp_table, node_macros_at};
+use crate::comp_wall::{ColumnState, MARGIN, NodeValues, WallState, ffi_comp_table, node_macros_at};
 use crate::error::SimError;
 use crate::time_velocity::TimeVelocity;
 use crate::wall::{FINE_CELLS, ffi_table, load_bodies, surface_rule};
@@ -140,6 +146,167 @@ fn body_distance(surface: &Surface, images: &[[f64; 3]], p: [f64; 3]) -> f64 {
 }
 // ==================== turbulence: end
 
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+/// The cells of ℓ_w up to this height over the walls get their velocity from the wall columns.
+pub const COLUMN_HEIGHT: f64 = 8.0;
+/// The first row of the columns lies at this distance from the wall in wall units, for a
+/// friction velocity of this part of the stream's speed.
+const COLUMN_FIRST: f64 = 0.2;
+const COLUMN_FRICTION: f64 = 0.04;
+/// Growth of their rows.
+const COLUMN_GROW: f64 = 1.3;
+/// Patches around the band that are real patches of ℓ_w: the columns read cells up to the
+/// height, the cell over it and the one beside that, all within two patches of the band.
+const COLUMN_RING: i64 = 2;
+
+/// A cell of the columns on ℓ_w: its patch (Morton key), the cell there and the table node of
+/// the whole table it is (`u32::MAX`: no table node).
+#[derive(Clone, Copy, Debug)]
+struct ColumnAt {
+    key: u64,
+    at: u32,
+    node: u32,
+}
+
+/// The wall columns of a plan.
+struct PlanColumns {
+    mesh: ColumnMesh,
+    /// Its cells, in its order.
+    cells: Vec<ColumnAt>,
+}
+
+/// The wall columns of a device, cut from its tree before the walls are made.
+struct ColumnPiece {
+    part: ColumnPart,
+    /// The cell and the column of the whole walls that each of the part's is.
+    cells: Vec<u32>,
+    sites: Vec<u32>,
+    /// The device owns the cell: it gives its values.
+    mine: Vec<bool>,
+    /// Cells and columns of the whole walls.
+    whole: [usize; 2],
+}
+
+/// What of the columns' state a device holds ([`ColumnState`]).
+struct ColumnHold {
+    /// The column of the whole walls of each of the device's.
+    sites: Vec<u32>,
+    /// The device's columns whose rows it gives.
+    own: Vec<u32>,
+    row_len: usize,
+    /// Numbers of the whole state.
+    len: usize,
+}
+
+impl ColumnHold {
+    fn new(p: &ColumnPiece, own: &[u32]) -> Self {
+        let row_len = p.part.table.row_len();
+        ColumnHold { sites: p.sites.clone(), own: own.to_vec(), row_len, len: p.whole[1] * row_len }
+    }
+
+    /// The rows the device gives, with the columns of the whole walls.
+    fn get<E: CompWallExec>(
+        &self,
+        w: &mut CompWalls<E::CompWall>,
+        ex: &mut E,
+        f: &mut E::CompStepFields,
+    ) -> Result<(Vec<u32>, ColumnState), KernelError> {
+        let (rows, started) = w.column_rows(ex, f, &self.own)?.unwrap_or_default();
+        Ok((self.own.iter().map(|&i| self.sites[i as usize]).collect(), ColumnState { rows, started }))
+    }
+
+    /// Gives every column of the device its rows from the state of the whole walls.
+    fn set<E: CompWallExec>(
+        &self,
+        w: &mut CompWalls<E::CompWall>,
+        ex: &mut E,
+        f: &mut E::CompStepFields,
+        state: &ColumnState,
+    ) -> Result<(), KernelError> {
+        let all: Vec<u32> = (0..self.sites.len() as u32).collect();
+        if state.rows.is_empty() {
+            return w.set_column_rows(ex, f, &all, &vec![0.0; all.len() * self.row_len], false);
+        }
+        if state.rows.len() != self.len {
+            return Err(KernelError::invalid(format!("wall columns: a state of {} numbers for {}", state.rows.len(), self.len)));
+        }
+        // in pieces: the state is large
+        for (ids, sites) in all.chunks(1 << 14).zip(self.sites.chunks(1 << 14)) {
+            let row = |s: u32| &state.rows[s as usize * self.row_len..][..self.row_len];
+            let rows: Vec<f64> = sites.iter().flat_map(|&s| row(s).iter().copied()).collect();
+            w.set_column_rows(ex, f, ids, &rows, state.started)?;
+        }
+        Ok(())
+    }
+}
+
+/// The state of the columns of the whole walls (`len` numbers) from what the devices give
+/// ([`DeviceWalls::columns_own`]).
+pub fn join_columns(len: usize, parts: &[(Vec<u32>, ColumnState)]) -> Result<ColumnState, SimError> {
+    let mut out = ColumnState { rows: vec![0.0; len], started: parts.iter().any(|p| p.1.started) };
+    for (sites, s) in parts {
+        if sites.is_empty() {
+            continue;
+        }
+        let n = s.rows.len() / sites.len();
+        if s.started != out.started || s.rows.len() != n * sites.len() || sites.iter().any(|&k| (k as usize + 1) * n > len) {
+            return Err(SimError::Invalid("wall columns: the devices do not hold one state".into()));
+        }
+        for (r, &k) in s.rows.chunks_exact(n).zip(sites) {
+            out.rows[k as usize * n..][..n].copy_from_slice(r);
+        }
+    }
+    Ok(out)
+}
+
+/// What the columns of the devices read of each other, and which device keeps each column
+/// between steps: the first that solves it.
+fn column_exchange(pieces: &[&ColumnPiece], parts: &mut [WallPart]) -> Result<(), SimError> {
+    let Some(p0) = pieces.first() else {
+        return Ok(());
+    };
+    const NONE: (u32, u32) = (u32::MAX, 0);
+    // the device that gives each cell and each column, and its number there
+    let (mut cell, mut site) = (vec![NONE; p0.whole[0]], vec![NONE; p0.whole[1]]);
+    for (d, p) in pieces.iter().enumerate() {
+        for (i, (&c, _)) in p.cells.iter().zip(&p.mine).enumerate().filter(|v| *v.1.1) {
+            if std::mem::replace(&mut cell[c as usize], (d as u32, i as u32)) != NONE {
+                return Err(SimError::Invalid(format!("[[geometry]]: two devices own cell {c} of the wall columns")));
+            }
+        }
+        for (i, &s) in p.sites.iter().enumerate() {
+            if p.part.table.ring[i] <= 2 && site[s as usize] == NONE {
+                site[s as usize] = (d as u32, i as u32);
+                parts[d].columns_own.push(i as u32);
+            }
+        }
+    }
+    let rows = |v: &mut Vec<ColumnRows>, peer: u32| match v.iter().position(|r| r.peer == peer) {
+        Some(k) => k,
+        None => {
+            v.push(ColumnRows { peer, ..ColumnRows::default() });
+            v.len() - 1
+        }
+    };
+    for (d, p) in pieces.iter().enumerate() {
+        let cells = p.cells.iter().zip(&p.mine).enumerate().filter(|v| !*v.1.1).map(|(i, v)| (i as u32, cell[*v.0 as usize], true));
+        let away = p.sites.iter().enumerate().filter(|v| p.part.table.ring[v.0] > 2);
+        for (i, (from, j), is_cell) in cells.chain(away.map(|(i, &s)| (i as u32, site[s as usize], false))) {
+            if from == u32::MAX {
+                return Err(SimError::Invalid(format!("[[geometry]]: no device has what the wall columns of device {d} read")));
+            }
+            let (to, at) = (rows(&mut parts[d].columns_recv, from), rows(&mut parts[from as usize].columns_send, d as u32));
+            let (mine, theirs) = (&mut parts[d].columns_recv[to], i);
+            if is_cell { mine.cells.push(theirs) } else { mine.sites.push(theirs) }
+            let other = &mut parts[from as usize].columns_send[at];
+            if is_cell { other.cells.push(j) } else { other.sites.push(j) }
+        }
+    }
+    Ok(())
+}
+
+// ==================== wall columns: end
+
 /// The bodies of the case before the pool exists.
 pub struct WallPlan {
     // ==================== wall band: begin (amr_pool.md 14.36, C-D46)
@@ -206,6 +373,9 @@ pub struct WallPlan {
     /// The seconds the stages of [`WallPlan::build`] took.
     times: Vec<(&'static str, f64)>,
     // ==================== start times: end
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    columns: Option<PlanColumns>,
+    // ==================== wall columns: end
 }
 
 // ==================== light grid: begin (amr_pool.md 14.41, C-D66)
@@ -273,9 +443,15 @@ impl WallRegion {
         let mut lo = [0i64; 3];
         let mut n = [0usize; 3];
         let mut axes = [AxisKind::Open; 3];
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        // the box holds the cells the columns read too: up to their height, the cell of their
+        // tops and the one beside it
+        let columns = config.turbulence.wall_columns;
+        let margin = if columns { MARGIN.max(COLUMN_HEIGHT as i64 + 4) } else { MARGIN };
+        // ==================== wall columns: end
         for a in 0..3 {
-            let c0 = ((bmin[a] - origin[a]) / dx).floor() as i64 - MARGIN;
-            let c1 = ((bmax[a] - origin[a]) / dx).ceil() as i64 + MARGIN;
+            let c0 = ((bmin[a] - origin[a]) / dx).floor() as i64 - margin;
+            let c1 = ((bmax[a] - origin[a]) / dx).ceil() as i64 + margin;
             if periodic[a] && c1 - c0 + 2 >= cells[a] {
                 // the bodies span the periodic axis: the box takes all of it
                 n[a] = cells[a] as usize;
@@ -284,7 +460,7 @@ impl WallRegion {
             }
             if !periodic[a] && (c0 - 1 < 0 || c1 + 1 > cells[a]) {
                 return Err(SimError::Unsupported(format!(
-                    "[[geometry]]: the box of compressible wall nodes ({MARGIN} cells of level {lw} around the bodies and a boundary layer) leaves the domain along axis {a}"
+                    "[[geometry]]: the box of compressible wall nodes ({margin} cells of level {lw} around the bodies and a boundary layer) leaves the domain along axis {a}"
                 )));
             }
             lo[a] = c0;
@@ -354,6 +530,21 @@ impl WallRegion {
         // touch the wall stages there, which is what C-D24 asks of the neighbours
         // (`comp_wall::guard_of` lets them be absent)
         let band_set: HashSet<[u32; 3]> = band_patches.iter().map(|&p| wrap(p)).collect::<Result<_, _>>()?;
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        // the patches of the columns' cells beyond those: fluid, so not beside a hole
+        let mut beyond: HashSet<[u32; 3]> = HashSet::new();
+        if columns {
+            let m = 2 * COLUMN_RING + 1;
+            for p in &band_patches {
+                for o in 0..m * m * m {
+                    let q = wrap([p[0] + o % m - COLUMN_RING, p[1] + (o / m) % m - COLUMN_RING, p[2] + o / (m * m) - COLUMN_RING])?;
+                    if !around.contains(&q) {
+                        beyond.insert(q);
+                    }
+                }
+            }
+        }
+        // ==================== wall columns: end
         drop(band_patches);
         let w = PATCH_N as f64 * dx;
         let inside = |q: &[u32; 3], margin: f64| -> bool {
@@ -401,6 +592,10 @@ impl WallRegion {
         drop(dropped);
         beside.sort_unstable();
         // ==================== solid ring: end
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        let beyond: Vec<[u32; 3]> = beyond.into_iter().collect();
+        region.extend(beyond.par_iter().filter(|q| !inside(q, 0.0)).copied().collect::<Vec<_>>());
+        // ==================== wall columns: end
         region.sort_unstable_by_key(|c| [c[2], c[1], c[0]]);
         Ok(Some(WallRegion {
             level: lw,
@@ -591,7 +786,9 @@ impl WallPlan {
     /// will start at the free stream `df`, `a_inf`. Relative surface files are found in
     /// `config_dir`. Every slot format and both arithmetics (`wall_kernel.md` 8.10, 9.0).
     /// Refuses what the wall stages leave out (an energy other than the total) and bodies whose
-    /// box of wall nodes leaves the domain.
+    /// box of wall nodes leaves the domain. `speed` is the speed of the stream in lattice units
+    /// (of sound without one), for the first row of the wall columns
+    /// (`turbulence.wall_columns`, `docs/spec/wall_column.md`).
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         config: &Config,
@@ -604,6 +801,7 @@ impl WallPlan {
         periodic: [bool; 3],
         df: &[f64; Q],
         a_inf: f64,
+        speed: f64,
     ) -> Result<Option<WallPlan>, SimError> {
         let Some(first) = config.geometry.first() else {
             return Ok(None);
@@ -636,6 +834,8 @@ impl WallPlan {
         want.sa = params.sa;
         want.sa_scale = params.sa_scale;
         want.sa_far = params.sa_far;
+        // and the height of the wall columns (docs/spec/wall_column.md)
+        want.sigma_dist = params.sigma_dist;
         if want != *params {
             return Err(SimError::Invalid(format!(
                 "[[geometry]]: the reference of level {lw} does not give the kernel parameters of the level"
@@ -680,7 +880,7 @@ impl WallPlan {
         let sa = params.sa != comp::SA_OFF;
         if sa && !matches!(rule, WallRule::WallModel { .. }) {
             return Err(SimError::Unsupported(
-                "turbulence.model = \"sa\" needs surface = \"wall_model\" on the bodies (docs/spec/turbulence.md 4)".into(),
+                "the Spalart-Allmaras model (turbulence.model) needs surface = \"wall_model\" on the bodies (docs/spec/turbulence.md 4)".into(),
             ));
         }
         // ==================== turbulence: end
@@ -817,6 +1017,45 @@ impl WallPlan {
                 (node.wall_centroid, node.wall_vector)
             })
             .collect();
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        let columns = if config.turbulence.wall_columns {
+            let nu = stepper.params().base.nu;
+            let opt = ColumnOptions {
+                height: COLUMN_HEIGHT,
+                first: COLUMN_FIRST * nu / (COLUMN_FRICTION * speed),
+                grow: COLUMN_GROW,
+                free_stream: SA_FREE_STREAM,
+            };
+            let mesh = ColumnMesh::new(geo, ColumnFluid::Compressible(*stepper.params()), opt);
+            let keys: HashSet<[u32; 3]> = region.iter().copied().collect();
+            let cells = mesh
+                .cells()
+                .par_iter()
+                .map(|c| {
+                    let mut t = [0u32; 3];
+                    let mut at = 0u32;
+                    for a in 0..3 {
+                        let x = lo[a] + i64::from(c.cell[a]);
+                        let x = if periodic[a] { x.rem_euclid(cells[a]) } else { x } + pad[a];
+                        t[a] = (x / PATCH_N) as u32;
+                        at |= ((x % PATCH_N) as u32) << (2 * a);
+                    }
+                    if !keys.contains(&t) {
+                        return Err(SimError::Invalid(format!(
+                            "[[geometry]]: cell {:?} of the wall columns lies outside their patches",
+                            c.cell
+                        )));
+                    }
+                    let node = whole.table.table_of.get(c.node as usize).map_or(u32::MAX, |&i| u32::try_from(i).unwrap_or(u32::MAX));
+                    Ok(ColumnAt { key: PatchKey::new(lw as u8, t[0], t[1], t[2]).morton(), at, node })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(keys);
+            Some(PlanColumns { mesh, cells })
+        } else {
+            None
+        };
+        // ==================== wall columns: end
         drop(stepper);
         // ==================== wall band: end
         lap("table");
@@ -850,6 +1089,7 @@ impl WallPlan {
             corner,
             // ==================== wall forces: end
             times,
+            columns,
         }))
     }
 
@@ -878,6 +1118,22 @@ impl WallPlan {
     }
     // ==================== turbulence: end
 
+    /// The distance of the centre of each of `patches` (the level and the tree coordinates) from
+    /// the bodies' surface and its copies beyond periodic faces, m. On the threads.
+    pub fn patch_distances(&self, patches: &[(u8, [u32; 3])]) -> Vec<f64> {
+        patches
+            .par_iter()
+            .map(|&(l, t)| {
+                let s = (1u64 << self.level.saturating_sub(usize::from(l))) as f64;
+                let p = [0, 1, 2].map(|a| {
+                    let x = (f64::from(t[a]) + 0.5) * PATCH_N as f64;
+                    self.origin[a] + (x * s - self.pad[a] as f64) * self.dx
+                });
+                body_distance(&self.surface, &self.images, p)
+            })
+            .collect()
+    }
+
     // ==================== wall level bytes: begin (amr_pool.md 14.49, C-D79)
     /// The bytes the wall level of the whole table takes on a device with memory of its own
     /// (`lbm_kernels::wall_comp::comp_level_bytes`, one F buffer): the most a device's part
@@ -885,8 +1141,121 @@ impl WallPlan {
     pub fn level_bytes(&self) -> Result<u64, SimError> {
         let t = ffi_table(&self.whole.table);
         let ct = ffi_comp_table(&self.whole.table, &self.whole.comp);
-        Ok(lbm_kernels::wall_comp::comp_level_bytes(&t, &ct, true)?)
+        // (and the wall columns of the whole walls with the list of their cells)
+        let columns = match &self.columns {
+            Some(c) => columns_bytes(&c.mesh.counts())? + 8 * c.cells.len() as u64,
+            None => 0,
+        };
+        Ok(lbm_kernels::wall_comp::comp_level_bytes(&t, &ct, true)? + columns)
     }
+
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    /// The bytes of host memory the mesh of the wall columns takes, once for all devices, and
+    /// the most the columns of a device in host memory take there.
+    pub fn column_bytes(&self) -> Result<(u64, u64), SimError> {
+        let Some(c) = &self.columns else {
+            return Ok((0, 0));
+        };
+        let n = c.mesh.counts();
+        // (the host keeps what each column gives each cell, a GPU only for a part of them)
+        let device = columns_bytes(&n)? + (16 * n.shares + 8 * n.cells) as u64;
+        Ok((c.mesh.bytes() + std::mem::size_of_val(c.cells.as_slice()) as u64, device))
+    }
+
+    /// One line on the columns for the log.
+    pub fn describe_columns(&self) -> Option<String> {
+        self.columns.as_ref().map(|c| {
+            let n = c.mesh.counts();
+            format!(
+                "wall columns (docs/spec/wall_column.md): {} columns of {} rows up to {} cells over the walls, {} cells under them and {} more at their tops; all of them on one device take {:.2} GiB of it",
+                n.sites,
+                n.rows,
+                COLUMN_HEIGHT,
+                n.under,
+                n.cells - n.under,
+                columns_bytes(&n).unwrap_or(0) as f64 / (1u64 << 30) as f64
+            )
+        })
+    }
+
+    /// How many of the patches around the bodies the sorted Morton keys `real` of level ℓ_w do
+    /// not hold, and how many there are. The columns read cells in all of them.
+    pub fn missing_patches(&self, real: &[u64]) -> (usize, usize) {
+        let key = |c: &[u32; 3]| PatchKey::new(self.level as u8, c[0], c[1], c[2]).morton();
+        let held = self.region.iter().filter(|c| real.binary_search(&key(c)).is_ok()).count();
+        (self.region.len() - held, self.region.len())
+    }
+
+    /// Numbers in the state of the columns (0 without columns).
+    pub fn column_len(&self) -> usize {
+        self.columns.as_ref().map_or(0, |c| c.mesh.state_len())
+    }
+
+    /// The columns of a device that holds the patches `by_key` (slot by key) and the part `part`
+    /// of the walls' table, and owns the patches for which `own` is true.
+    fn column_part(
+        &self,
+        by_key: &HashMap<u64, u64>,
+        part: &TablePart,
+        own: impl Fn(u64) -> bool + Sync,
+    ) -> Result<Option<ColumnPiece>, SimError> {
+        let Some(c) = &self.columns else {
+            return Ok(None);
+        };
+        // the part's node of each of the whole table's, and the ring cells the device collides
+        // again for others
+        let mut local = vec![u32::MAX; self.whole.len()];
+        for (i, &g) in part.node_global.iter().enumerate() {
+            local[g as usize] = i as u32;
+        }
+        let ring: HashSet<i64> = part.comp.ring_slot[part.ring_own..part.ring_col].iter().copied().collect();
+        // how the device holds every cell, and where
+        let found: Vec<(Held, i64)> = c
+            .cells
+            .par_iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let mine = own(q.key);
+                // (at, stepped again for others)
+                let at = if q.node == u32::MAX {
+                    by_key.get(&q.key).map(|&s| {
+                        let x = (s * PATCH_CELLS as u64) as i64 + i64::from(q.at);
+                        (x, ring.contains(&x))
+                    })
+                } else {
+                    let k = local[q.node as usize];
+                    (k != u32::MAX).then_some((-1 - i64::from(k), (k as usize) < part.n_col))
+                };
+                match at {
+                    Some((x, _)) if mine => Ok((Held::Own, x)),
+                    None if mine => Err(SimError::Invalid(format!("[[geometry]]: the device does not hold its cell {i} of the wall columns"))),
+                    // copies at the tops get nothing
+                    Some((x, again)) if i < c.mesh.n_under() => Ok((if again { Held::Again } else { Held::Copy }, x)),
+                    _ => Ok((Held::Away, CELL_AWAY)),
+                }
+            })
+            .collect::<Result<_, SimError>>()?;
+        let held: Vec<Held> = found.iter().map(|f| f.0).collect();
+        let table_of = &self.whole.table.table_of;
+        let node = |b: u32| {
+            let g = usize::try_from(*table_of.get(b as usize)?).ok()?;
+            Some(local[g]).filter(|&k| k != u32::MAX)
+        };
+        let split = c.mesh.split(&held, node);
+        Ok(Some(ColumnPiece {
+            part: ColumnPart {
+                refs: split.cells.iter().map(|&i| found[i as usize].1).collect(),
+                table: split.table,
+                with_f: split.with_f,
+                copies: split.copies,
+            },
+            mine: split.cells.iter().map(|&i| held[i as usize] == Held::Own).collect(),
+            cells: split.cells,
+            sites: split.sites,
+            whole: [c.cells.len(), c.mesh.sites.len()],
+        }))
+    }
+    // ==================== wall columns: end
     // ==================== wall level bytes: end
 
     // ==================== start times: begin (amr_pool.md 14.47)
@@ -1103,6 +1472,7 @@ impl WallPlan {
             .whole
             .split(|c| cell(c).map(|x| x as i64), |_| true)
             .map_err(|e| SimError::Unsupported(format!("[[geometry]] (compressible, level {lw}): {e}")))?;
+        let columns = self.column_part(&by_key, &part, |_| true)?;
         let (mut table, mut ct) = (part.table, part.comp);
         let cap = ex.capacity(PoolKind::Slots)? as usize;
         if ct.mask.len() > cap {
@@ -1118,6 +1488,12 @@ impl WallPlan {
         // SAFETY: both tables borrow the arrays of `table` and `ct`, alive during the call; the
         // wall level copies them.
         let mut walls = unsafe { CompWalls::new(ex, f, ms, lw, &ffi, &cffi, &ct.mask, table.law.kappa, table.law.b) }?;
+        let mut hold = None;
+        if let Some(c) = columns {
+            walls.set_columns(ex, ms, &c.part)?;
+            let all: Vec<u32> = (0..c.sites.len() as u32).collect();
+            hold = Some(ColumnHold::new(&c, &all));
+        }
         let nn = table.len();
         // the F buffer moves raw slots (wall_kernel.md 8.10): the free stream in the level's format
         let mut bits = [0u64; Q];
@@ -1146,6 +1522,7 @@ impl WallPlan {
             first[x / PATCH_CELLS] |= 1 << (x % PATCH_CELLS);
         }
         Ok(PoolWalls {
+            columns: hold,
             walls,
             level: lw,
             slots: self.slots,
@@ -1315,6 +1692,8 @@ pub struct PoolWalls<W> {
     box_cells: [usize; 3],
     /// The table nodes at the last [`PoolWalls::refresh_forced`].
     fresh: Vec<NodeValues>,
+    /// The wall columns (`docs/spec/wall_column.md`).
+    columns: Option<ColumnHold>,
 }
 
 #[allow(dead_code)]
@@ -1397,6 +1776,13 @@ impl<W> PoolWalls<W> {
             a: self.walls.get(ex, f, ms, LBM_WALL_COMP_BUF_A)?,
             e: self.walls.get_i64(ex, f, ms, LBM_WALL_COMP_BUF_E)?,
             nt: if ms.sa() { self.walls.get(ex, f, ms, LBM_WALL_COMP_BUF_NT)? } else { Vec::new() },
+            columns: match &self.columns {
+                Some(c) => {
+                    let part = c.get(&mut self.walls, ex, f)?;
+                    join_columns(c.len, &[part]).map_err(|e| KernelError::invalid(e.to_string()))?
+                }
+                None => ColumnState::default(),
+            },
         })
     }
 
@@ -1433,7 +1819,7 @@ impl<W> PoolWalls<W> {
             self.walls.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, &state.nt)?;
         }
         // ==================== turbulence: end
-        Ok(())
+        self.columns.as_ref().map_or(Ok(()), |c| c.set(&mut self.walls, ex, f, &state.columns))
     }
 
     /// The stored values of the masked cells from the present state, as the macroscopic pass
@@ -1595,6 +1981,8 @@ pub struct WallPiece {
     part: TablePart,
     /// Table nodes of the whole table.
     nodes: usize,
+    /// The wall columns of the device.
+    columns: Option<ColumnPiece>,
 }
 
 impl WallPiece {
@@ -1662,7 +2050,9 @@ impl WallPlan {
         }
         part.table.n_patches = cap;
         part.comp.mask.resize(cap, 0);
+        let columns = self.column_part(&by_key, &part, |key| pl.cuts.owner(lw, key) == me)?;
         Ok(WallPiece {
+            columns,
             device: me,
             n_devices: pl.cuts.n_devices().max(1),
             derived: d,
@@ -1752,12 +2142,16 @@ impl WallPlan {
         let cffi = ffi_comp_table(&p.table, &p.comp);
         // SAFETY: both tables borrow the arrays of `p`, alive during the call; the wall level
         // copies them.
+        let hold = piece.columns.as_ref().map(|c| ColumnHold::new(c, &part.columns_own));
         let mut walls = unsafe { CompWallDevice::new(ex, f, ms, lw, &ffi, &cffi, &p.comp.mask, p.table.law.kappa, p.table.law.b, part) }?;
         let nn = p.table.len();
         let mut bits = [0u64; Q];
         cell::encode(self.slots, &self.df, &mut bits)?;
         let fv: Vec<f64> = (0..nn).flat_map(|_| bits.iter().map(|&b| f64::from_bits(b))).collect();
         let w = walls.walls();
+        if let Some(c) = &piece.columns {
+            w.set_columns(ex, ms, &c.part)?;
+        }
         w.set(ex, f, ms, LBM_WALL_COMP_BUF_F, &fv)?;
         w.set(ex, f, ms, LBM_WALL_COMP_BUF_A, &vec![self.a_inf; nn])?;
         w.set_i64(ex, f, ms, LBM_WALL_COMP_BUF_E, &vec![ENERGY_NONE; nn])?;
@@ -1796,6 +2190,7 @@ impl WallPlan {
         // ==================== pieces of the patch list: end
         Ok(DeviceWalls {
             walls,
+            columns: hold,
             masked,
             level: lw,
             device: piece.device,
@@ -1864,7 +2259,7 @@ pub fn wall_parts(pieces: &[&WallPiece]) -> Result<Vec<WallPart>, SimError> {
             p0.nodes
         )));
     }
-    Ok(pieces
+    let mut parts: Vec<WallPart> = pieces
         .iter()
         .map(|p| {
             let me = p.device;
@@ -1880,9 +2275,17 @@ pub fn wall_parts(pieces: &[&WallPiece]) -> Result<Vec<WallPart>, SimError> {
                     .filter(|l| l.to == me)
                     .map(|l| WallRows { peer: l.from, nodes: l.nodes, rows: l.recv.clone() })
                     .collect(),
+                ..WallPart::default()
             }
         })
-        .collect())
+        .collect();
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    let columns: Vec<&ColumnPiece> = pieces.iter().filter_map(|p| p.columns.as_ref()).collect();
+    if columns.len() == n {
+        column_exchange(&columns, &mut parts)?;
+    }
+    // ==================== wall columns: end
+    Ok(parts)
 }
 
 /// The state of the whole table in table order from the table nodes of every device
@@ -1896,6 +2299,7 @@ pub fn join_state(nodes: usize, parts: &[(Vec<u32>, WallState)]) -> Result<WallS
         a: vec![0.0; nodes],
         e: vec![0; nodes],
         nt: vec![0.0; if sa { nodes } else { 0 }],
+        columns: ColumnState::default(),
     };
     let mut seen = vec![false; nodes];
     for (ids, s) in parts {
@@ -1949,6 +2353,8 @@ pub(crate) fn join_fresh(nodes: usize, parts: &[&[(u32, NodeValues)]]) -> Result
 /// table nodes and ring cells the device owns); [`PoolWalls`] of one device.
 pub struct DeviceWalls<W> {
     walls: CompWallDevice<W>,
+    /// The wall columns (`docs/spec/wall_column.md`).
+    columns: Option<ColumnHold>,
     level: usize,
     device: u32,
     /// The format of the F slots of ℓ_w.
@@ -2072,8 +2478,24 @@ impl<W> DeviceWalls<W> {
         // nu~ of the Spalart-Allmaras model, in a run with it (turbulence.md 9.8)
         let mut nt = if ms.sa() { w.get(ex, f, ms, LBM_WALL_COMP_BUF_NT)? } else { Vec::new() };
         nt.truncate(n);
-        Ok((self.node_global[..n].to_vec(), WallState { f: fv, a: av, e: ev, nt }))
+        Ok((self.node_global[..n].to_vec(), WallState { f: fv, a: av, e: ev, nt, columns: ColumnState::default() }))
     }
+
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    /// The rows of the wall columns whose state the device gives, with the columns of the whole
+    /// walls, and the numbers of the whole state ([`join_columns`]); `None` without columns.
+    #[allow(clippy::type_complexity)]
+    pub fn columns_own<E: CompWallPartExec<CompWall = W>>(
+        &mut self,
+        ex: &mut E,
+        f: &mut E::CompStepFields,
+    ) -> Result<Option<(usize, (Vec<u32>, ColumnState))>, KernelError> {
+        let Some(c) = &self.columns else {
+            return Ok(None);
+        };
+        Ok(Some((c.len, c.get(self.walls.walls(), ex, f)?)))
+    }
+    // ==================== wall columns: end
 
     // ==================== wall forces: begin (amr_pool.md 14.34)
     /// The wall values of the table nodes the device owns after the last step of ℓ_w, with
@@ -2166,6 +2588,9 @@ impl<W> DeviceWalls<W> {
         w.set_i64(ex, f, ms, LBM_WALL_COMP_BUF_E, &ev)?;
         if let Some(nt) = &nt {
             w.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, nt)?;
+        }
+        if let Some(c) = &self.columns {
+            c.set(self.walls.walls(), ex, f, &state.columns)?;
         }
         Ok(())
     }
@@ -2279,6 +2704,10 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for DeviceWalls<E::CompWall> {
 
     fn sends_to(&self, to: u32) -> bool {
         <CompWallDevice<E::CompWall> as CompDeviceHook<E>>::sends_to(&self.walls, to)
+    }
+
+    fn touched(&self, l: usize) -> Vec<u64> {
+        <CompWallDevice<E::CompWall> as CompDeviceHook<E>>::touched(&self.walls, l)
     }
 }
 
@@ -2394,7 +2823,7 @@ surface = "{surface}"
         let a_inf = lbm_comp::thermo::entropy_of(1.0, units.theta, units.gamma);
         let n = config.level0_cells().map(|v| v as usize);
         let periodic = [true; 3];
-        let mut walls = WallPlan::build(config, dir, &reference, &params[usize::from(finest)], storage, finest, n, periodic, &df, a_inf)
+        let mut walls = WallPlan::build(config, dir, &reference, &params[usize::from(finest)], storage, finest, n, periodic, &df, a_inf, 0.1)
             .unwrap()
             .expect("bodies");
         let tbox = TreeBox { n0: n.map(|v| (v / PATCH_N as usize) as u32), periodic };

@@ -667,6 +667,27 @@ pub enum TurbulenceModel {
     /// `nu~`, whose eddy viscosity takes the place of the subgrid model's. For compressible
     /// cases with refinement whose bodies have `surface = "wall_model"`.
     Sa,
+    /// The same model as a DDES (`docs/spec/turbulence.md` 3.2): its length is the wall
+    /// distance in attached boundary layers and the cell edge elsewhere, so that it is a
+    /// subgrid model in wakes and separated flow.
+    #[serde(rename = "sa-ddes")]
+    SaDdes,
+}
+
+impl TurbulenceModel {
+    /// True for the models that carry `nu~` of Spalart and Allmaras.
+    pub fn spalart_allmaras(self) -> bool {
+        matches!(self, TurbulenceModel::Sa | TurbulenceModel::SaDdes)
+    }
+
+    /// The value of `turbulence.model` in a case file.
+    pub fn name(self) -> &'static str {
+        match self {
+            TurbulenceModel::Subgrid => "subgrid",
+            TurbulenceModel::Sa => "sa",
+            TurbulenceModel::SaDdes => "sa-ddes",
+        }
+    }
 }
 
 /// `[turbulence]`: the model of the turbulence the grid does not resolve
@@ -675,6 +696,13 @@ pub enum TurbulenceModel {
 #[serde(default, deny_unknown_fields)]
 pub struct TurbulenceConfig {
     pub model: TurbulenceModel,
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    /// Columns of fine rows on the walls solve the boundary layer between the wall and the
+    /// height of a few cells, where the cells alone mix too much, and give the wall stress and
+    /// the velocity of the cells there. Needs the Spalart-Allmaras model.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wall_columns: bool,
+    // ==================== wall columns: end
 }
 
 impl TurbulenceConfig {

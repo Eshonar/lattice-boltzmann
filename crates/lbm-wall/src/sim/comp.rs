@@ -47,6 +47,7 @@ use rayon::prelude::*;
 
 use super::kernel_table::KernelTable;
 use super::{MassGraph, Nbr, PARALLEL_MIN_NODES, WallModelVariant, WallRule, WallSim, cq, dot};
+use crate::column::WallColumns;
 use crate::detmath::det_asin;
 
 /// The parts of the table for several devices (`docs/spec/wall_kernel.md` 8.11).
@@ -930,8 +931,9 @@ impl CompWallSim {
 
     /// The part of the table for the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4):
     /// the classes of the masked cells and what their step reads. The kernels take the
-    /// unshielded model with the solved wall condition (4.1); every cell outside the mask
-    /// must have the 125 full cells of the cubic stencil around it.
+    /// unshielded model and the one with the aligned shielding (3.2), which read the same
+    /// table, with the solved wall condition (4.1); every cell outside the mask must have the
+    /// 125 full cells of the cubic stencil around it.
     ///
     /// A box that is a part of a level (the walls of the pool: a band around the bodies, a
     /// box with open faces) gets the classes of the whole level. The stepper's own classes
@@ -944,11 +946,12 @@ impl CompWallSim {
         let Some(model) = sim.spalart_allmaras() else {
             return Ok(());
         };
-        if model.outer != super::SaOuter::Rans
+        if !matches!(model.outer, super::SaOuter::Rans | super::SaOuter::DdesAligned)
             || model.wall_nodes != (super::SaWallNodes::Solved { model_eddy: false })
         {
-            return Err("the compressible kernels take the Spalart-Allmaras model without shielding and \
-                        with the solved wall condition (SaOuter::Rans, SaWallNodes::Solved { model_eddy: false })"
+            return Err("the compressible kernels take the Spalart-Allmaras model without shielding or with \
+                        the aligned one, and with the solved wall condition (SaOuter::Rans or \
+                        SaOuter::DdesAligned, SaWallNodes::Solved { model_eddy: false })"
                 .into());
         }
         let geo = &sim.geo;
@@ -1026,6 +1029,7 @@ impl CompWallSim {
         // the force step of this step (force.md 2.1, 4): the force set for it after the last one
         let fs = self.sim.force_step().expect("CompWallSim: the body force has no force step");
         self.macro_pass(&fs);
+        self.step_columns();
         if matches!(self.sim.rule, WallRule::WallModel { .. }) {
             self.wall_functions();
         }
@@ -1107,6 +1111,37 @@ impl CompWallSim {
         self.energy_failures = if self.sim.steps == 0 { 0 } else { failures };
     }
 
+    /// The wall columns of the next steps ([`WallSim::set_columns`]).
+    pub fn set_columns(&mut self, columns: Option<WallColumns>) {
+        self.sim.set_columns(columns);
+    }
+
+    /// The columns after the macroscopic pass: the nodes under them take their velocity at the
+    /// same density and total energy, so the temperature takes up the change of the kinetic
+    /// energy (`docs/spec/wall_column.md`).
+    fn step_columns(&mut self) {
+        let m = std::mem::take(&mut self.m);
+        let du = self.sim.advance_columns(|b| [m[b][0], m[b][1], m[b][2], m[b][3], m[b][M_THETA]]);
+        self.m = m;
+        let gamma = self.par.gamma;
+        for (b, d) in du {
+            let b = b as usize;
+            let m = self.m[b];
+            let rho = 1.0 + m[M_DRHO];
+            let (u0, t0) = ([m[1], m[2], m[3]], m[M_THETA]);
+            let u1 = [0, 1, 2].map(|k| u0[k] + d[k]);
+            let t1 = t0 - 1.5 * (gamma - 1.0) * (dot(&u1, &u1) - dot(&u0, &u0));
+            let a = entropy_of(rho, t1, gamma);
+            let (e0, e1) = (equilibrium(&self.sim.lat, rho, &u0, t0), equilibrium(&self.sim.lat, rho, &u1, t1));
+            for q in 0..Q {
+                self.sim.f[b][q] += e1[q] - e0[q];
+            }
+            self.m[b] = [m[0], u1[0], u1[1], u1[2], t1, a];
+            self.a[b] = a;
+            self.sim.mac[b] = [m[0], u1[0], u1[1], u1[2]];
+        }
+    }
+
     /// The compressible wall law of every wall-model node (spec 8.6).
     fn wall_functions(&mut self) {
         let WallRule::WallModel { law, .. } = self.sim.rule else {
@@ -1142,7 +1177,11 @@ impl CompWallSim {
             let beta = (k / (2.0 * theta_w)).sqrt();
             let bu = beta * speed;
             let u_transformed = if bu > 0.0 { det_asin(bu) / beta } else { speed };
-            let u_tau = law.u_tau(u_transformed, ys, nu_w);
+            // the stress of the wall columns where they stand, else that of the law
+            let (u_tau, dir) = match self.sim.column_stress.get(b) {
+                Some(Some((tau, d))) => ((tau / rho_w).sqrt(), *d),
+                _ => (law.u_tau(u_transformed, ys, nu_w), dir),
+            };
             let tau_w = rho_w * (u_tau * u_tau);
             (
                 u_tau,
@@ -1305,6 +1344,9 @@ impl CompWallSim {
         }
         if psi > 0.0 {
             sigma -= (sigma - par.sensor.sigma_shock) * psi;
+        }
+        if self.sim.under_columns(b) {
+            sigma = 0.0;
         }
         let nu = kinematic_viscosity(par, rho, theta);
         let mut ex = CellExtras {

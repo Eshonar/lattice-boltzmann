@@ -45,6 +45,8 @@ pub const COMP_M_NT: usize = 7;
 /// Turbulence models of the boundary layer (`lbm_comp_sa`).
 pub const SA_OFF: i32 = 0;
 pub const SA_RANS: i32 = 1;
+/// [`SA_RANS`] with the length of DDES and the aligned shielding (`docs/spec/turbulence.md` 3.2).
+pub const SA_DDES: i32 = 2;
 /// Face flux that could not be represented.
 pub const FLUX_NONE: i64 = i64::MIN;
 /// Marker of a cell without a valid total energy.
@@ -129,6 +131,9 @@ pub struct CompParams {
     /// units of level 0.
     pub sa_scale: f64,
     pub sa_far: f64,
+    /// Wall columns (`docs/spec/wall_column.md`): cells of the level nearer to a wall than this
+    /// many of its cells take `sigma = 0`; 0 for none, above 0 only with the model.
+    pub sigma_dist: f64,
     pub visc: i32,
     pub defect: i32,
     pub energy: i32,
@@ -138,7 +143,7 @@ pub struct CompParams {
     pub flags: i32,
     pub storage: i32,
     pub frac: i32,
-    /// [`SA_OFF`] or [`SA_RANS`].
+    /// [`SA_OFF`], [`SA_RANS`] or [`SA_DDES`].
     pub sa: i32,
     pub reserved: i32,
 }
@@ -390,6 +395,7 @@ unsafe extern "C" {
         out_range: *mut u32,
         out_work: *mut i64,
     ) -> i32;
+    fn lbm_cpu_comp_int_advect(u: *const i64, g: *const i64, nodes: *const i64, clip: i32, out: *mut i64) -> i32;
     fn lbm_cpu_comp_int_carried(
         params: *const CompParams,
         axis: i32,
@@ -646,6 +652,23 @@ pub mod int {
             lbm_cpu_comp_int_collide_cell(params, df.as_ptr(), scalars, g, x, out.as_mut_ptr(), &mut range, &mut work)
         })?;
         Ok((out, range, work))
+    }
+
+    /// One field at the departure point of a cell with the velocity `u` and the gradient
+    /// `grad[3 a + b] = d u_b / d x_a` (`None`: first order). `nodes` are its values around the
+    /// cell at `(dx + 2) + 5 (dy + 2) + 25 (dz + 2)`; with `clip` the result is limited to the
+    /// 2^3 nodes around the point.
+    pub fn advect(
+        u: &[i64; 3],
+        grad: Option<&[i64; 9]>,
+        nodes: &[i64; 125],
+        clip: bool,
+    ) -> Result<i64, KernelError> {
+        let mut out = 0i64;
+        let g = grad.map_or(std::ptr::null(), |g| g.as_ptr());
+        // SAFETY: u holds 3 values, grad 9 or is null, nodes 125.
+        check(unsafe { lbm_cpu_comp_int_advect(u.as_ptr(), g, nodes.as_ptr(), i32::from(clip), &mut out) })?;
+        Ok(out)
     }
 
     /// The carried part of the flux through a face normal to `axis`. `post[27 q + o]` and

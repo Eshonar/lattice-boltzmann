@@ -13,7 +13,9 @@ use std::process::ExitCode;
 
 use lbm_geom::{LoadOptions, TriMesh, load_mesh, vec3};
 use lbm_io::slice::{COLOR_CANVAS, COLOR_EMPTY, COLOR_INK, COLOR_MASKED, COLOR_NON_FINITE};
-use lbm_io::{ColorRange, Colormap, Config, Plane, PlotOptions, SliceData, SliceImage, plane_section, read_slice_data, render_values};
+use lbm_io::{
+    CellGrid, ColorRange, Colormap, Config, Plane, PlotOptions, SliceData, SliceImage, plane_section, read_slice_data, render_values,
+};
 
 use gif::{Gif, Palette};
 
@@ -44,6 +46,10 @@ u, v, u, v, ... in m (JSON: cell, bodies, surfels), to be drawn over an image at
   --case FILE.toml      the case of the run: the surfaces of its [[geometry]] are cut by the
                         plane and filled over the cells, so the wall is the surface itself
   --body-color R,G,B    the colour of the bodies (default 120,120,120)
+  --grid FILE.toml      png and gif: draw the edges of the cells, each in its cell's colour
+                        darkened, found from the level under each pixel and the domain of this
+                        case (its corner and dx0); a cell gets edges where it is at least two
+                        drawn pixels across; the bodies are filled only with --case
   --out PATH            png: the directory of the images (default: that of each file);
                         gif: the animation; walls: the file of the lines
   --delay N             gif: hundredths of a second per frame (default 8)
@@ -63,6 +69,7 @@ struct Args {
     window: Option<[f64; 4]>,
     case: Option<PathBuf>,
     body_color: [u8; 3],
+    grid: Option<PathBuf>,
     out: Option<PathBuf>,
     delay: u16,
     text_scale: Option<u32>,
@@ -88,6 +95,7 @@ fn parse(mut words: impl Iterator<Item = String>) -> Result<Args, String> {
         window: None,
         case: None,
         body_color: COLOR_MASKED,
+        grid: None,
         out: None,
         delay: 8,
         text_scale: None,
@@ -124,6 +132,7 @@ fn parse(mut words: impl Iterator<Item = String>) -> Result<Args, String> {
             "--window" => args.window = Some(numbers::<f64, 4>("--window", &value("--window")?)?),
             "--case" => args.case = Some(PathBuf::from(value("--case")?)),
             "--body-color" => args.body_color = numbers::<u8, 3>("--body-color", &value("--body-color")?)?,
+            "--grid" => args.grid = Some(PathBuf::from(value("--grid")?)),
             "--out" => args.out = Some(PathBuf::from(value("--out")?)),
             "--delay" => args.delay = numbers::<u16, 1>("--delay", &value("--delay")?)?[0],
             "--text-scale" => args.text_scale = Some(numbers::<u32, 1>("--text-scale", &value("--text-scale")?)?[0]),
@@ -204,6 +213,8 @@ struct Drawer<'a> {
     shrink: u32,
     range: ColorRange,
     bodies: Option<(Plane, Vec<[f64; 4]>)>,
+    /// The corner and dx0 of the domain of `--grid`, read once.
+    domain: Option<([f64; 3], f64)>,
 }
 
 impl Drawer<'_> {
@@ -218,6 +229,19 @@ impl Drawer<'_> {
                 self.bodies.as_ref().map(|b| b.1.clone()).unwrap_or_default()
             }
         };
+        let grid = match &self.args.grid {
+            None => None,
+            Some(case) => {
+                if self.domain.is_none() {
+                    let config = Config::load(case).map_err(|e| format!("{}: {e}", case.display()))?;
+                    self.domain = Some((config.domain.min, config.domain.dx0));
+                }
+                self.domain.map(|(min, dx0)| {
+                    let (u, v) = data.plane.axis.in_plane();
+                    CellGrid { origin: [min[u], min[v]], dx0 }
+                })
+            }
+        };
         let options = PlotOptions {
             colormap: self.args.colormap,
             range: self.range,
@@ -230,6 +254,7 @@ impl Drawer<'_> {
             text_scale: self.args.text_scale,
             bodies,
             body_color: self.args.body_color,
+            grid,
         };
         render_values(data, &values, &options).map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -269,6 +294,7 @@ fn png(args: &Args) -> Result<(), String> {
         shrink: args.shrink.unwrap_or(1),
         range: args.range,
         bodies: None,
+        domain: None,
     };
     for path in &args.files {
         let data = read(path)?;
@@ -404,6 +430,7 @@ fn animation(args: &Args) -> Result<(), String> {
         shrink: args.shrink.unwrap_or(8),
         range,
         bodies: None,
+        domain: None,
     };
     let mut palette = palette_of(args.colormap, args.body_color);
     let io_error = |e: std::io::Error| format!("{}: {e}", out.display());

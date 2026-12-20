@@ -112,6 +112,38 @@ pub const RUNTIME_KEYS: &[RuntimeKey] = &[
         "steps between regrids, one entry per level",
     ),
     key("amr.sensors.*", "weight of a refinement sensor"),
+    key(
+        "compressible.amr.flow_threshold",
+        "velocity change between cells that refines, over the free stream's speed",
+    ),
+    key(
+        "compressible.amr.density_threshold",
+        "relative density change between cells that refines, 0 leaves it out",
+    ),
+    key(
+        "compressible.amr.temperature_threshold",
+        "relative temperature change between cells that refines, 0 leaves it out",
+    ),
+    key(
+        "compressible.amr.acoustic_threshold",
+        "amplitude of the pressure waves the grid follows, over the dynamic pressure, 0 for none",
+    ),
+    key(
+        "compressible.amr.cells_per_wave",
+        "cells per wavelength the grid keeps for those waves",
+    ),
+    key(
+        "compressible.amr.merge_ratio",
+        "merge threshold over refine threshold, below 0.5",
+    ),
+    key(
+        "compressible.amr.flow_max_level",
+        "finest level the thresholds refine to; finer ones are for the walls",
+    ),
+    key(
+        "compressible.amr.threshold_distance",
+        "distance from the walls (m) beyond which the flow's thresholds grow with it",
+    ),
     key("collision.sigma", "blend factor of the stress, 0 to 1"),
     key(
         "collision.wale_constant",

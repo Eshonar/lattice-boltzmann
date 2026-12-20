@@ -101,6 +101,7 @@ pub use comp::{CompLayout, CompLevel, CompParams, GpuCompLevel};
 pub mod wall;
 pub mod wall_ffi;
 pub use wall::{CpuWall, GpuWall};
+pub mod wall_column;
 pub mod wall_comp;
 pub use wall_comp::{CpuCompWall, GpuCompWall};
 // ==================== cut-cell wall and wall model: end

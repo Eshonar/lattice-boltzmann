@@ -105,8 +105,8 @@ LBM_HD LBM_INLINE CellOut eval_cell(const View& v, const Params& a, int64_t p, u
     const Cell r{p, c};
     if (!fluid(v, r)) return o;
 
-    // Flow indicator (12.1): eta^2 = max(3 |grad u|_F^2, |grad rho|^2 / rho^2,
-    // |grad theta|^2 / theta^2), lattice units of the cell's level.
+    // Flow indicator (12.1): eta^2 = max(3 |grad u|_F^2, w_rho^2 |grad rho|^2 / rho^2,
+    // w_theta^2 |grad theta|^2 / theta^2), lattice units of the cell's level.
     double G[9];
     double gr[3];
     double gt[3] = {0.0, 0.0, 0.0};
@@ -120,8 +120,8 @@ LBM_HD LBM_INLINE CellOut eval_cell(const View& v, const Params& a, int64_t p, u
     double gu2 = 0.0;
     for (int k = 0; k < 9; ++k) gu2 = gu2 + G[k] * G[k];
     const double eu = 3.0 * gu2;
-    const double er = (gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]) / (rho * rho);
-    const double et = (gt[0] * gt[0] + gt[1] * gt[1] + gt[2] * gt[2]) / (theta * theta);
+    const double er = (gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]) / (rho * rho) * a.rho_weight2;
+    const double et = (gt[0] * gt[0] + gt[1] * gt[1] + gt[2] * gt[2]) / (theta * theta) * a.theta_weight2;
     o.eta2 = eu > er ? eu : er;
     if (et > o.eta2) o.eta2 = et;
 

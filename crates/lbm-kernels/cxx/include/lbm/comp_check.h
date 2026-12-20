@@ -110,20 +110,39 @@ inline int check_params(const lbm_comp_params* prm, const char* who) {
                          "and LBM_COMP_CUBIC_FD (frac %d, energy %d, gamma %g, flags 0x%x)",
                          who, prm->frac, prm->energy, prm->gamma, prm->flags);
     }
+    // spec 17.7: A and nu~ are interpolated at the same departure point there, and nu~ takes the
+    // factor of the level as a shift
+    int power = 0;
+    if (prm->storage == LBM_STORAGE_INT64 && prm->sa != LBM_COMP_SA_OFF &&
+        (!(prm->flags & LBM_COMP_SECOND_ORDER) || !(prm->sa_scale >= 1.0) ||
+         std::frexp(prm->sa_scale, &power) != 0.5)) {
+        return set_error(LBM_ERR_INVALID_ARG,
+                         "%s: the integer path with the Spalart-Allmaras model needs "
+                         "LBM_COMP_SECOND_ORDER and a power of two as sa_scale (flags 0x%x, "
+                         "sa_scale %g)",
+                         who, prm->flags, prm->sa_scale);
+    }
     // docs/spec/turbulence.md 9.2: the Spalart-Allmaras model reads the velocity gradient
     if (prm->sa != LBM_COMP_SA_OFF) {
-        if (prm->sa != LBM_COMP_SA_RANS || prm->reserved != 0 ||
+        if ((prm->sa != LBM_COMP_SA_RANS && prm->sa != LBM_COMP_SA_DDES) || prm->reserved != 0 ||
             !(prm->flags & LBM_COMP_USE_GRAD) || !(prm->sa_scale > 0.0) ||
             !std::isfinite(prm->sa_scale) || !(prm->sa_far >= 0.0) ||
             !std::isfinite(prm->sa_far)) {
             return set_error(LBM_ERR_INVALID_ARG,
-                             "%s: the Spalart-Allmaras model needs sa = 1, gradients, "
+                             "%s: the Spalart-Allmaras model needs sa = 1 or 2, gradients, "
                              "sa_scale > 0 and sa_far >= 0 (sa %d, flags 0x%x, sa_scale %g, "
                              "sa_far %g)",
                              who, prm->sa, prm->flags, prm->sa_scale, prm->sa_far);
         }
     } else if (prm->reserved != 0) {
         return set_error(LBM_ERR_INVALID_ARG, "%s: reserved = %d", who, prm->reserved);
+    }
+    // docs/spec/wall_column.md: the distance to the wall is the model's
+    if (!(prm->sigma_dist >= 0.0) || !std::isfinite(prm->sigma_dist) ||
+        (prm->sigma_dist > 0.0 && prm->sa == LBM_COMP_SA_OFF)) {
+        return set_error(LBM_ERR_INVALID_ARG,
+                         "%s: sigma_dist = %g (>= 0, above 0 only with the Spalart-Allmaras model)",
+                         who, prm->sigma_dist);
     }
     return LBM_OK;
 }

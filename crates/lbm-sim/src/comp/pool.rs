@@ -24,6 +24,9 @@
 // ==================== compressible pool walls: begin (amr_pool.md 14.26)
 //! | `pool/wall/f`, `pool/wall/a`, `pool/wall/e` | `f64`, `f64`, `i64` | the populations, A and E of the bodies' table nodes in table order (`[[geometry]]`, `amr_pool.md` 14.26) |
 // ==================== compressible pool walls: end
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+//! | `pool/wall/columns` | `f64` | the rows of the wall columns (`turbulence.wall_columns`; their number and whether they have started: `wall_columns` of the header) |
+// ==================== wall columns: end
 //! | `config.toml` | text | the configuration in effect |
 //!
 //! The stored patches are those of the patch list but the ghosts (content version 2,
@@ -85,9 +88,11 @@ use crate::error::SimError;
 use crate::monitor::CompensatedSum;
 use crate::time_velocity::TimeVelocity;
 // ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
-use super::pool_wall::{DeviceWalls, SA_FREE_STREAM, WallCell, WallMarks, WallPlan, WallRegion, join_fresh, join_state, node_sums, wall_parts};
+use super::pool_wall::{
+    COLUMN_HEIGHT, DeviceWalls, SA_FREE_STREAM, WallCell, WallMarks, WallPlan, WallRegion, join_columns, join_fresh, join_state, node_sums, wall_parts,
+};
 pub use super::pool_wall::{NodeWall, NodeWallValues};
-use crate::comp_wall::{NodeValues, WallState};
+use crate::comp_wall::{ColumnState, NodeValues, WallState};
 use lbm_pool::comp_wall::{CompWallExec, CompWallPartExec};
 // ==================== compressible pool walls: end
 
@@ -990,6 +995,70 @@ pub(crate) fn flow_floor(config: &Config, goal: &[f64; 3]) -> f64 {
     3f64.sqrt() * share * speed
 }
 
+// ==================== thresholds by variable: begin (amr_pool.md 14.58, C-D90)
+/// The weights of the density and the temperature in the flow indicator: the velocity's floor
+/// [`flow_floor`] over the variable's own threshold, so that each reaches the floor at its
+/// threshold. 1 where the threshold is not set, 0 where it is 0 (the variable is left out).
+pub(crate) fn flow_weights(config: &Config, goal: &[f64; 3]) -> [f64; 2] {
+    let floor = flow_floor(config, goal);
+    let weight = |threshold: Option<f64>| match threshold {
+        None => 1.0,
+        Some(t) if t > 0.0 => floor / t,
+        Some(_) => 0.0,
+    };
+    config
+        .compressible
+        .as_ref()
+        .map_or([1.0; 2], |c| [weight(c.amr.density_threshold), weight(c.amr.temperature_threshold)])
+}
+
+/// The thresholds of `config` in words, for the lines of the start and of a change.
+fn thresholds_summary(config: &Config, goal: &[f64; 3]) -> String {
+    let Some(a) = config.compressible.as_ref().map(|c| &c.amr) else {
+        return String::new();
+    };
+    let floor = flow_floor(config, goal);
+    let relative = |threshold: Option<f64>| match threshold {
+        Some(t) if t > 0.0 => format!("{t}"),
+        Some(_) => "left out".to_string(),
+        None if floor > 0.0 => format!("{floor:.3e} (follows the velocity)"),
+        None => "by the cell budget".to_string(),
+    };
+    let velocity = if floor > 0.0 {
+        format!("{} of the free stream", a.flow_threshold)
+    } else {
+        "by the cell budget".to_string()
+    };
+    format!(
+        "thresholds of the refinement, change between neighbouring cells (amr_pool.md 14.58): velocity {velocity}, \
+             density {}, temperature {}; merge below {:.3} of them{}",
+        relative(a.density_threshold),
+        relative(a.temperature_threshold),
+        merge_ratio(config),
+        match (flow_level(config), config.max_level()) {
+            (l, finest) if l < finest => format!("; they refine to level {l}, levels {} to {finest} are for the walls (14.60)", l + 1),
+            _ => String::new(),
+        } + &a.threshold_distance.map_or(String::new(), |d| format!("; times the distance from the walls over {d} m beyond it (14.61)"))
+    )
+}
+
+/// The finest level the flow itself refines to (amr_pool.md 14.60, C-D92): the case's, else
+/// `amr.max_level`. The levels above it are for the cells around the bodies.
+pub(crate) fn flow_level(config: &Config) -> u8 {
+    let finest = config.max_level();
+    config.compressible.as_ref().and_then(|c| c.amr.flow_max_level).map_or(finest, |l| l.min(finest))
+}
+
+/// The merge threshold over the refine threshold: the case's, else that of `amr.quality`.
+pub(crate) fn merge_ratio(config: &Config) -> f64 {
+    config
+        .compressible
+        .as_ref()
+        .and_then(|c| c.amr.merge_ratio)
+        .unwrap_or_else(|| lbm_mesh::regrid::Tuning::from_quality(config.amr.quality).coarsen_ratio)
+}
+// ==================== thresholds by variable: end
+
 impl FirstGrid {
     /// Cells of every level.
     pub fn cells(&self) -> Vec<u64> {
@@ -1259,6 +1328,8 @@ const HOLD: plan::PlanArgs = plan::PlanArgs {
     theta: f64::INFINITY,
     ratio: 0.0,
     acoustic: f64::INFINITY,
+    flow_level: 0,
+    reserved: 0,
 };
 
 /// The pools and speeds the patches are placed by (C-D49 to C-D52). Nothing in it names a kind
@@ -3079,19 +3150,32 @@ impl CompPoolRun {
             CompArithmetic::Int64 => p0.with_int_arithmetic(),
         };
         // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
-        // the Spalart-Allmaras model without shielding (T-D2): nu~ is stored in the lattice
-        // units of level 0 on every level, and the start and the far field of open faces hold
-        // SA_FREE_STREAM times the viscosity of the reference state
-        if config.turbulence.model == TurbulenceModel::Sa {
-            p0.sa = comp::SA_RANS;
+        // the Spalart-Allmaras model without shielding, or as a DDES (T-D2): nu~ is stored in
+        // the lattice units of level 0 on every level, and the start and the far field of open
+        // faces hold SA_FREE_STREAM times the viscosity of the reference state
+        let sa = match config.turbulence.model {
+            TurbulenceModel::Subgrid => comp::SA_OFF,
+            TurbulenceModel::Sa => comp::SA_RANS,
+            TurbulenceModel::SaDdes => comp::SA_DDES,
+        };
+        if sa != comp::SA_OFF {
+            p0.sa = sa;
             p0.sa_scale = 1.0;
             p0.sa_far = SA_FREE_STREAM * p0.nu;
         }
         // ==================== turbulence: end
         let finest = config.max_level();
-        let params = (0..=usize::from(finest))
+        let mut params = (0..=usize::from(finest))
             .map(|l| comp_level_params(&p0, l))
             .collect::<Result<Vec<_>, _>>()?;
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        // no stress memory in the cells under the columns, which lie on the finest level
+        if config.turbulence.wall_columns
+            && let Some(p) = params.last_mut()
+        {
+            p.sigma_dist = COLUMN_HEIGHT;
+        }
+        // ==================== wall columns: end
         let faces = kernel_faces(config, &units)?;
         let (absorbing, matched) = kernel_layers(config);
         if nd > 1 && !matched.is_empty() {
@@ -3162,12 +3246,21 @@ impl CompPoolRun {
             periodic,
             &df,
             a_inf,
+            match commands.target_velocity().iter().map(|v| v * v).sum::<f64>().sqrt() {
+                v if v > 0.0 => v,
+                _ => (units.gamma * units.theta / 3.0).sqrt(),
+            },
         )?;
         // ==================== compressible pool walls: end
         lap("walls");
         let wall_times: Vec<(&'static str, f64)> = walls.as_ref().map(|w| w.build_times().to_vec()).unwrap_or_default();
         let wall_bytes = match (commit0, place::host_memory()) {
-            (Some(before), Some(now)) if walls.is_some() => now.committed.saturating_sub(before),
+            // (the mesh of the wall columns is there once, their tables and rows on every
+            // device, docs/spec/wall_column.md)
+            (Some(before), Some(now)) if walls.is_some() => {
+                let (mesh, each) = walls.as_ref().map_or(Ok((0, 0)), |w| w.column_bytes())?;
+                now.committed.saturating_sub(before).saturating_sub(mesh) + each
+            }
             _ => 0,
         };
         // ==================== wall level bytes: begin (amr_pool.md 14.49, C-D79)
@@ -3565,7 +3658,8 @@ impl CompPoolRun {
         // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
         if run.setup.sa() {
             run.notes.push(format!(
-                "turbulence: Spalart-Allmaras model without shielding (docs/spec/turbulence.md), nu~ of the free stream {SA_FREE_STREAM} nu, {} B per cell",
+                "turbulence: Spalart-Allmaras model {} (docs/spec/turbulence.md), nu~ of the free stream {SA_FREE_STREAM} nu, {} B per cell",
+                if run.setup.params[0].sa == comp::SA_DDES { "as a DDES with the aligned shielding" } else { "without shielding" },
                 run.setup.cell_bytes()
             ));
         }
@@ -4705,9 +4799,12 @@ impl CompPoolRun {
         // the free stream the ramp brings the fluid to
         let goal = self.commands.target_velocity();
         let speed = goal.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let [rho_weight, theta_weight] = flow_weights(config, &goal);
         IndicatorParams {
             amp_min: IndicatorParams::amp_for(eps, 1.0, speed),
             cells_per_wave,
+            rho_weight,
+            theta_weight,
             comp: self.setup.params[0],
         }
     }
@@ -4736,12 +4833,13 @@ impl CompPoolRun {
         };
         let mut cfg = PlanConfig::new(decide, budget);
         cfg.target_fraction = tuning.target_fraction;
-        cfg.coarsen_ratio = tuning.coarsen_ratio;
+        cfg.coarsen_ratio = merge_ratio(config);
         // ==================== light grid: begin (amr_pool.md 14.41, C-D67)
         // the least flow followed: a velocity change of `flow_threshold` U∞ across one cell is
         // η_u = flow_threshold U∞ / c_s (12.1, c_s = 1/√3); the budget bounds it from above
         cfg.refine_floor = flow_floor(config, &self.commands.target_velocity());
         // ==================== light grid: end
+        cfg.flow_level = flow_level(config);
         Ok(cfg)
     }
 
@@ -4770,6 +4868,24 @@ impl CompPoolRun {
             }
         }
         Ok(out)
+    }
+
+    /// The thresholds of the flow times `max(1, d / length)`, d the distance of a patch from the
+    /// walls (amr_pool.md 14.61, C-D93): the flow indicator of the patch over that factor, so
+    /// that the plan compares, counts and records the weighted values. The acoustic demand is
+    /// left as it is. Nothing without bodies.
+    fn weigh_by_distance(&self, values: &mut [PatchIndicator], length: f64) -> Result<(), SimError> {
+        let Some(walls) = &self.setup.walls else { return Ok(()) };
+        if values.len() != self.layout.len() {
+            return Err(SimError::Invalid(format!("{} indicator values of {} patches", values.len(), self.layout.len())));
+        }
+        let asked: Vec<usize> = (0..values.len()).filter(|&k| values[k].eta > 0.0).collect();
+        let at: Vec<(u8, [u32; 3])> =
+            asked.iter().map(|&k| (self.layout.level[k], Geo::coords(self.layout.level[k], self.layout.key[k]))).collect();
+        for (k, d) in asked.into_iter().zip(walls.patch_distances(&at)) {
+            values[k].eta /= (d / length).max(1.0);
+        }
+        Ok(())
     }
 
     // ==================== placement: begin (amr_pool.md 14.39, C-D51, C-D52)
@@ -4905,6 +5021,14 @@ impl CompPoolRun {
         {
             return Ok(Placed::Fit(self.cuts.clone()));
         }
+        // ==================== a tree that shrinks at once: begin (amr_pool.md 14.59, C-D91)
+        if listed < before.n_patches()
+            && let Some(cuts) = self.place_present(before, listed, keep0.as_ref())?
+        {
+            short_by.push(0);
+            return Ok(Placed::Fit(cuts));
+        }
+        // ==================== a tree that shrinks at once: end
         // ==================== first lowering by what was short: begin (amr_pool.md 14.51, C-D82)
         // after all its rounds the search goes on past what they would still have added; a
         // search the pools ended (no round left to rehearse) goes on from its slots as they are
@@ -4912,6 +5036,45 @@ impl CompPoolRun {
         // ==================== first lowering by what was short: end
         Ok(Placed::Short { lack, at, go_on })
     }
+
+    // ==================== a tree that shrinks at once: begin (amr_pool.md 14.59, C-D91)
+    /// Cuts for a regrid to a much smaller tree of `listed` patches that Rule P on that tree
+    /// does not find. The patches change their owner while the present tree is still whole, so
+    /// the cuts that fill the pools with the coming tree ask the faster device to hold a far
+    /// longer run of the present one; and with the present cuts a pool that is full has no slot
+    /// for the parents its merging children restrict to. So Rule P places the present tree, on
+    /// pools that leave free what the rehearsals were short of; the next regrid fills the pools
+    /// with the small tree. `None` when no round fits. `keep0` holds the cuts of level 0 that
+    /// stay (C-D36).
+    fn place_present(&mut self, before: &Derived, listed: u64, keep0: Option<&Cuts>) -> Result<Option<Cuts>, SimError> {
+        let (tbox, finest) = (self.setup.tbox, self.setup.finest);
+        let Some((o, _)) = on_pool!(&mut self.devs[0], p => outline_on(&p.dev.ex, &mut p.trial, &tbox, finest, false))? else {
+            return Ok(None);
+        };
+        let mut over = self.rule.overhead.clone();
+        for _ in 0..PLACE_ROUNDS {
+            let caps = self.rule.caps_less(&over);
+            let Some(sp) = rule_p(&o, &caps, &self.rule.speed, keep0.map_or(Level0::Free, Level0::Kept), self.rule.fine())? else {
+                return Ok(None);
+            };
+            let to = (sp.cuts != self.cuts).then_some(&sp.cuts);
+            let Some(peaks) = self.rehearse(before, listed, to)? else {
+                return Ok(None);
+            };
+            let mut fits = true;
+            for (d, peak) in peaks.iter().enumerate() {
+                if let Some(peak) = peak.filter(|&p| p > self.rule.caps[d]) {
+                    fits = false;
+                    over[d] = over[d].max(peak.saturating_sub(sp.owned[d]));
+                }
+            }
+            if fits {
+                return Ok(Some(sp.cuts));
+            }
+        }
+        Ok(None)
+    }
+    // ==================== a tree that shrinks at once: end
 
     /// The decision of a regrid whose patches fit the pools, and where they go (C-D51, C-D52):
     /// the threshold search on device 0 and the same requests and decision on every other
@@ -5104,7 +5267,14 @@ impl CompPoolRun {
 
     /// One regrid on every device (spec 18.4; `amr_pool.md` 14.32, the order of C-D41; 14.39:
     /// the placement of the new tree and the recut before the moves).
-    fn regrid_devs(&mut self, ind: &IndicatorParams, cfg: &PlanConfig, previous: Option<PlanThresholds>) -> Result<Regridded, SimError> {
+    /// `far` is the distance from the walls from which the flow's thresholds grow (C-D93).
+    fn regrid_devs(
+        &mut self,
+        ind: &IndicatorParams,
+        far: Option<f64>,
+        cfg: &PlanConfig,
+        previous: Option<PlanThresholds>,
+    ) -> Result<Regridded, SimError> {
         let tbox = self.setup.tbox;
         // ==================== regrid times: begin (amr_pool.md 14.44)
         self.regrid_stages.clear();
@@ -5162,7 +5332,10 @@ impl CompPoolRun {
         let np = before.n_patches();
         stage!("begin");
         // 3. the indicator from the owners
-        let values = self.indicator_values(&before, ind)?;
+        let mut values = self.indicator_values(&before, ind)?;
+        if let Some(length) = far {
+            self.weigh_by_distance(&mut values, length)?;
+        }
         stage!("indicator");
         // 4. the locks, the same nodes on every device
         for d in self.devs.iter_mut() {
@@ -5330,7 +5503,8 @@ impl CompPoolRun {
         let ind = self.indicator_params(config);
         let cfg = self.plan_config(config)?;
         let previous = self.previous;
-        let r = self.regrid_devs(&ind, &cfg, previous)?;
+        let far = config.compressible.as_ref().and_then(|c| c.amr.threshold_distance);
+        let r = self.regrid_devs(&ind, far, &cfg, previous)?;
         // ==================== regrid times: begin (amr_pool.md 14.44)
         let mut clock = Instant::now();
         // ==================== regrid times: end
@@ -5497,7 +5671,12 @@ impl CompPoolRun {
             "max_level": self.setup.finest,
             // (for the reader of the header: a file of either model continues with either,
             // turbulence.md 9.8)
-            "turbulence": if self.setup.sa() { "sa" } else { "subgrid" },
+            "turbulence": match self.setup.params[0].sa {
+                comp::SA_OFF => TurbulenceModel::Subgrid,
+                comp::SA_DDES => TurbulenceModel::SaDdes,
+                _ => TurbulenceModel::Sa,
+            }
+            .name(),
             "regrids": self.regrids,
             "device": self.device_name(),
             // ==================== compressible pool walls: begin (amr_pool.md 14.26)
@@ -5580,6 +5759,12 @@ impl CompPoolRun {
         let mut meta = self.meta(&config.case.name, diverged);
         meta["content"] = json!(if v1 { 1 } else { POOL_CONTENT_VERSION });
         meta["compression"] = json!(if packed { "lbm-pack" } else { "none" });
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        let columns = wall_state.as_ref().map(|w| &w.columns).filter(|c| !c.rows.is_empty());
+        if let Some(c) = columns {
+            meta["wall_columns"] = json!({ "numbers": c.rows.len(), "started": c.started });
+        }
+        // ==================== wall columns: end
         let mut writer = store.begin(self.step, self.time(), meta)?;
         writer.write("pool/patches", &patches)?;
         drop(patches);
@@ -5633,6 +5818,14 @@ impl CompPoolRun {
                 writer.write("pool/wall/nt", &w.nt)?;
             }
         }
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        // the rows of the columns (their number and whether they have started: in the header)
+        if let Some(c) = columns {
+            let mut s = WordSink::open(&mut writer, "pool/wall/columns", Dtype::F64, c.rows.len() as u64, packed)?;
+            s.write(bytemuck::cast_slice(&c.rows))?;
+            s.finish()?;
+        }
+        // ==================== wall columns: end
         // ==================== compressible pool walls: end
         if let Some(s) = &snapshot {
             for (name, values) in snapshot_f64(s) {
@@ -5730,7 +5923,7 @@ impl CompPoolRun {
         // ==================== checkpoint rows: end
         let t: Vec<f64> = reader.read_vec("pool/thresholds")?;
         // ==================== compressible pool walls: begin (amr_pool.md 14.26)
-        let wall_state = match self.setup.walls {
+        let mut wall_state = match self.setup.walls {
             Some(_) => Some(WallState {
                 f: reader.read_vec("pool/wall/f")?,
                 a: reader.read_vec("pool/wall/a")?,
@@ -5741,6 +5934,7 @@ impl CompPoolRun {
                 } else {
                     Vec::new()
                 },
+                columns: ColumnState::default(),
             }),
             None => None,
         };
@@ -5763,6 +5957,28 @@ impl CompPoolRun {
             }
         }
         // ==================== compressible pool walls: end
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        // the rows of the columns of a file written with them; without them they start anew
+        let len = self.setup.walls.as_ref().map_or(0, |w| w.column_len());
+        let columns = match meta.get("wall_columns") {
+            Some(v) if len > 0 => {
+                if v["numbers"].as_u64() != Some(len as u64) {
+                    return Err(mismatch(format!("its wall columns hold {} numbers, those of the configuration {len}", v["numbers"])));
+                }
+                let mut rows = vec![0.0f64; len];
+                let mut s = WordSource::open(&mut reader, "pool/wall/columns", Dtype::F64, len as u64)
+                    .map_err(|e| mismatch(e.to_string()))?;
+                s.fill(bytemuck::cast_slice_mut(&mut rows))?;
+                s.finish()?;
+                ColumnState { rows, started: v["started"] == true }
+            }
+            _ => ColumnState::default(),
+        };
+        let columns_anew = len > 0 && columns.rows.is_empty();
+        if let Some(ws) = &mut wall_state {
+            ws.columns = columns;
+        }
+        // ==================== wall columns: end
         // the leaves of every level and the place of every patch in the file
         let mut leaves: Vec<Vec<u64>> = Vec::new();
         let mut at: BTreeMap<(u8, u64, u8), usize> = BTreeMap::new();
@@ -5787,6 +6003,19 @@ impl CompPoolRun {
         for l in &mut leaves {
             l.sort_unstable();
         }
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        // a regrid keeps the patches around the bodies and does not make them (C-D24), so the
+        // grid of a file written without columns can lack some
+        if let Some(w) = self.setup.walls.as_ref().filter(|_| len > 0) {
+            let (missing, all) = w.missing_patches(leaves.get(usize::from(self.setup.finest)).map_or(&[][..], |l| &l[..]));
+            if missing > 0 {
+                return Err(mismatch(format!(
+                    "its grid lacks {missing} of the {all} patches around the bodies that turbulence.wall_columns reads (it was written without \
+                     the columns): start from step 0, or continue without them (docs/spec/wall_column.md 5)"
+                )));
+            }
+        }
+        // ==================== wall columns: end
         // ==================== wall band: begin (amr_pool.md 14.36, C-D46)
         // the positions inside the bodies stay absent
         let holes = self.setup.walls.as_ref().map_or(&[][..], |w| w.holes());
@@ -5930,7 +6159,7 @@ impl CompPoolRun {
                 s.finish()?;
             } else {
                 notes.push(
-                    "the checkpoint holds no nu~ (it was written without turbulence.model = \"sa\"): the model starts at its free stream in every cell (turbulence.md 9.8)"
+                    "the checkpoint holds no nu~ (it was written with turbulence.model = \"subgrid\"): the model starts at its free stream in every cell (turbulence.md 9.8)"
                         .to_string(),
                 );
             }
@@ -5955,6 +6184,14 @@ impl CompPoolRun {
             }
         }
         // ==================== compressible pool walls: begin (amr_pool.md 14.26, 14.32)
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        if columns_anew {
+            notes.push(
+                "the checkpoint holds no wall columns (it was written without turbulence.wall_columns): they start anew from the cells (wall_column.md)"
+                    .to_string(),
+            );
+        }
+        // ==================== wall columns: end
         if let Some(ws) = &wall_state {
             for d in devs.iter_mut() {
                 on_pool!(d, p => {
@@ -6411,7 +6648,25 @@ impl CompPoolRun {
         if parts.is_empty() {
             return Ok(None);
         }
-        Ok(Some(join_state(nodes, &parts)?))
+        let mut state = join_state(nodes, &parts)?;
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        let mut columns = Vec::with_capacity(self.devs.len());
+        let mut len = 0;
+        for d in self.devs.iter_mut() {
+            let own = on_pool!(d, p => match &mut p.dev.hook.1 {
+                Some(w) => w.columns_own(&mut p.dev.ex, &mut p.dev.f)?,
+                None => None,
+            });
+            if let Some((n, own)) = own {
+                len = n;
+                columns.push(own);
+            }
+        }
+        if len > 0 {
+            state.columns = join_columns(len, &columns)?;
+        }
+        // ==================== wall columns: end
+        Ok(Some(state))
     }
 
     // ==================== own exchange peers: begin (amr_pool.md 14.45, C-D75)
@@ -6431,6 +6686,7 @@ impl CompPoolRun {
             .devs
             .iter()
             .filter_map(|d| on_pool!(d, p => p.dev.hook.1.as_ref().map(|w| w.describe())))
+            .chain(self.setup.walls.as_ref().and_then(|w| w.describe_columns()))
             .collect();
         (!lines.is_empty()).then(|| lines.join("; "))
     }
@@ -6662,6 +6918,7 @@ impl CompCase for CompPoolRun {
             config.compressible.as_ref().map_or(0.0, |c| c.amr.acoustic_threshold),
             ind.cells_per_wave
         ));
+        lines.push(thresholds_summary(config, &self.commands.target_velocity()));
         // ==================== compressible pool walls: begin (amr_pool.md 14.26)
         if let Some(b) = self.bodies_summary() {
             lines.push(format!("bodies: {b}"));
@@ -6940,7 +7197,8 @@ mod placement_tests {
         assert!(cut(&o, &[19], &[1.0], Level0::Free).is_none());
     }
 
-    /// A plane wave that enters through an open face: the regrids follow it.
+    /// A plane wave that enters through an open face from the first step: the regrids follow it.
+    /// (A uniform flow stays uniform to the last place and gives a regrid nothing to refine.)
     const WAVE: &str = r#"
 [case]
 name = "comp_wave_hold"
@@ -6969,7 +7227,7 @@ type = "pressure_outlet"
 pressure = 0.0
 [[schedule]]
 key = "boundary.xmax.pressure"
-start = 2.0e-5
+start = 0.0
 value = 3000.0
 duration = 0.0
 [amr]
@@ -7065,16 +7323,71 @@ theta = 0.55
         assert!(sample.mass.is_finite() && sample.mass > 0.0, "mass {}", sample.mass);
     }
 
+    // ==================== a tree that shrinks at once: begin (amr_pool.md 14.59, C-D91)
+    /// Thresholds raised in a run whose fast device is full merge most of the fine patches in
+    /// one regrid. The cuts that fill the pools with the small tree ask that device for a long
+    /// run of the present one, and the present cuts leave it no slot for the parents of what
+    /// merges. The regrid goes by cuts of the present tree and gives the mesh and the state of
+    /// the run with room; before C-D91 it held the mesh. The test leaves the fast device a few
+    /// slots beside what it holds and the slow one too few for the whole tree (`Rule::caps`).
+    #[test]
+    fn a_tree_that_shrinks_at_once_finds_its_place() {
+        use super::{CompPoolRun, Config, Placing, PoolDevice};
+        let mut config = Config::from_toml_str(WAVE).expect("valid case");
+        config.devices.fine_levels = lbm_io::config::FineLevels::Pools;
+        let mut coarse = config.clone();
+        let amr = &mut coarse.compressible.as_mut().expect("table").amr;
+        (amr.flow_threshold, amr.merge_ratio, amr.acoustic_threshold) = (0.5, Some(0.49), 0.0);
+        let slots = [1200u64, 9000];
+        let grown = || {
+            let placing = Placing::Given {
+                speeds: &[3.0, 1.0],
+                slots: &slots,
+            };
+            let mut run = CompPoolRun::new_placed(&config, &[PoolDevice::Cpu; 2], placing, Some(2), std::path::Path::new(".")).expect("devices");
+            for _ in 0..2 {
+                for _ in 0..4 {
+                    run.step().expect("step");
+                }
+                run.regrid(&config, None).expect("regrid");
+            }
+            run
+        };
+        let shrink = |run: &mut CompPoolRun| {
+            for _ in 0..4 {
+                run.step().expect("step");
+            }
+            let line = run.regrid(&coarse, None).expect("regrid");
+            for _ in 0..2 {
+                run.step().expect("step");
+            }
+            (line, run.real_patches().to_vec(), run.sample().expect("sample"))
+        };
+        let mut roomy = grown();
+        let full = roomy.real_patches().to_vec();
+        let (_, small, want) = shrink(&mut roomy);
+        let fine = |mesh: &[u64]| mesh[1..].iter().sum::<u64>();
+        assert!(3 * fine(&small) < fine(&full), "most of the fine patches merge: {full:?} to {small:?}");
+        let mut tight = grown();
+        let held = tight.held_patches();
+        tight.rule.caps = vec![held[0] + 4, held[1] + 200];
+        let (line, mesh, got) = shrink(&mut tight);
+        assert_eq!(tight.back_offs(), (0, 0), "{line}");
+        assert_eq!(mesh, small, "{line}");
+        assert_eq!((got.mass.to_bits(), got.energy.to_bits()), (want.mass.to_bits(), want.energy.to_bits()), "{line}");
+    }
+    // ==================== a tree that shrinks at once: end
+
     /// The first lowering of a regrid whose mesh is at its budget (C-D82), on two devices with
-    /// pools of fixed size. The budget of the case has the 720 patches the second regrid asks
-    /// for as its target (0.7 of it); the rehearsal of that regrid comes out some slots short
+    /// pools of fixed size. The budget of the case has the 2144 patches the second regrid asks
+    /// for as its target (0.9 of it); the rehearsal of that regrid comes out some slots short
     /// and the budget goes down by those slots alone: to more than the [`BACK_OFF`] of it that
     /// C-D52 kept at most. The patches fit with that budget and the run goes on.
     #[test]
     fn a_regrid_short_by_a_little_lowers_its_budget_by_that() {
         use super::{BACK_OFF, CompPoolRun, Config, PATCH_CELLS, Placing, PoolDevice};
-        let config = Config::from_toml_str(&WAVE.replace("max_cells = 400000", "max_cells = 65829")).expect("valid case");
-        let slots = [780u64, 780];
+        let config = Config::from_toml_str(&WAVE.replace("max_cells = 400000", "max_cells = 152463\nquality = 1.0")).expect("valid case");
+        let slots = [1500u64, 1500];
         let placing = Placing::Given {
             speeds: &[1.0, 1.0],
             slots: &slots,
@@ -7090,7 +7403,7 @@ theta = 0.55
         let (_, line) = quarter(&mut run);
         assert_eq!(run.back_offs(), (0, 0), "{line}");
         let (budget, line) = quarter(&mut run);
-        assert_eq!(budget, 65829, "{line}");
+        assert_eq!(budget, 152463, "{line}");
         assert_eq!(run.back_offs(), (1, 0), "{line}");
         let number = |key: &str| -> u64 {
             let rest = line.split(key).nth(1).unwrap_or_else(|| panic!("no '{key}' in: {line}"));
@@ -7105,7 +7418,7 @@ theta = 0.55
         assert!(lowered > (BACK_OFF * budget as f64) as u64, "{line}");
         // the lowered budget has the plan less the slots that were short as its target: the
         // plan was within a patch of the target of the whole budget
-        let target = |b: u64| (0.7 * b as f64) as u64;
+        let target = |b: u64| (0.9 * b as f64) as u64;
         let less = target(budget) - target(lowered);
         let cells = PATCH_CELLS as u64;
         assert!(less >= lack * cells && less < (lack + 1) * cells, "{line}");
@@ -7177,3 +7490,61 @@ theta = 0.55
     }
 }
 // ==================== placement: end
+
+// ==================== thresholds by variable: begin (amr_pool.md 14.58, C-D90)
+#[cfg(test)]
+mod threshold_tests {
+    use super::{flow_floor, flow_weights, merge_ratio};
+    use lbm_io::Config;
+
+    fn case(amr: &str) -> Config {
+        let text = format!(
+            r#"
+[case]
+name = "box"
+[reference]
+length = 1.0
+velocity = 102.0
+sound_speed = 340.0
+[fluid]
+density = 1.2
+viscosity = 1.5e-5
+[domain]
+min = [0.0, 0.0, 0.0]
+max = [0.16, 0.08, 0.08]
+dx0 = 0.01
+periodic = [false, true, true]
+[frame]
+free_stream = [102.0, 0.0, 0.0]
+[boundary.xmin]
+type = "far_field"
+[boundary.xmax]
+type = "far_field"
+[compressible]
+theta = 0.55
+[compressible.amr]
+{amr}
+"#
+        );
+        Config::from_toml_str(&text).expect("valid")
+    }
+
+    /// Each variable reaches the floor of the flow indicator at its own threshold; without the
+    /// keys the weights are 1 and the merge ratio is that of `amr.quality`.
+    #[test]
+    fn a_variable_reaches_the_floor_at_its_threshold() {
+        let goal = [0.152, 0.0, 0.0];
+        let c = case("flow_threshold = 0.02");
+        assert_eq!(flow_weights(&c, &goal), [1.0; 2]);
+        assert_eq!(merge_ratio(&c), lbm_mesh::regrid::Tuning::from_quality(c.amr.quality).coarsen_ratio);
+
+        let c = case("flow_threshold = 0.02\ndensity_threshold = 0.013\ntemperature_threshold = 0.0\nmerge_ratio = 0.35");
+        let floor = flow_floor(&c, &goal);
+        let [rho, theta] = flow_weights(&c, &goal);
+        assert!((rho * 0.013 / floor - 1.0).abs() < 1e-15);
+        assert_eq!(theta, 0.0);
+        assert_eq!(merge_ratio(&c), 0.35);
+        assert_eq!(flow_weights(&case(""), &goal), [1.0; 2]);
+    }
+}
+// ==================== thresholds by variable: end

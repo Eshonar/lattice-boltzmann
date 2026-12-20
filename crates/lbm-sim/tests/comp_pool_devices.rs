@@ -83,7 +83,7 @@ fn device_sets(rng: &mut Rng) -> Vec<(String, Vec<PoolDevice>, Vec<f64>)> {
 
 /// The wave case of `tests/comp_pool.rs` (P2 to P6) with a sponge in front of the far field (a
 /// matched layer runs on one device, C-D27): a 48 x 16 x 16 box, y and z periodic, free stream
-/// 100 m/s along x, an outlet whose pressure jumps by 3000 Pa at step 2; the indicator refines
+/// 100 m/s along x, an outlet whose pressure is 3000 Pa higher from the first step on; the indicator refines
 /// around the wave down to level 2, a regrid every 4 steps. The integer path (`[storage]`
 /// left out); [`fp64_wave`] makes the fp64 case.
 fn wave_text(output: &Path, max_steps: u64, extra: &str) -> String {
@@ -116,7 +116,7 @@ type = "pressure_outlet"
 pressure = 0.0
 [[schedule]]
 key = "boundary.xmax.pressure"
-start = 2.0e-5
+start = 0.0
 value = 3000.0
 duration = 0.0
 [amr]

@@ -95,6 +95,7 @@ fn air(storage: Storage) -> CompParams {
         frac: 0,
         sa_scale: 1.0,
         sa_far: 0.0,
+        sigma_dist: 0.0,
         sa: 0,
         reserved: 0,
     }
@@ -1210,6 +1211,7 @@ fn indicator_where_the_fields_live() {
         amp_min: IndicatorParams::amp_for(4e-4, 1.0, 0.05),
         cells_per_wave: 16.0,
         comp: air(Storage::Fp64),
+        ..IndicatorParams::default()
     };
     let (base, copy, d) = indicate(cpu(1), false, &ind);
     let all = 0..base.len();

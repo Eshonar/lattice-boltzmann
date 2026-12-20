@@ -25,6 +25,8 @@ pub struct LbmIndicatorView {
 pub struct LbmIndicatorParams {
     pub amp_min: f64,
     pub kappa2: f64,
+    pub rho_weight2: f64,
+    pub theta_weight2: f64,
     pub comp: CompParams,
 }
 

@@ -45,7 +45,7 @@ pub use slice::{
     ColorRange, Plane, SliceError, SliceImage, SliceOptions, SliceSource, render_slice,
 };
 pub use slice_data::{
-    PlotOptions, SliceArray, SliceData, SliceDataInfo, SliceDataSummary, plane_section,
+    CellGrid, PlotOptions, SliceArray, SliceData, SliceDataInfo, SliceDataSummary, plane_section,
     read_slice_data, render_values, write_slice_data,
 };
 pub use vtk::{CellArray, PointPrecision, VtkError, VtuOptions, VtuSummary, write_vtu};

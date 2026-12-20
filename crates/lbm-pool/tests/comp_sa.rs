@@ -102,6 +102,7 @@ fn air(storage: Storage) -> CompParams {
         frac: 0,
         sa_scale: 1.0,
         sa_far: FREE * NU,
+        sigma_dist: 0.0,
         sa: comp::SA_RANS,
         reserved: 0,
     }

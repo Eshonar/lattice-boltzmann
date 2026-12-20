@@ -373,8 +373,11 @@ enum {
     LBM_WALL_COMP_BUF_RING_NU_T = 17, // 1 per ring cell
     LBM_WALL_COMP_BUF_LINK_FLUX = 18, // 1 per link, int64
     LBM_WALL_COMP_BUF_MIX_FLUX = 19,  // 2 per mixing slot (em, ew), int64
-    LBM_WALL_COMP_BUF_NT = 20         // 1: nu~ of the Spalart-Allmaras model (first nodes: the
+    LBM_WALL_COMP_BUF_NT = 20,        // 1: nu~ of the Spalart-Allmaras model (first nodes: the
                                       // level's nt, which must not be null)
+    LBM_WALL_COMP_BUF_STRESS = 21     // 4: wall stress given to the node (docs/spec/wall_column.md):
+                                      // tau and its direction, lattice units; tau < 0 (as made):
+                                      // the wall law's
 };
 
 typedef struct lbm_wall_comp_cpu lbm_wall_comp_cpu;
@@ -471,6 +474,165 @@ int32_t lbm_wall_comp_gpu_set_rows_view(lbm_wall_comp_gpu* level, const lbm_comp
                                         int32_t device, void* stream, int32_t buf,
                                         const int64_t* rows, uint64_t n_rows, const void* src,
                                         uint64_t values);
+
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+// On every wall element a line of fine rows normal to the wall that solves the layer the cells
+// cannot hold. The columns advance after stage MACRO (and the exchange of M between devices) and
+// before stage WALL_FUNCTION: they read the cells around them, give back changes of the velocity
+// and nu~, and the wall stress of the nodes. The numbers are in lbm/wall_column.h; everything here
+// is in lattice units of the level of the wall.
+//
+// The wall level keeps a list of the cells they know: refs[k] >= 0 is a patch slot of the level
+// (patch * 64 + cell) that no table node lies in, refs[k] < 0 table node -1 - refs[k], and
+// LBM_WALL_COMP_CELL_AWAY a cell the level does not hold. A later call replaces it.
+enum {
+    LBM_WALL_COMP_CELL_VALUES = 6, // drho, ux, uy, uz, theta, nu~
+    LBM_WALL_COMP_CELL_BACK = 4    // change of ux, uy, uz; the new nu~
+};
+#define LBM_WALL_COMP_CELL_AWAY INT64_MIN
+int32_t lbm_wall_comp_cpu_set_cells(lbm_wall_comp_cpu* level, const int64_t* refs, uint64_t n);
+int32_t lbm_wall_comp_gpu_set_cells(lbm_wall_comp_gpu* level, const int64_t* refs, uint64_t n);
+// What the columns read of entries [begin, end) of the list: values[k][6] of entry k (those of a
+// cell away stay as they are). `values` is the array of the whole list, in the memory of the
+// level's device. The GPU functions are queued on the level's stream and do not wait.
+int32_t lbm_wall_comp_cpu_get_cells(const lbm_wall_comp_cpu* level, const lbm_comp_view* on,
+                                    const lbm_wall_comp_params* params, uint64_t begin,
+                                    uint64_t end, double* values);
+int32_t lbm_wall_comp_gpu_get_cells(lbm_wall_comp_gpu* level, lbm_gpu_comp* on,
+                                    const lbm_wall_comp_params* params, uint64_t begin,
+                                    uint64_t end, double* values);
+int32_t lbm_wall_comp_gpu_get_cells_view(lbm_wall_comp_gpu* level, const lbm_comp_view* on,
+                                         int32_t device, void* stream,
+                                         const lbm_wall_comp_params* params, uint64_t begin,
+                                         uint64_t end, double* values);
+// The changes back[k][4] into entry k of [begin, end): M, A and nu~, and with with_f the
+// populations at time t (the energy E stays). with_f = 0 for copies of another device's cells.
+// Ranges that do not overlap may run on several threads at the same time.
+int32_t lbm_wall_comp_cpu_put_cells(lbm_wall_comp_cpu* level, const lbm_comp_view* on,
+                                    const lbm_wall_comp_params* params, uint64_t begin,
+                                    uint64_t end, int32_t with_f, const double* back);
+int32_t lbm_wall_comp_gpu_put_cells(lbm_wall_comp_gpu* level, lbm_gpu_comp* on,
+                                    const lbm_wall_comp_params* params, uint64_t begin,
+                                    uint64_t end, int32_t with_f, const double* back);
+int32_t lbm_wall_comp_gpu_put_cells_view(lbm_wall_comp_gpu* level, const lbm_comp_view* on,
+                                         int32_t device, void* stream,
+                                         const lbm_wall_comp_params* params, uint64_t begin,
+                                         uint64_t end, int32_t with_f, const double* back);
+// The wall stress stress[i][4] (size, direction) into table node nodes[i] (buffer STRESS), i < n;
+// both arrays in the memory of the level's device. The GPU function is queued on `stream`.
+int32_t lbm_wall_comp_cpu_put_stress(lbm_wall_comp_cpu* level, const uint32_t* nodes,
+                                     const double* stress, uint64_t n);
+int32_t lbm_wall_comp_gpu_put_stress(lbm_wall_comp_gpu* level, void* stream,
+                                     const uint32_t* nodes, const double* stress, uint64_t n);
+
+// The columns a device works on, in its own numbers: sites (columns), shares, cells. Lists of
+// owner i are the entries [start[i], start[i + 1]).
+#define LBM_WALL_COLUMN_NONE 0xffffffffu
+enum {
+    LBM_WALL_COLUMN_FRAME = 13, // normal, two tangents, shape operator [2][2]
+    LBM_WALL_COLUMN_SIDE = 8,   // edge [2], gradient [2], rotation less the identity [2][2]
+    LBM_WALL_COLUMN_SHARE = 3,  // weight, offset [2]
+    LBM_WALL_COLUMN_GRID = 6    // height; distance to the row below; the inverse distances to the
+                                // rows below and above, of half their sum; inverse square height
+};
+typedef struct lbm_wall_columns_table {
+    int32_t n_rows;
+    int32_t law; // 0 fixed kinematic, 1 fixed dynamic viscosity, 2 Sutherland's law
+    // sites; cells whose values they read, the first n_under of them under the columns; wall
+    // nodes they give the stress of; entries of the lists
+    int64_t n_sites, n_cells, n_under, n_walls;
+    int64_t n_sides, n_tops, n_shares, n_weights, n_entries;
+    // half of the temperature given up per square of the velocity; viscosity, its reference
+    // temperature, Sutherland's S and 1 + S; nu~ over nu of the stream
+    double half, nu, theta_ref, suth, one_s, stream;
+    const double* grid;          // [6][n_rows]
+    const double* frame;         // [n_sites][13]
+    const uint8_t* ring;         // [n_sites] 0 and 1 give, 2 only solved, 3 only read; null: all
+                                 // give
+    const uint32_t* side_start;  // [n_sites + 1] neighbours along the wall
+    const uint32_t* side_site;   // the neighbour, LBM_WALL_COLUMN_NONE where the wall ends
+    const double* side;          // [n_sides][8]
+    const uint32_t* top_start;   // [n_sites + 1] where the top takes its values
+    const uint32_t* top_cell;
+    const double* top_w;
+    const uint32_t* share_start; // [n_sites + 1] the cells under a column
+    const uint32_t* share_cell;
+    const double* share;         // [n_shares][3]
+    const double* under;         // [n_under][4] normal, volume
+    const uint32_t* first_row;   // [n_under] the rows that make the mean of the cell
+    const uint32_t* weight_start; // [n_under + 1]
+    const double* weights;
+    const uint32_t* entry_start; // [n_under + 1] the sites over a cell and their shares, ascending
+    const uint32_t* entry_site;
+    const uint32_t* entry_share;
+    const uint32_t* wall_node;   // [n_walls] table node of the wall level
+    const uint32_t* wall_site;   // its own site, or LBM_WALL_COLUMN_NONE
+    const uint32_t* wall_cell;   // then the cell whose sites give its stress
+} lbm_wall_columns_table;
+
+typedef struct lbm_wall_columns_cpu lbm_wall_columns_cpu;
+typedef struct lbm_wall_columns_gpu lbm_wall_columns_gpu;
+
+// Bytes on a device of columns with the counts of `table` (its arrays are not read).
+int32_t lbm_wall_columns_bytes(const lbm_wall_columns_table* table, uint64_t* out);
+int32_t lbm_wall_columns_cpu_create(const lbm_wall_columns_table* table,
+                                    lbm_wall_columns_cpu** out);
+void lbm_wall_columns_cpu_destroy(lbm_wall_columns_cpu* columns);
+int32_t lbm_wall_columns_gpu_create(const lbm_wall_columns_table* table, int32_t device,
+                                    lbm_wall_columns_gpu** out);
+int32_t lbm_wall_columns_gpu_destroy(lbm_wall_columns_gpu* columns);
+
+// What the wall level reads and writes, in the memory of the device.
+typedef struct lbm_wall_columns_ports {
+    double* values;        // [n_cells][6], before a step
+    const double* back;    // [n_under][4], after a step that was not the first
+    const double* stress;  // [n_walls][4]
+    const uint32_t* nodes; // [n_walls]
+} lbm_wall_columns_ports;
+int32_t lbm_wall_columns_cpu_ports(lbm_wall_columns_cpu* columns, lbm_wall_columns_ports* out);
+int32_t lbm_wall_columns_gpu_ports(lbm_wall_columns_gpu* columns, lbm_wall_columns_ports* out);
+
+// The state of the sites `which` (what = ROWS: rows[k][3 n_rows], the two components of the
+// velocity and nu~), the values of the cells `which` (VALUES: [k][6]) or, `get` alone, what a step
+// gives the cells under the columns (GIVEN: [k][4]) and the wall nodes (FRICTION: [k][4]); all of
+// them fp64. The GPU functions are ordered on `stream` and wait for it.
+enum {
+    LBM_WALL_COLUMN_ROWS = 0,
+    LBM_WALL_COLUMN_VALUES = 1,
+    LBM_WALL_COLUMN_GIVEN = 2,
+    LBM_WALL_COLUMN_FRICTION = 3
+};
+int32_t lbm_wall_columns_cpu_get(const lbm_wall_columns_cpu* columns, int32_t what,
+                                 const uint32_t* which, uint64_t n, void* out);
+int32_t lbm_wall_columns_cpu_set(lbm_wall_columns_cpu* columns, int32_t what,
+                                 const uint32_t* which, uint64_t n, const void* data);
+int32_t lbm_wall_columns_gpu_get(lbm_wall_columns_gpu* columns, void* stream, int32_t what,
+                                 const uint32_t* which, uint64_t n, void* out);
+int32_t lbm_wall_columns_gpu_set(lbm_wall_columns_gpu* columns, void* stream, int32_t what,
+                                 const uint32_t* which, uint64_t n, const void* data);
+
+// The loops of a step in their order. START belongs to the first step of the columns alone, and
+// GIVE and those after it to every other step. The elements of a loop are independent.
+enum {
+    LBM_WALL_COLUMN_START = 0, // sites: the rows take the stream
+    LBM_WALL_COLUMN_AIR = 1,   // sites: density and pressure rise of the rows
+    LBM_WALL_COLUMN_SOLVE = 2, // sites: the change of the rows
+    LBM_WALL_COLUMN_ADD = 3,   // sites: the rows after the step
+    LBM_WALL_COLUMN_STRESS = 4, // walls
+    LBM_WALL_COLUMN_GIVE = 5,  // sites: what they give each cell under them
+    LBM_WALL_COLUMN_BACK = 6,  // cells
+    LBM_WALL_COLUMN_LEFT = 7,  // sites: the momentum this would add
+    LBM_WALL_COLUMN_EVEN = 8,  // cells: it goes back evenly
+    LBM_WALL_COLUMN_LOOPS = 9
+};
+int32_t lbm_wall_columns_cpu_count(const lbm_wall_columns_cpu* columns, int32_t loop,
+                                   int64_t* count);
+// Elements [begin, end) of a loop; ranges of one loop may run on several threads at once.
+int32_t lbm_wall_columns_cpu_run(lbm_wall_columns_cpu* columns, int32_t loop, int64_t begin,
+                                 int64_t end);
+// The whole step, queued on `stream`.
+int32_t lbm_wall_columns_gpu_step(lbm_wall_columns_gpu* columns, void* stream, int32_t first);
+// ==================== wall columns: end
 
 // ==================== ranges of a CPU stage (the host's threads): begin
 // The loops of a stage, in the order lbm_wall_comp_cpu_stage() runs them: the surfels (REFLECT),

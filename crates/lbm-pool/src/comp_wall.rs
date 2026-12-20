@@ -23,6 +23,11 @@
 //! ([`CompSlotFields::enable_sa`](crate::comp_move::CompSlotFields::enable_sa)), the table nodes
 //! get their `nu~` with [`CompWalls::set`] (`LBM_WALL_COMP_BUF_NT`), and on several devices the
 //! wall exchange carries `nu~` beside A and E.
+//!
+//! With wall columns (`docs/spec/wall_column.md`) a device solves the fluid beside the walls in
+//! its own memory after stage MACRO ([`ColumnPart`]): every column over a cell it holds, so that
+//! two devices solve those along their border twice and exchange only what these read at the
+//! start of a step.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -32,6 +37,8 @@ pub use lbm_kernels::wall_comp::{
     LBM_WALL_COMP_BUF_M, LBM_WALL_COMP_BUF_NT, LBM_WALL_COMP_STAGE_ENERGY, LBM_WALL_COMP_STAGE_FLUX,
     LBM_WALL_COMP_STAGE_SWAP, LbmWallCompParams, LbmWallCompTable,
 };
+pub use lbm_kernels::wall_column::ColumnTable;
+pub use lbm_kernels::wall_comp::{CELL_AWAY, CELL_VALUES};
 pub use lbm_kernels::wall_ffi::LbmWallTable;
 
 use crate::comp_step::{CompHook, CompMultiStep, CompStepExec};
@@ -79,7 +86,12 @@ pub trait CompWallExec: CompStepExec {
     /// # Safety
     /// Every array pointer of both tables points at the number of elements
     /// `docs/spec/wall_kernel.md` 3 and 8.9 give it for the tables' counts.
-    unsafe fn comp_wall_new(&mut self, table: &LbmWallTable, comp: &LbmWallCompTable, aa: bool) -> Result<Self::CompWall, KernelError>;
+    unsafe fn comp_wall_new(
+        &mut self,
+        table: &LbmWallTable,
+        comp: &LbmWallCompTable,
+        aa: bool,
+    ) -> Result<Self::CompWall, KernelError>;
 
     /// Stage `stage` (`LBM_WALL_COMP_STAGE_*`) on the level whose F is at `parity`.
     fn comp_wall_stage(
@@ -97,7 +109,80 @@ pub trait CompWallExec: CompStepExec {
     fn comp_wall_set_i64(&mut self, w: &mut Self::CompWall, f: &mut Self::CompStepFields, parity: u8, buf: i32, data: &[i64]) -> Result<(), KernelError>;
     fn comp_wall_get(&mut self, w: &mut Self::CompWall, f: &mut Self::CompStepFields, parity: u8, buf: i32) -> Result<Vec<f64>, KernelError>;
     fn comp_wall_get_i64(&mut self, w: &mut Self::CompWall, f: &mut Self::CompStepFields, parity: u8, buf: i32) -> Result<Vec<i64>, KernelError>;
+
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    /// The wall columns of `table` on the level, in place of those before, with rows of zero.
+    /// `refs`: where each of their cells lies: a pool slot of the level (`slot * 64 + cell`), a
+    /// table node (`-1 - i`) or not on the device ([`CELL_AWAY`]).
+    fn comp_wall_set_columns(&mut self, w: &mut Self::CompWall, table: &ColumnTable, refs: &[i64]) -> Result<(), KernelError>;
+    /// What the columns read of the level's cells, after stage MACRO.
+    fn comp_wall_read_columns(
+        &mut self,
+        w: &mut Self::CompWall,
+        f: &mut Self::CompStepFields,
+        parity: u8,
+        prm: &LbmWallCompParams,
+    ) -> Result<(), KernelError>;
+    /// Their step; the first one of the columns (`first`) gives them the stream and gives the
+    /// cells nothing.
+    fn comp_wall_step_columns(&mut self, w: &mut Self::CompWall, f: &mut Self::CompStepFields, parity: u8, first: bool) -> Result<(), KernelError>;
+    /// What they give back: the first `cells[0]` cells with their populations, the `cells[1]`
+    /// after them, copies of other devices' cells, without; and the stress of the table nodes.
+    fn comp_wall_write_columns(
+        &mut self,
+        w: &mut Self::CompWall,
+        f: &mut Self::CompStepFields,
+        parity: u8,
+        prm: &LbmWallCompParams,
+        cells: [u64; 2],
+    ) -> Result<(), KernelError>;
+    /// The rows of the columns `sites` ([`ColumnTable::row_len`] each) and the values of the
+    /// cells `cells` ([`CELL_VALUES`] each), after the queued passes.
+    fn comp_wall_get_columns(
+        &mut self,
+        w: &mut Self::CompWall,
+        f: &mut Self::CompStepFields,
+        parity: u8,
+        sites: &[u32],
+        cells: &[u32],
+    ) -> Result<(Vec<f64>, Vec<f64>), KernelError>;
+    #[allow(clippy::too_many_arguments)]
+    fn comp_wall_put_columns(
+        &mut self,
+        w: &mut Self::CompWall,
+        f: &mut Self::CompStepFields,
+        parity: u8,
+        sites: &[u32],
+        rows: &[f64],
+        cells: &[u32],
+        values: &[f64],
+    ) -> Result<(), KernelError>;
+    // ==================== wall columns: end
 }
+
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+/// The wall columns of a device: their table in the device's numbers and where their cells lie
+/// ([`CompWallExec::comp_wall_set_columns`]).
+#[derive(Clone, Debug, Default)]
+pub struct ColumnPart {
+    pub table: ColumnTable,
+    pub refs: Vec<i64>,
+    /// The first `with_f` cells get populations, the `copies` after them do not.
+    pub with_f: usize,
+    pub copies: usize,
+}
+
+/// The columns of a device in its step.
+struct DeviceColumns {
+    cells: [u64; 2],
+    /// Numbers of a column's state.
+    row_len: usize,
+    /// They have had their first step.
+    started: bool,
+    /// The slots with cells they read or change, ascending.
+    slots: Vec<u64>,
+}
+// ==================== wall columns: end
 
 /// The wall stages of level ℓ_w of a compressible step on the pool.
 pub struct CompWalls<W> {
@@ -113,6 +198,9 @@ pub struct CompWalls<W> {
     /// The F buffer of the wall stages: the parity of ℓ_w they expect (C-D25).
     cur: u8,
     in_regrid: bool,
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    columns: Option<DeviceColumns>,
+    // ==================== wall columns: end
 }
 
 impl<W> CompWalls<W> {
@@ -178,6 +266,7 @@ impl<W> CompWalls<W> {
             derived: d.clone(),
             cur: 0,
             in_regrid: false,
+            columns: None,
         })
     }
 
@@ -257,8 +346,25 @@ impl<W> CompWalls<W> {
             StepOp::Flip(k) if k == l => &[LBM_WALL_COMP_STAGE_SWAP],
             _ => return Ok(()),
         };
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        if self.columns.is_some() && matches!(op, StepOp::Macro(_)) {
+            self.read_columns(ex, f, ms)?;
+            return self.step_columns(ex, f, ms);
+        }
+        // ==================== wall columns: end
+        self.stages(ex, f, ms, stages)
+    }
+
+    /// Runs `stages` of the level at its present parity.
+    fn stages<E: CompWallExec<CompWall = W>>(
+        &mut self,
+        ex: &mut E,
+        f: &mut E::CompStepFields,
+        ms: &CompMultiStep,
+        stages: &[i32],
+    ) -> Result<(), KernelError> {
         let prm = self.params(ms);
-        let parity = ms.parity(l);
+        let parity = ms.parity(self.level);
         for &s in stages {
             ex.comp_wall_stage(&mut self.wall, f, parity, s, &prm)?;
             if s == LBM_WALL_COMP_STAGE_SWAP {
@@ -267,6 +373,91 @@ impl<W> CompWalls<W> {
         }
         Ok(())
     }
+
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    /// The wall columns of the device: from now on the stages before the collision take their
+    /// step after MACRO. They start anew ([`CompWalls::set_column_rows`] gives them a state).
+    /// Refuses parameters without the columns' height
+    /// ([`lbm_kernels::comp::CompParams::sigma_dist`]).
+    pub fn set_columns<E: CompWallExec<CompWall = W>>(&mut self, ex: &mut E, ms: &CompMultiStep, part: &ColumnPart) -> Result<(), KernelError> {
+        let who = "CompWalls::set_columns";
+        if ms.params(self.level).sigma_dist <= 0.0 {
+            return Err(KernelError::invalid(format!("{who}: level {} has no height of the columns (sigma_dist)", self.level)));
+        }
+        if part.with_f + part.copies > part.table.n_under() {
+            return Err(KernelError::invalid(format!(
+                "{who}: {} + {} cells get something, {} lie under the columns",
+                part.with_f,
+                part.copies,
+                part.table.n_under()
+            )));
+        }
+        ex.comp_wall_set_columns(&mut self.wall, &part.table, &part.refs)?;
+        let mut slots: Vec<u64> = part.refs.iter().filter(|&&x| x >= 0).map(|&x| x as u64 / CELLS).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        self.columns = Some(DeviceColumns {
+            cells: [part.with_f as u64, part.copies as u64],
+            row_len: part.table.row_len(),
+            started: false,
+            slots,
+        });
+        Ok(())
+    }
+
+    /// The rows of the columns `sites` of the device between steps, and whether the columns have
+    /// had their first step (`None` without columns).
+    pub fn column_rows<E: CompWallExec<CompWall = W>>(
+        &mut self,
+        ex: &mut E,
+        f: &mut E::CompStepFields,
+        sites: &[u32],
+    ) -> Result<Option<(Vec<f64>, bool)>, KernelError> {
+        let Some(c) = &self.columns else {
+            return Ok(None);
+        };
+        let rows = ex.comp_wall_get_columns(&mut self.wall, f, self.cur, sites, &[])?.0;
+        Ok(Some((rows, c.started)))
+    }
+
+    /// Replaces them; `started`: the columns have had their first step.
+    pub fn set_column_rows<E: CompWallExec<CompWall = W>>(
+        &mut self,
+        ex: &mut E,
+        f: &mut E::CompStepFields,
+        sites: &[u32],
+        rows: &[f64],
+        started: bool,
+    ) -> Result<(), KernelError> {
+        let Some(c) = &mut self.columns else {
+            return Err(KernelError::invalid("CompWalls::set_column_rows: no wall columns"));
+        };
+        ex.comp_wall_put_columns(&mut self.wall, f, self.cur, sites, rows, &[], &[])?;
+        c.started = started;
+        Ok(())
+    }
+
+    /// Stage MACRO, and what the columns read of the device's cells.
+    fn read_columns<E: CompWallExec<CompWall = W>>(&mut self, ex: &mut E, f: &mut E::CompStepFields, ms: &CompMultiStep) -> Result<(), KernelError> {
+        self.stages(ex, f, ms, &BEFORE_COLLISION[..1])?;
+        let prm = self.params(ms);
+        ex.comp_wall_read_columns(&mut self.wall, f, ms.parity(self.level), &prm)
+    }
+
+    /// The columns' step, what the device's cells get and the stress of its table nodes; then
+    /// the stages from WALL_FUNCTION to the collision.
+    fn step_columns<E: CompWallExec<CompWall = W>>(&mut self, ex: &mut E, f: &mut E::CompStepFields, ms: &CompMultiStep) -> Result<(), KernelError> {
+        let prm = self.params(ms);
+        let parity = ms.parity(self.level);
+        if let Some(c) = &mut self.columns {
+            let first = !std::mem::replace(&mut c.started, true);
+            ex.comp_wall_step_columns(&mut self.wall, f, parity, first)?;
+            let cells = if first { [0, 0] } else { c.cells };
+            ex.comp_wall_write_columns(&mut self.wall, f, parity, &prm, cells)?;
+        }
+        self.stages(ex, f, ms, &BEFORE_COLLISION[1..])
+    }
+    // ==================== wall columns: end
 
     /// Sets [`tree::LOCK_BAND`] on the nodes of the wall patches and their neighbours (the
     /// other lock bytes are left as they are): call it after the requests and before
@@ -485,6 +676,23 @@ pub trait CompWallPartExec: CompWallExec {
     ) -> Result<(), KernelError>;
 }
 
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+/// The walls' own exchange between stage MACRO and the columns' step: the values of the cells
+/// and the rows that a device's columns read of other devices.
+const COLUMNS: u32 = 1;
+
+/// What goes to or comes from another device there, in this device's numbers and in the order of
+/// the other side.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColumnRows {
+    pub peer: u32,
+    /// Cells of the table whose values move.
+    pub cells: Vec<u32>,
+    /// Columns whose rows move.
+    pub sites: Vec<u32>,
+}
+// ==================== wall columns: end
+
 /// The rows of the wall exchange with one other device (`lbm_wall::WallLink` seen from one
 /// side).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -505,6 +713,12 @@ pub struct WallPart {
     pub tiers: WallTiers,
     pub send: Vec<WallRows>,
     pub recv: Vec<WallRows>,
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    pub columns_send: Vec<ColumnRows>,
+    pub columns_recv: Vec<ColumnRows>,
+    /// The columns whose rows are the state between steps: every column on one device.
+    pub columns_own: Vec<u32>,
+    // ==================== wall columns: end
 }
 
 /// The wall stages of one device of a compressible step on several devices
@@ -610,6 +824,7 @@ impl<W> CompWallDevice<W> {
                 derived: d.clone(),
                 cur: 0,
                 in_regrid: false,
+                columns: None,
             },
             part,
             sa: ms.sa(),
@@ -681,6 +896,42 @@ impl<W> CompWallDevice<W> {
     }
 }
 
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+impl<W> CompWallDevice<W> {
+    /// What the columns of device `to` read of this one: the rows (not before their first step,
+    /// which takes none), then the values of the cells.
+    fn send_columns<E: CompWallPartExec<CompWall = W>>(&mut self, ex: &mut E, f: &mut E::CompStepFields, to: u32) -> Result<Vec<u8>, KernelError> {
+        let (Some(r), Some(c)) = (self.part.columns_send.iter().find(|r| r.peer == to), &self.walls.columns) else {
+            return Ok(Vec::new());
+        };
+        let sites: &[u32] = if c.started { &r.sites } else { &[] };
+        let (rows, values) = ex.comp_wall_get_columns(&mut self.walls.wall, f, self.walls.cur, sites, &r.cells)?;
+        let mut out = Vec::with_capacity(8 * (rows.len() + values.len()));
+        out.extend(rows.iter().chain(&values).flat_map(|v| v.to_le_bytes()));
+        Ok(out)
+    }
+
+    fn receive_columns<E: CompWallPartExec<CompWall = W>>(&mut self, ex: &mut E, f: &mut E::CompStepFields, from: u32, packed: &[u8]) -> Result<(), KernelError> {
+        let (Some(r), Some(c)) = (self.part.columns_recv.iter().find(|r| r.peer == from), &self.walls.columns) else {
+            return Err(KernelError::invalid(format!("CompWallDevice: wall columns from device {from}, which sends none")));
+        };
+        let sites: &[u32] = if c.started { &r.sites } else { &[] };
+        let n = sites.len() * c.row_len;
+        if packed.len() != 8 * (n + CELL_VALUES * r.cells.len()) {
+            return Err(KernelError::invalid(format!(
+                "CompWallDevice: {} bytes from device {from} for {} columns and {} cells",
+                packed.len(),
+                sites.len(),
+                r.cells.len()
+            )));
+        }
+        let numbers: Vec<f64> = packed.as_chunks().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
+        let (rows, values) = numbers.split_at(n);
+        ex.comp_wall_put_columns(&mut self.walls.wall, f, self.walls.cur, sites, rows, &r.cells, values)
+    }
+}
+// ==================== wall columns: end
+
 /// The walls on several devices (8.11): the stages of [`CompWalls::after`] one round at each
 /// of their points, and after SWAP the wall exchange (own exchange 0). One device through
 /// [`crate::comp_devices::step`] gives the bits of [`CompMultiStep::step_walls`].
@@ -690,10 +941,25 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for CompWallDevice<E::CompWall> {
     }
 
     fn rounds(&self, _ms: &CompMultiStep, at: HookPoint) -> u32 {
-        u32::from(self.op_at(at).is_some())
+        match self.op_at(at) {
+            // the columns' step waits for what they read of other devices
+            Some(StepOp::Macro(_)) if self.walls.columns.is_some() => 2,
+            op => u32::from(op.is_some()),
+        }
     }
 
     fn round(&mut self, ex: &mut E, f: &mut E::CompStepFields, ms: &CompMultiStep, at: HookPoint, round: u32) -> Result<Vec<HookExchange>, KernelError> {
+        // ==================== wall columns: begin (docs/spec/wall_column.md)
+        if self.walls.columns.is_some() && matches!(self.op_at(at), Some(StepOp::Macro(_))) && round < 2 {
+            return if round == 0 {
+                self.walls.read_columns(ex, f, ms)?;
+                Ok(vec![HookExchange::Own(COLUMNS)])
+            } else {
+                self.walls.step_columns(ex, f, ms)?;
+                Ok(Vec::new())
+            };
+        }
+        // ==================== wall columns: end
         let Some(op) = self.op_at(at).filter(|_| round == 0) else {
             return Err(KernelError::invalid(format!("CompWallDevice: no round {round} at {at:?}")));
         };
@@ -702,6 +968,9 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for CompWallDevice<E::CompWall> {
     }
 
     fn send(&mut self, ex: &mut E, f: &mut E::CompStepFields, tag: u32, to: u32) -> Result<Vec<u8>, KernelError> {
+        if tag == COLUMNS {
+            return self.send_columns(ex, f, to);
+        }
         if tag != 0 {
             return Err(KernelError::invalid(format!("CompWallDevice: own exchange {tag}")));
         }
@@ -723,6 +992,9 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for CompWallDevice<E::CompWall> {
     }
 
     fn receive(&mut self, ex: &mut E, f: &mut E::CompStepFields, tag: u32, from: u32, packed: &[u8]) -> Result<(), KernelError> {
+        if tag == COLUMNS {
+            return self.receive_columns(ex, f, from, packed);
+        }
         if tag != 0 {
             return Err(KernelError::invalid(format!("CompWallDevice: own exchange {tag}")));
         }
@@ -756,8 +1028,18 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for CompWallDevice<E::CompWall> {
     /// only when the part is made anew).
     fn sends_to(&self, to: u32) -> bool {
         self.part.send.iter().any(|r| r.peer == to && !r.rows.is_empty())
+            || self.part.columns_send.iter().any(|r| r.peer == to)
     }
     // ==================== own exchange peers: end
+
+    // ==================== wall columns: begin (docs/spec/wall_column.md)
+    /// The patches with cells of the columns: their values change between MACRO and the
+    /// collision.
+    fn touched(&self, l: usize) -> Vec<u64> {
+        let c = self.walls.columns.as_ref().filter(|_| l == self.walls.level);
+        c.map_or_else(Vec::new, |c| c.slots.clone())
+    }
+    // ==================== wall columns: end
 }
 
 // ==================== compressible walls on devices: end

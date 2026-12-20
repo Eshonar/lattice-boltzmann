@@ -766,6 +766,7 @@ fn runtime_key_table_matches_the_schema() {
                     || is_runtime_key(&e.key) && pattern_prefix(pattern.pattern, &e.key))
         });
         let unused_section = pattern.pattern.starts_with("rotating")
+            || pattern.pattern.starts_with("compressible.")
             || matches!(
                 pattern.pattern,
                 "output.slice"

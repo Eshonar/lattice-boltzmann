@@ -4,7 +4,6 @@
 //! out to the smallest acoustic threshold that fits; the indicator of the pool's own fields
 //! drives it; and the CPU with several splits and the GPU give the same plan and marks.
 
-use lbm_kernels::comp::CompParams;
 use lbm_mesh::{
     AdaptOptions, Bands, Domain, Limits, MeshError, PatchKey, Pinned, Regrid, RegridConfig, RegridInput,
     Thresholds, Topology, Tuning, adapt, regrid, regrid_pinned,
@@ -206,6 +205,8 @@ impl<E: PlanExec> Dev<E> {
             theta,
             ratio: cfg.coarsen_ratio,
             acoustic,
+            flow_level: i32::from(cfg.flow_level.min(cfg.decide.max_level)),
+            reserved: 0,
         };
         self.trial.plan_seed(v, 0, n, &a).unwrap();
         tree::decide(&mut self.trial, &self.d, &cfg.decide).unwrap();
@@ -312,6 +313,7 @@ fn plan_config(r: &RegridConfig, locked: bool) -> PlanConfig {
         target_fraction: r.tuning.target_fraction,
         coarsen_ratio: r.tuning.coarsen_ratio,
         refine_floor: r.refine_floor,
+        flow_level: r.max_level,
         tolerance: r.tolerance,
         hold_band: r.hold_band,
         max_evaluations: r.max_evaluations,
@@ -651,6 +653,95 @@ fn cpu_splits_and_gpu_agree() {
     }
 }
 
+/// The real patches of `t` on level `l`, sorted.
+fn leaves_of(t: &Topology, l: usize) -> Vec<u64> {
+    if l >= t.num_levels() {
+        return Vec::new();
+    }
+    let mut v: Vec<u64> = t.real_range(l).map(|p| t.morton()[p as usize]).collect();
+    v.sort_unstable();
+    v
+}
+
+/// Regrids from `t` with the flow indicator `eta` of every real patch until nothing changes.
+fn settle<E: PlanExec>(
+    mut dev: Dev<E>,
+    t: &Topology,
+    b: &Bands,
+    cfg: &PlanConfig,
+    eta: impl Fn(&Topology, PatchKey) -> f64,
+) -> Topology {
+    let mut t = t.clone();
+    for _ in 0..12 {
+        let mut v = vec![no_request(); t.num_patches()];
+        for l in 0..t.num_levels() {
+            for p in t.real_range(l) {
+                v[p as usize].eta = eta(&t, PatchKey::from_morton(l as u8, t.morton()[p as usize]));
+            }
+        }
+        let (p, _, s) = dev.step(&v, Some(&locks_of(&t, b)), cfg, None);
+        if p.unchanged() {
+            return t;
+        }
+        let mut leaves = Vec::new();
+        for l in 0..s.derived.n_levels() {
+            let r = s.derived.ranges[l];
+            for k in r[0]..r[1] {
+                leaves.push(PatchKey::from_morton(l as u8, s.nodes.key[s.patches[k as usize] as usize]));
+            }
+        }
+        t = Topology::from_leaves_with_holes(t.domain(), &leaves, &t.holes()).unwrap();
+    }
+    panic!("the grid did not settle");
+}
+
+/// With `flow_level` below the finest level (amr_pool.md 14.60, C-D92) the flow's demand fills
+/// the grid to that level and no further: the finer levels are those of the grid nothing asks
+/// anything of, the wall band and its steps down; and where the finer levels had spread over
+/// the flow they go back to that.
+#[test]
+fn levels_above_the_flow_s_are_for_the_bands() {
+    let b = ball_bands(6, true, [3.0; 3], 1.3, 3);
+    let t0 = b.base().clone();
+    let opts = DecideOptions {
+        max_level: 3,
+        min_level: 1,
+        buffer: 1,
+        locked: true,
+    };
+    let mut open = PlanConfig::new(opts, u64::MAX / 4);
+    open.refine_floor = 1.0;
+    assert_eq!(open.flow_level, 3);
+    let walls = PlanConfig { flow_level: 1, ..open };
+    // the half of the box the flow asks for
+    let half = |_: &Topology, k: PatchKey| if k.unit_box().0[0] < 3.0 { 2.0 } else { 0.0 };
+    let run = |t: &Topology, cfg: &PlanConfig, gpu: bool, asks: bool| {
+        let eta = |t: &Topology, k: PatchKey| if asks { half(t, k) } else { 0.0 };
+        let f = forest_of(t);
+        if gpu { settle(gpu_dev(&f), t, &b, cfg, eta) } else { settle(cpu_dev(&f, Split::serial()), t, &b, cfg, eta) }
+    };
+    let quiet = run(&t0, &open, false, false);
+    let spread = run(&t0, &open, false, true);
+    let count = |t: &Topology| (0..4).map(|l| leaves_of(t, l).len()).collect::<Vec<_>>();
+    println!("nothing asked {:?}, to level 3 {:?}", count(&quiet), count(&spread));
+    assert!(leaves_of(&spread, 3).len() > 2 * leaves_of(&quiet, 3).len());
+    for (from, name) in [(&t0, "from the first grid"), (&spread, "from the spread grid")] {
+        for gpu in [false, true] {
+            if gpu && !gpu_present() {
+                continue;
+            }
+            let got = run(from, &walls, gpu, true);
+            println!("to level 1 {name}: {:?}", count(&got));
+            for l in 2..4 {
+                assert!(leaves_of(&got, l) == leaves_of(&quiet, l), "{name}: level {l} differs from the walls' own");
+            }
+            // the demand is met to level 1
+            assert!(leaves_of(&got, 0).iter().all(|&m| half(&got, PatchKey::from_morton(0, m)) == 0.0), "{name}");
+            assert!(leaves_of(&got, 1).len() > leaves_of(&quiet, 1).len(), "{name}");
+        }
+    }
+}
+
 /// A plane pressure wave along x of 8 level-0 cells per wavelength in the pool's own fields:
 /// the indicator (CPU = GPU) asks one level more of every level-0 patch (d2 = 3.80) and keeps
 /// level 1 (d2 = 0.987); the plan refines exactly the level-0 patches and merges nothing, and
@@ -691,7 +782,7 @@ fn indicator_drives_the_plan() {
     let params = IndicatorParams {
         amp_min: eps * q_inf,
         cells_per_wave: 16.0,
-        comp: CompParams::default(),
+        ..IndicatorParams::default()
     };
     let n = s.derived.n_patches();
     let mut values = dev.ex.new_values(n).unwrap();

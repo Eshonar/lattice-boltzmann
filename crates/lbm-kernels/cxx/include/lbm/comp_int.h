@@ -5,10 +5,11 @@
 //
 // Every integer has 60 fractional bits (fixedpoint.md section 1 with S = W = 60). Sums wrap
 // in two's complement (ik::I64), products go through 128 bits and round to nearest, ties
-// toward +infinity (fx_mul), halving rounds ties to even. The scalars of a cell or a face
-// that are not sums over the 27 directions stay fp64 (spec 17.2) and come from the code of
-// step_comp.h, so they are the bits of the fp64 kernel; they enter the integers once,
-// through fix().
+// toward +infinity (fx_mul), halving rounds ties to even. The temperature, the entropy variable
+// and rho^(gamma - 1) of a cell are integers too (spec 17.3), and so is the interpolation of A
+// and nu~ at the departure point (spec 17.7); M holds their fp64 values. The other scalars of a
+// cell or a face that are not sums over the 27 directions stay fp64 (spec 17.2) and enter the
+// integers once, through fix().
 #pragma once
 
 #include "intk.h"
@@ -40,6 +41,20 @@ constexpr int64_t TWO_THIRDS = ratio(2, 3);
 constexpr int64_t FOUR_THIRDS = ratio(4, 3);
 constexpr int64_t FOUR_NINTHS = ratio(4, 9);
 constexpr int64_t INV27 = ratio(1, 27);
+
+// 1 / q for the denominators of gamma - 1 = p / q.
+LBM_HD LBM_INLINE int64_t inverse_of(int q) {
+    switch (q) {
+    case 1: return ONE;
+    case 2: return ONE >> 1;
+    case 3: return THIRD;
+    case 4: return ONE >> 2;
+    case 5: return ratio(1, 5);
+    case 6: return SIXTH;
+    case 7: return ratio(1, 7);
+    default: return ONE >> 3;
+    }
+}
 // lattice weights of the face, edge and corner directions
 constexpr int64_t W_FACE = ratio(2, 27);
 constexpr int64_t W_EDGE = ratio(1, 54);
@@ -225,6 +240,37 @@ LBM_HD LBM_INLINE I64 kinetic(I64 rho, const I64* u) {
 
 // ------------------------------------------------------------------ macroscopic pass
 
+// rho^(p / q) and its inverse by Newton's iteration on z = rho^(-p / q) without a division,
+//   z <- z + z (1 - rho^p z^q) / q,   rho^(p / q) = rho^p z^(q - 1)
+// (spec 17.3; 0 < p / q < 2 / 3). The products z^i rho^ceil(p i / q), which are
+// rho^(ceil(p i / q) - p i / q), stay below 2 for every density R1 lets through.
+LBM_HD LBM_INLINE void rho_powers(I64 rho, int p, int q, I64& y, I64& z) {
+    const int64_t part = inverse_of(q);
+    // the start: log2 rho = e + (m - 1) and 2^t = 2^floor(t) (1 + frac(t)), each with half its
+    // largest error taken off (1 / 23, one part in 33); five steps bring the 5 % left below 2^-60
+    const int e = (rho.v < ONE) + (rho.v < ONE / 2) + (rho.v < ONE / 4) + (rho.v < ONE / 8);
+    const I64 m((int64_t)((uint64_t)rho.v << e));
+    const I64 log2 = m - I64(ONE) - I64(e * ONE) + I64(ratio(1, 23));
+    const I64 t = -mul(log2, I64(p * part));
+    const int whole = (int)(t.v >> BITS);
+    const I64 one_frac((t.v & (ONE - 1)) + ONE);
+    const int64_t start = (one_frac - mul(one_frac, I64(ratio(1, 33)))).v;
+    z = I64(whole >= 0 ? (int64_t)((uint64_t)start << whole) : start >> -whole);
+    for (int step = 0; step <= 5; ++step) {
+        const I64 zr = mul(z, rho);
+        // up to z^(q - 1) rho^p: the exponent of rho grows where ceil(p i / q) does
+        y = zr;
+        int left = q - p;
+        for (int i = 2; i < q; ++i) {
+            left -= p;
+            y = mul(y, left < 0 ? zr : z);
+            if (left < 0) left += q;
+        }
+        if (step == 5) break;
+        z = z + mul(mul(z, I64(ONE) - mul(y, z)), I64(part));
+    }
+}
+
 // The macroscopic pass of one cell from its 27 stored deviations and its stored E and A
 // (spec 17.3); x is the centre of the cell (force.md 2.4), read only with LBM_FORCE_FIELD.
 LBM_HD LBM_INLINE lbm_comp_int_macro macro_of(const lbm_comp_params& prm, const I64* f,
@@ -238,40 +284,43 @@ LBM_HD LBM_INLINE lbm_comp_int_macro macro_of(const lbm_comp_params& prm, const 
     I64 vk[3], u[3];
     flags |= velocity(prm, cf, mo.m0, mo.j, qinv, vk, u);
     const I64 ke = kinetic(rho, vk);
-    const double gamma = prm.gamma;
-    const double rho_f = to_f64(rho.v);
-    const double rpow = rho_pow(rho_f, prm);
+    I64 power, inverse;
+    rho_powers(rho, prm.pow_p, prm.pow_q, power, inverse);
     lbm_comp_int_macro out;
-    bool from_e = false;
-    if (e != ENERGY_NONE) {
-        const int64_t d = wrap_sub(e, ke.v);
-        // a wrapped difference means an energy far outside the range: no internal energy
-        const bool wrapped = ((e ^ ke.v) & (e ^ d)) < 0;
-        if (!wrapped && d > 0) {
-            out.theta = to_f64(d) * (3.0 * (gamma - 1.0)) / rho_f;
-            out.a = out.theta / rpow;
-            out.e = e;
-            from_e = true;
+    out.rpow = to_f64(power.v);
+    const int64_t d = wrap_sub(e, ke.v);
+    // a wrapped difference means an energy far outside the range: no internal energy
+    const bool wrapped = ((e ^ ke.v) & (e ^ d)) < 0;
+    if (e != ENERGY_NONE && !wrapped && d > 0) {
+        // theta = 3 (gamma - 1) rho e / rho, A = theta / rho^(gamma - 1)
+        const int64_t g3 = 3 * prm.pow_p * inverse_of(prm.pow_q);
+        const I64 theta = over_rho(mul(I64(d), I64(g3)), qinv);
+        out.theta = to_f64(theta.v);
+        out.a = to_f64(mul(theta, inverse).v);
+        out.e = e;
+        // R6 (spec 17.5): the temperature up to 2, and the entropy variable that the face sums
+        // carry up to 3; compared before the products that may leave the format, the first on
+        // quarters
+        const int64_t quarter = mul(I64(d >> 2), I64(g3)).v;
+        if (theta.v <= 0 || quarter > (rho.v >> 1) || theta.v > (power + power + power).v) {
+            flags |= R6;
         }
-    }
-    if (!from_e) {
+    } else {
+        const double inner3 = 3.0 * (prm.gamma - 1.0);
         out.a = a_in;
-        out.theta = a_in * rpow;
-        const double inner = rho_f * out.theta / (3.0 * (gamma - 1.0));
+        out.theta = a_in * out.rpow;
         int64_t fi = 0;
         out.e = ENERGY_NONE;
-        if (fix(inner, fi)) {
+        if (fix(to_f64(rho.v) * out.theta / inner3, fi)) {
             const int64_t s = wrap_add(fi, ke.v);
             if (((fi ^ s) & (ke.v ^ s)) >= 0) out.e = s;
         }
+        if (!(out.theta > 0.0 && out.theta <= 2.0 && out.a <= 3.0)) flags |= R6;
     }
-    // R6 (spec 17.5): the temperature, and the entropy variable that the face sums carry
-    if (!(out.theta > 0.0 && out.theta <= 2.0 && out.a <= 3.0)) flags |= R6;
     out.drho = mo.m0.v;
     for (int k = 0; k < 3; ++k) out.u[k] = u[k].v;
     out.drho_f = to_f64(mo.m0.v);
     for (int k = 0; k < 3; ++k) out.u_f[k] = to_f64(u[k].v);
-    out.rpow = rpow;
     out.range = flags;
     out.reserved = 0;
     return out;
@@ -328,18 +377,27 @@ struct Coef {
 };
 
 // The coefficients from the fp64 scalars of the cell, R4 when one is outside its bound or not
-// representable (all coefficients zero then). omega1, omega2 and zeta are those of rates().
+// representable (all coefficients zero then). With omega1 = 1 / (3 nu / theta + 1/2) and
+// omega2 = 1 / ((9/2) zeta / (theta g_b) + 1/2) the stress coefficients are
+// theta / (3 omega1) = nu + theta / 6 and (2/9) theta g_b / omega2 = zeta + theta g_b / 9: a
+// division is left only in each rate. zeta receives the total bulk viscosity.
 LBM_HD LBM_INLINE uint32_t coefficients(const lbm_comp_params& prm,
-                                        const lbm_comp_int_scalars& s, Coef& k, double& omega1,
-                                        double& omega2, double& zeta) {
+                                        const lbm_comp_int_scalars& s, Coef& k, double& zeta) {
     const double nu_eff = s.nu + s.nu_t;
-    rates(prm, s.theta, nu_eff, s.zeta_a, omega1, omega2, zeta);
-    const double gb = bulk_factor(prm);
-    const double cs = s.theta / omega1 * (1.0 / 3.0);
-    const double cb = s.theta * gb / omega2 * (2.0 / 9.0);
-    const double hw1 = 0.5 * omega1;
-    const double hw2 = 0.5 * omega2;
-    const double th3 = (s.theta - 1.0) / 3.0;
+    const double tg = s.theta * bulk_factor(prm);
+    const double hw1 = s.theta / (nu_eff * 6.0 + s.theta);
+    const double cs = nu_eff + s.theta * (1.0 / 6.0);
+    double hw2, cb;
+    if (prm.omega2 > 0.0) {
+        hw2 = 0.5 * prm.omega2;
+        cb = tg / prm.omega2 * (2.0 / 9.0);
+        zeta = (cb - tg * (1.0 / 9.0)) + s.zeta_a;
+    } else {
+        zeta = prm.r_zeta * nu_eff + s.zeta_a;
+        hw2 = tg / (zeta * 9.0 + tg);
+        cb = zeta + tg * (1.0 / 9.0);
+    }
+    const double th3 = (s.theta - 1.0) * (1.0 / 3.0);
     bool ok = nu_eff <= NU_MAX && cb <= 2.0 && fabs(cb * s.trace) <= 0.5 && s.sigma >= 0.0 &&
               s.sigma <= 1.0 && fabs(s.source[0]) <= 0.25 && fabs(s.source[1]) <= 0.25 &&
               fabs(s.source[2]) <= 0.25 && hw1 > 0.0 && hw1 <= 1.0 && hw2 > 0.0 && hw2 <= 1.0;
@@ -539,8 +597,8 @@ LBM_HD LBM_INLINE uint32_t collide_scalars(const lbm_comp_params& prm, const I64
                                            const lbm_comp_int_scalars& s, const I64* g,
                                            const double* x, I64* f, lbm_comp_collision& info) {
     Coef k;
-    double omega1, omega2, zeta;
-    uint32_t flags = coefficients(prm, s, k, omega1, omega2, zeta);
+    double zeta;
+    uint32_t flags = coefficients(prm, s, k, zeta);
     CellForce cf;
     flags |= cell_force(prm, x, cf);
     int64_t work_e = 0;
@@ -552,24 +610,141 @@ LBM_HD LBM_INLINE uint32_t collide_scalars(const lbm_comp_params& prm, const I64
     return flags;
 }
 
+// ------------------------------------------------------------------ advection of A and nu~
+
+// Interpolation stencil of one axis (axis_stencil of step_comp.h in integers): nodes
+// i0 - 1 .. i0 + 2 with cubic Lagrange weights, the departure clipped to the bracket [-1, 1].
+struct Stencil {
+    int i0;
+    I64 w[4];
+};
+
+LBM_HD LBM_INLINE Stencil stencil_of(I64 d) {
+    int64_t i0 = d.v >> BITS;
+    int64_t t = d.v & (ONE - 1);
+    if (i0 < -1) {
+        i0 = -1;
+        t = 0;
+    } else if (i0 > 0) {
+        i0 = 0;
+        t = ONE;
+    }
+    const I64 at(t), m1 = at - I64(ONE), p1 = at + I64(ONE), m2 = m1 - I64(ONE);
+    const I64 a = mul(at, m1), b = mul(p1, m2);
+    Stencil s;
+    s.i0 = (int)i0;
+    s.w[0] = -mul(mul(a, m2), I64(SIXTH));
+    s.w[1] = half(mul(b, m1));
+    s.w[2] = -half(mul(b, at));
+    s.w[3] = mul(mul(a, p1), I64(SIXTH));
+    return s;
+}
+
+// The departure point d = -u + (u . grad) u / 2 of a cell; g null: -u.
+LBM_HD LBM_INLINE void departure(const I64* u, const I64* g, I64* d) {
+    for (int b = 0; b < 3; ++b) {
+        d[b] = -u[b];
+        if (g != nullptr) {
+            d[b] = d[b] + half(mul(u[0], g[b]) + mul(u[1], g[3 + b]) + mul(u[2], g[6 + b]));
+        }
+    }
+}
+
+// The values of N fields at the departure point d (spec 17.7): cubic interpolation over 4^3
+// nodes, one axis after the other, of the differences from the cell's own value; with clip[k]
+// limited to the 2^3 nodes around the point. node(dx, dy, dz, x) gives the fields of the node at
+// that offset (-2 .. 2) from the cell as integers.
+template <int N, class Node>
+LBM_HD LBM_INLINE void advect(const I64* d, const bool* clip, const Node& node, I64* out) {
+    const Stencil sx = stencil_of(d[0]), sy = stencil_of(d[1]), sz = stencil_of(d[2]);
+    int64_t own[N], lo[N], hi[N];
+    node(0, 0, 0, own);
+    I64 sum[N];
+    for (int k = 0; k < N; ++k) {
+        sum[k] = I64(0);
+        lo[k] = INT64_MAX;
+        hi[k] = INT64_MIN;
+    }
+    for (int kz = 0; kz < 4; ++kz) {
+        I64 plane[N];
+        for (int k = 0; k < N; ++k) plane[k] = I64(0);
+        for (int ky = 0; ky < 4; ++ky) {
+            I64 line[N];
+            for (int k = 0; k < N; ++k) line[k] = I64(0);
+            for (int kx = 0; kx < 4; ++kx) {
+                int64_t x[N];
+                node(sx.i0 - 1 + kx, sy.i0 - 1 + ky, sz.i0 - 1 + kz, x);
+                const bool inner = (kx == 1 || kx == 2) && (ky == 1 || ky == 2) &&
+                                   (kz == 1 || kz == 2);
+                for (int k = 0; k < N; ++k) {
+                    line[k] = line[k] + mul(sx.w[kx], I64(x[k]) - I64(own[k]));
+                    if (inner) {
+                        if (x[k] < lo[k]) lo[k] = x[k];
+                        if (x[k] > hi[k]) hi[k] = x[k];
+                    }
+                }
+            }
+            for (int k = 0; k < N; ++k) plane[k] = plane[k] + mul(sy.w[ky], line[k]);
+        }
+        for (int k = 0; k < N; ++k) sum[k] = sum[k] + mul(sz.w[kz], plane[k]);
+    }
+    for (int k = 0; k < N; ++k) {
+        int64_t a = (I64(own[k]) + sum[k]).v;
+        if (clip[k]) {
+            if (a < lo[k]) a = lo[k];
+            if (a > hi[k]) a = hi[k];
+        }
+        out[k] = I64(a);
+    }
+}
+
+// nu~ in the lattice units of the level times this is interpolated with three bits more: R4 of
+// nu + nu_t <= 3/16 keeps nu~ below 1/2 (nu~ / (nu + nu~ f_v1) <= 2.55), so eight times it and
+// the sums over the weights of three axes (1.25 each in magnitude) stay below 8.
+constexpr double NT_UNIT = 8.0;
+
+// A (and for N = 2 nu~ times `unit` = NT_UNIT sa_scale) of the cells around r, from M. `flags`
+// takes R6 for an A and R4 for a nu~ that has no integer, which counts as 0.
+template <int N>
+struct NodeOfLevel {
+    const View* v;
+    CellRef r;
+    double unit;
+    uint32_t* flags;
+    LBM_HD LBM_INLINE void operator()(int dx, int dy, int dz, int64_t* x) const {
+        const CellRef n = cell_at(*v, r.p, r.c, dx, dy, dz);
+        if (!energy_to_fix_many(mval(*v, n, MC_A), x[0])) {
+            x[0] = 0;
+            *flags |= R6;
+        }
+        if constexpr (N == 2) {
+            if (!scaled_to_fix(mval(*v, n, MC_NT), unit, x[1])) {
+                x[1] = 0;
+                *flags |= R4;
+            }
+        }
+    }
+};
+
 // Collision pass for one cell: the fp64 inputs of step_comp.h, the integer collision, the
-// push, and the new A (fp64, as the fp64 kernel computes it).
-template <int L, class N = NuHere>
+// push, and the new A and nu~: their advection in integers, what the sources add in fp64.
+template <int L, class N = MuHere>
 LBM_HD LBM_INLINE void collide_cell(const View& v, const lbm_comp_params& prm, patch_t p,
-                                    uint32_t c, const N& nu = N{}) {
+                                    uint32_t c, const N& visc = N{}) {
     const CellRef self{p, c};
     const Mac m = load_mac(v, self);
     const bool has_grad = has(prm, LBM_COMP_USE_GRAD);
     double G[9], grho[3];
     lbm_comp_extras ex;
-    cell_inputs(v, self, m, prm, has_grad, G, grho, ex, nu);
+    cell_inputs(v, self, m, prm, has_grad, G, grho, ex, visc);
     lbm_comp_int_scalars s;
     s.theta = ex.theta;
     s.nu = ex.nu;
     // with the Spalart-Allmaras model its eddy viscosity instead of WALE, as step_comp.h's
     // collide_cell; a nu~ that is not finite or too large ends in R4 through nu + nu_t
     const bool model = sa_on(prm);
-    s.nu_t = model ? sa::eddy_viscosity(sa_value(v, prm, self), ex.nu)
+    const double x0 = model ? sa_value(v, prm, self) : 0.0;
+    s.nu_t = model ? sa::eddy_viscosity(x0, ex.nu)
                    : (has_grad && prm.c_wale != 0.0) ? wale_ref(G, prm.c_wale) : 0.0;
     s.zeta_a = ex.zeta_a;
     s.sigma = ex.sigma;
@@ -599,12 +774,37 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const lbm_comp_params& prm, p
     // registers of a GPU thread for themselves (docs/spec/load_queue.md Q-D15)
     int64_t* dst = static_cast<int64_t*>(v.f_dst);
     for (int q = 0; q < Q; ++q) dst[post_at<L>(v, self, q)] = out[q].v;
-    // the step of nu~ in fp64, from M: the same operations as on the fp64 path
-    if (model && !sa_hold(prm)) sa_store(v, prm, self, sa_step_cubic(v, prm, self, m, G, ex.nu));
 
-    const double a_new = has(prm, LBM_COMP_ENTROPY)
-                             ? entropy_step(v, self, m, G, has_grad, ex, col, prm, nu)
-                             : m.a;
+    const bool entropy = has(prm, LBM_COMP_ENTROPY);
+    const bool eddies = model && !sa_hold(prm);
+    double a_new = m.a;
+    if (entropy || eddies) {
+        // A and nu~ go with the same point (the model needs LBM_COMP_SECOND_ORDER, comp_check.h)
+        I64 u[3], d[3], at[2];
+        for (int b = 0; b < 3; ++b) {
+            int64_t ub = 0;
+            if (!fix(m.u[b], ub)) {
+                ub = 0;
+                flags |= R2;
+            }
+            u[b] = I64(ub);
+        }
+        departure(u, has_grad && has(prm, LBM_COMP_SECOND_ORDER) ? g : nullptr, d);
+        const bool clip[2] = {has(prm, LBM_COMP_CLIP), true};
+        if (eddies) {
+            advect<2>(d, clip, NodeOfLevel<2>{&v, self, NT_UNIT * prm.sa_scale, &flags}, at);
+            const double advected = to_f64(at[1].v) * (1.0 / NT_UNIT);
+            sa_store(v, prm, self, sa_advance(v, prm, self, m, G, ex.nu, x0, advected));
+        } else {
+            advect<1>(d, clip, NodeOfLevel<1>{&v, self, 1.0, &flags}, at);
+        }
+        if (entropy) {
+            a_new = to_f64(at[0].v);
+            if (has(prm, LBM_COMP_HEAT) && has_grad) {
+                a_new += entropy_heat(v, self, m, G, col.nu_t, col.zeta, prm, visc);
+            }
+        }
+    }
     v.a[(size_t)p * PATCH_CELLS + c] = a_new;
     record(v.range, flags);
 }

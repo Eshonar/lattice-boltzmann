@@ -115,9 +115,12 @@ enum lbm_comp_range_flag {
 /* Turbulence model of the boundary layer (docs/spec/turbulence.md 9.2). */
 enum lbm_comp_sa {
     LBM_COMP_SA_OFF = 0,
-    LBM_COMP_SA_RANS = 1 /* Spalart-Allmaras without shielding: the eddy viscosity of every cell
-                            is nu~ f_v1 (the wall law's in the cells of a wall function), WALE
-                            is not used */
+    LBM_COMP_SA_RANS = 1, /* Spalart-Allmaras without shielding: the eddy viscosity of every cell
+                             is nu~ f_v1 (the wall law's in the cells of a wall function), WALE
+                             is not used */
+    LBM_COMP_SA_DDES = 2  /* the same with the length of DDES and the aligned shielding in place
+                             of the wall distance in the cells away from the wall nodes: the
+                             model in attached layers, its own subgrid model elsewhere (3.2) */
 };
 
 /* Parameters of the compressible operator and stepper (lbm_comp::CompParams), lattice
@@ -154,6 +157,9 @@ typedef struct lbm_comp_params {
     /* Spalart-Allmaras model, read only with sa != 0 */
     double sa_scale; /* 2^l on level l: nu~ of the level is sa_scale times the stored value */
     double sa_far;   /* nu~ of the free stream, lattice units of level 0 */
+    double sigma_dist; /* wall columns (docs/spec/wall_column.md): cells of the level nearer to a
+                          wall than this many of its cells take sigma = 0; 0: none (only with the
+                          model) */
     int32_t visc;    /* lbm_comp_visc */
     int32_t defect;  /* lbm_comp_defect */
     int32_t energy;  /* lbm_comp_energy */
@@ -298,6 +304,9 @@ typedef struct lbm_comp_int_face {
  *   writes the 27 post-collision deviations, the range bits R3, R4, R5 and, when out_work is
  *   not null, the work of the body force in the units of E (lbm_comp_collision::work_e).
  * x[3] (both) is the centre of the cell in level-0 cells, read only with LBM_FORCE_FIELD.
+ * advect: one field at the departure point of a cell with the velocity u[3] and the gradients
+ *   g[9] (or null: first order): nodes[125] are its values (60 bits) around the cell at
+ *   (dx + 2) + 5 (dy + 2) + 25 (dz + 2); clip: limited to the 2^3 nodes around the point.
  * carried: the carried part of the flux through a face normal to `axis`; post[27 q + o] and
  *   a_x[27 q + o] are the post-collision value of direction q and the entropy variable of
  *   the cell at offset o = (bx + 1) + 3 (by + 1) + 9 (bz + 1) from the cell the population
@@ -309,6 +318,8 @@ int32_t lbm_cpu_comp_int_collide_cell(const lbm_comp_params* params, const int64
                                       const lbm_comp_int_scalars* scalars, const int64_t* grad,
                                       const double* x, int64_t* out_df, uint32_t* out_range,
                                       int64_t* out_work);
+int32_t lbm_cpu_comp_int_advect(const int64_t* u, const int64_t* g, const int64_t* nodes,
+                                int32_t clip, int64_t* out);
 int32_t lbm_cpu_comp_int_carried(const lbm_comp_params* params, int32_t axis,
                                  const lbm_comp_int_face* face, const int64_t* post,
                                  const double* a_x, int64_t* out, int32_t* out_ok);

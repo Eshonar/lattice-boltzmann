@@ -15,6 +15,7 @@ use lbm_geom::{shapes, vec3};
 use lbm_io::{CheckpointStore, Config};
 use lbm_kernels::comp_open::Counters;
 use lbm_kernels::gpu_count;
+use lbm_mesh::PatchKey;
 use lbm_sim::Owner;
 use lbm_sim::comp::pool::{CompPoolRun, PatchState};
 use lbm_sim::comp::run_pool;
@@ -435,6 +436,56 @@ fn bodies_take_the_body_force_at_the_start_and_through_regrids() {
     }
 }
 
+/// The levels of the walls and the thresholds by distance in a run (amr_pool.md 14.60, 14.61): with
+/// the flow held to level 1 the finest level is that of a run whose flow asks for nothing; with
+/// thresholds that grow with the distance the patches far from the body merge and those beside
+/// it stay, and a length beyond the whole box gives the bits of the run without one.
+#[test]
+fn the_flow_s_levels_and_thresholds_leave_the_cells_at_the_walls() {
+    const STEPS: u64 = 16;
+    let dir = fresh_dir("comp_pool_walls_flow_levels");
+    let after = |keys: &str| {
+        let extra = format!("[compressible.amr]\nacoustic_threshold = 0.0\nmerge_ratio = 0.4\n{keys}");
+        let (_, mut config) = case(&dir, 2, 1.5, "wall_model", &extra, true);
+        // the thresholds decide, not the budget
+        config.amr.max_cells = Some(4_000_000);
+        let mut pool = built(&config, &dir, Owner::Cpu, 8);
+        let mut rs = Vec::new();
+        advance(&mut pool, &config, STEPS, &mut rs);
+        let last = rs.pop().unwrap();
+        println!("  {}: patches {:?}", keys.replace('\n', ", "), last.mesh);
+        last
+    };
+    // the patches of a level whose distance from the sphere's centre lies in a range, in m
+    let near = |r: &Record, level: u8, lo: f64, hi: f64| {
+        let w = 0.25 / f64::from(1u32 << level);
+        r.states
+            .as_ref()
+            .expect("an even step")
+            .iter()
+            .filter(|p| p.level == level)
+            .filter(|p| {
+                let c = PatchKey::from_morton(level, p.key).unit_box();
+                // one patch of padding beyond each open face
+                let x = |a: usize| 0.125 * (c.0[a] + c.1[a]) - [1.75, 0.5, 0.5][a];
+                let d = (x(0).powi(2) + x(1).powi(2) + x(2).powi(2)).sqrt();
+                d > lo + w && d <= hi
+            })
+            .count()
+    };
+    let quiet = after("flow_threshold = 0.5");
+    let open = after("flow_threshold = 0.004");
+    let held = after("flow_threshold = 0.004\nflow_max_level = 1");
+    assert!(open.mesh[2] > quiet.mesh[2], "the flow asks for level 2: {:?}", open.mesh);
+    assert_eq!(held.mesh[2], quiet.mesh[2], "level 2 is the walls' own");
+    assert!(held.mesh[1] > quiet.mesh[1], "level 1 follows the flow");
+    let far = after("flow_threshold = 0.004\nthreshold_distance = 100.0");
+    same(&open, &far, "a length beyond the box");
+    let grown = after("flow_threshold = 0.004\nthreshold_distance = 0.05");
+    assert_eq!(near(&grown, 2, 0.0, 0.14), near(&open, 2, 0.0, 0.14), "at the body");
+    assert!(near(&grown, 2, 0.3, 9.0) < near(&open, 2, 0.3, 9.0), "far from the body");
+}
+
 /// W4: refused: bodies whose refinement reaches the patches the open faces keep, and a checkpoint
 /// of the case without its bodies.
 #[test]
@@ -575,4 +626,26 @@ fn the_force_on_a_body_and_its_wall_surface() {
     assert_eq!(vtp, 2, "surface files at steps 4 and 8");
     assert!(dir.join("out").join("comp_pool_walls_wall.pvd").exists(), "the surface series");
     assert!(lines.iter().any(|l| l.contains("heat_flux")), "the log says heat_flux is left out");
+
+    // both intervals 0 at the start and set in the case file while the run goes on
+    let dir = fresh_dir("comp_pool_walls_e1_set");
+    let case_of = |forces: u64, surface: u64| {
+        let extra = format!("[output.forces]\ninterval = {forces}\n[output.surface]\ninterval = {surface}\nfields = [\"pressure\"]");
+        case_text(&dir.join("out"), 1, 1.5, "no_slip", &extra).replace("max_steps = 1000", "max_steps = 24")
+    };
+    let (path, _) = case(&dir, 1, 1.5, "no_slip", "", true);
+    std::fs::write(&path, case_of(0, 0)).unwrap();
+    let mut set = false;
+    run_pool(&path, run_options(Owner::Cpu), &mut |l| {
+        println!("{l}");
+        if !set && l.starts_with("start: ") {
+            std::fs::write(&path, case_of(1, 12) + "# set during the run\n").expect("the case file");
+            set = true;
+        }
+    })
+    .expect("run");
+    assert!(set, "the run logs its start");
+    let csv = std::fs::read_to_string(dir.join("out").join("forces.csv")).expect("forces.csv");
+    assert!(csv.lines().last().is_some_and(|l| l.starts_with("24,")), "rows up to step 24: {csv}");
+    assert!(dir.join("out").join("comp_pool_walls_wall.pvd").exists(), "the surface series");
 }

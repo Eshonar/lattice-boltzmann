@@ -25,6 +25,8 @@ struct lbm_wall_comp_cpu {
     std::vector<double> tau_w, rho_w, nu_w, theta_w, u_s, ring_nu_t;
     std::vector<double> sf_refl, sf_phi, sf_pu, sf_t, mix;
     std::vector<int64_t> mix_e, lk_flux;
+    std::vector<double> given;  // [n][4] the stress of the wall columns
+    std::vector<int64_t> cells; // the list of their cells
     bool aa = false;
     int cur = 0;
     // n_own, n_col, ring_own, ring_col (wall_kernel.md 8.11); the whole table at creation
@@ -117,6 +119,7 @@ wc::CBuffers buffers_view(lbm_wall_comp_cpu& w, const lbm_comp_view* on) {
     b.mix = w.mix.data();
     b.mix_e = w.mix_e.data();
     b.lk_flux = w.lk_flux.data();
+    b.given = w.given.data();
     return b;
 }
 
@@ -194,6 +197,7 @@ void* plain_buffer(lbm_wall_comp_cpu& w, int32_t buf) {
     case LBM_WALL_COMP_BUF_RING_NU_T: return w.ring_nu_t.data();
     case LBM_WALL_COMP_BUF_LINK_FLUX: return w.lk_flux.data();
     case LBM_WALL_COMP_BUF_MIX_FLUX: return w.mix_e.data();
+    case LBM_WALL_COMP_BUF_STRESS: return w.given.data();
     default: return nullptr;
     }
 }
@@ -469,6 +473,7 @@ extern "C" int32_t lbm_wall_comp_cpu_create(const lbm_wall_table* table,
     w->mix.assign((size_t)comp->n_slots * wc::MIX, 0.0);
     w->mix_e.assign((size_t)comp->n_slots * 2, 0);
     w->lk_flux.assign((size_t)comp->n_links, 0);
+    w->given.assign(n * 4, -1.0); // no stress is given
     w->tiers[0] = w->tiers[1] = table->n_nodes;
     w->tiers[2] = w->tiers[3] = comp->n_ring;
     *out = w;
@@ -573,6 +578,97 @@ extern "C" int32_t lbm_wall_comp_cpu_set_rows(lbm_wall_comp_cpu* level, const lb
     transfer_rows(*level, on, buf, rows, n_rows, const_cast<void*>(src), true);
     return LBM_OK;
 }
+
+// ==================== wall columns: begin (docs/spec/wall_column.md)
+namespace {
+
+template <class S>
+void put_cells(int32_t layout, const lbm::wall::Table& t, const wc::CBuffers& b,
+               const lbm_comp_params& prm, const S& st, const int64_t* refs, uint64_t begin,
+               uint64_t end, bool with_f, const double* back) {
+    for (uint64_t k = begin; k < end; ++k) {
+        const double* d = back + wc::CELL_BACK * k;
+        switch (layout) {
+        case LBM_COMP_LAYOUT_AA_EVEN:
+            wc::put_cell<lbm::comp::LAYOUT_AA_EVEN>(t, b, prm, st, refs[k], with_f, d);
+            break;
+        case LBM_COMP_LAYOUT_AA_ODD:
+            wc::put_cell<lbm::comp::LAYOUT_AA_ODD>(t, b, prm, st, refs[k], with_f, d);
+            break;
+        default:
+            wc::put_cell<lbm::comp::LAYOUT_TWO>(t, b, prm, st, refs[k], with_f, d);
+            break;
+        }
+    }
+}
+
+int check_cell_call(const lbm_wall_comp_cpu* level, const lbm_comp_view* on,
+                    const lbm_wall_comp_params* params, uint64_t begin, uint64_t end,
+                    const void* data, const char* who) {
+    if (int rc = check_on(level, on, who)) return rc;
+    if (int rc = wc::check_comp_params(params, who)) return rc;
+    if (params->comp.sa == LBM_COMP_SA_OFF) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the wall columns need the Spalart-Allmaras "
+                              "model", who);
+    }
+    if (int rc = wc::check_sa(params->comp, level->ccounts, on->nt && on->dist, who)) return rc;
+    return wc::check_cell_range(level->cells.size(), begin, end, data, who);
+}
+
+} // namespace
+
+extern "C" int32_t lbm_wall_comp_cpu_set_cells(lbm_wall_comp_cpu* level, const int64_t* refs,
+                                               uint64_t n) {
+    const char* who = "lbm_wall_comp_cpu_set_cells";
+    if (!level) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: null level", who);
+    if (int rc = wc::check_cells(level->counts, refs, n, who)) return rc;
+    level->cells.assign(refs, refs + n);
+    return LBM_OK;
+}
+
+extern "C" int32_t lbm_wall_comp_cpu_get_cells(const lbm_wall_comp_cpu* level,
+                                               const lbm_comp_view* on,
+                                               const lbm_wall_comp_params* params, uint64_t begin,
+                                               uint64_t end, double* values) {
+    const char* who = "lbm_wall_comp_cpu_get_cells";
+    if (int rc = check_cell_call(level, on, params, begin, end, values, who)) return rc;
+    const lbm::wall::Table t = table_view(*level);
+    const wc::CBuffers b = buffers_view(const_cast<lbm_wall_comp_cpu&>(*level), on);
+    for (uint64_t k = begin; k < end; ++k) {
+        wc::cell_values(t, b, params->comp, level->cells[k], values + wc::CELL_VALUES * k);
+    }
+    return LBM_OK;
+}
+
+extern "C" int32_t lbm_wall_comp_cpu_put_cells(lbm_wall_comp_cpu* level, const lbm_comp_view* on,
+                                               const lbm_wall_comp_params* params, uint64_t begin,
+                                               uint64_t end, int32_t with_f, const double* back) {
+    const char* who = "lbm_wall_comp_cpu_put_cells";
+    if (int rc = check_cell_call(level, on, params, begin, end, back, who)) return rc;
+    const lbm::wall::Table t = table_view(*level);
+    const wc::CBuffers b = buffers_view(*level, on);
+    const lbm_comp_params& prm = params->comp;
+    const int64_t* refs = level->cells.data();
+    if (!wc::fx_slots(prm)) {
+        put_cells(on->layout, t, b, prm, lbm::StorageFp64{}, refs, begin, end, with_f != 0, back);
+        return LBM_OK;
+    }
+    put_cells(on->layout, t, b, prm, lbm::StorageFx64(wc::slot_frac(prm)), refs, begin, end,
+              with_f != 0, back);
+    return LBM_OK;
+}
+
+extern "C" int32_t lbm_wall_comp_cpu_put_stress(lbm_wall_comp_cpu* level, const uint32_t* nodes,
+                                                const double* stress, uint64_t n) {
+    const char* who = "lbm_wall_comp_cpu_put_stress";
+    if (!level) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: null level", who);
+    if (int rc = wc::check_stress(level->counts, nodes, stress, n, who)) return rc;
+    for (uint64_t i = 0; i < n; ++i) {
+        wc::put_stress(level->given.data(), nodes[i], stress + 4 * i);
+    }
+    return LBM_OK;
+}
+// ==================== wall columns: end
 
 // ==================== ranges of a stage (the host's threads): begin
 // run_stage() one loop at a time and a range of it: the same element functions in the same

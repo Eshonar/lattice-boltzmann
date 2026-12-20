@@ -19,16 +19,33 @@ pub use ffi::LbmIndicatorOut as PatchIndicator;
 const CELLS: usize = 64;
 
 /// The settings of the indicator.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IndicatorParams {
     /// Acoustic amplitude threshold eps q_inf in lattice pressure units (p = rho theta / 3);
     /// 0 turns the acoustic demand off (no free stream).
     pub amp_min: f64,
     /// Cells per wavelength N that the acoustic demand keeps (12.3: 16).
     pub cells_per_wave: f64,
+    /// Weights of the relative density and temperature gradients beside the velocity's in the
+    /// flow indicator (12.1): 1 takes them as they are, 0 leaves the variable out.
+    pub rho_weight: f64,
+    pub theta_weight: f64,
     /// The shock sensor of the compressible model: `flags` (`SENSOR`, `DUCROS`), `gamma`,
     /// `sensor_s0` and `sensor_s1` are read; flags 0 turns it off.
     pub comp: CompParams,
+}
+
+impl Default for IndicatorParams {
+    /// No acoustic demand, no shock sensor, every variable of the flow indicator as it is.
+    fn default() -> Self {
+        IndicatorParams {
+            amp_min: 0.0,
+            cells_per_wave: 16.0,
+            rho_weight: 1.0,
+            theta_weight: 1.0,
+            comp: CompParams::default(),
+        }
+    }
 }
 
 impl IndicatorParams {
@@ -45,12 +62,15 @@ impl IndicatorParams {
     }
 
     pub(crate) fn raw(&self) -> Result<ffi::LbmIndicatorParams, KernelError> {
-        if !(self.cells_per_wave > 0.0) || !(self.amp_min >= 0.0) {
+        let weight = |w: f64| w >= 0.0 && w.is_finite();
+        if !(self.cells_per_wave > 0.0) || !(self.amp_min >= 0.0) || !weight(self.rho_weight) || !weight(self.theta_weight) {
             return Err(KernelError::invalid(format!("indicator: parameters {self:?}")));
         }
         Ok(ffi::LbmIndicatorParams {
             amp_min: self.amp_min,
             kappa2: self.kappa2(),
+            rho_weight2: self.rho_weight * self.rho_weight,
+            theta_weight2: self.theta_weight * self.theta_weight,
             comp: self.comp,
         })
     }

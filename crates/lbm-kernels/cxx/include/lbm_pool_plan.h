@@ -23,6 +23,10 @@ typedef struct lbm_pool_plan_args {
     double ratio;    // coarsen ratio: DEC_COK needs ratio > 0 and eta / ratio < theta
     double acoustic; // acoustic threshold a = (N / N_eff)^2 >= 1: DEC_SEED when d2 > a, no
                      // DEC_COK when 4 d2 > a (the patch keeps its level)
+    int32_t flow_level; // finest level the indicator refines to (C-D92): no DEC_SEED from it
+                        // on; a finer patch, there for a wall band, gets DEC_COK (ratio > 0)
+                        // whatever its values
+    int32_t reserved;   // 0
 } lbm_pool_plan_args;
 
 // ------------------------------------------------------------- CPU: one range per call

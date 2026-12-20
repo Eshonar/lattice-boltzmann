@@ -120,6 +120,10 @@ pub struct PlanConfig {
     pub coarsen_ratio: f64,
     /// Flow indicator values below this never trigger refinement.
     pub refine_floor: f64,
+    /// Finest level the indicator refines to, flow and acoustic (amr_pool.md 14.60, C-D92). Finer
+    /// patches, up to `decide.max_level`, are there for the wall bands alone: they merge whatever
+    /// their values where the bands' locks, the 2:1 closure and the buffer let them.
+    pub flow_level: u8,
     /// The flow search stops when the cells lie within this fraction below the target.
     pub tolerance: f64,
     /// The previous flow threshold is kept while its cells lie within this fraction below the
@@ -141,6 +145,7 @@ impl PlanConfig {
             target_fraction: 0.7,
             coarsen_ratio: 0.2,
             refine_floor: 0.0,
+            flow_level: decide.max_level,
             tolerance: 0.03,
             hold_band: 0.10,
             max_evaluations: 12,
@@ -171,12 +176,33 @@ impl PlanConfig {
         Ok(())
     }
 
-    fn can_refine(&self, level: usize) -> bool {
-        level < self.decide.max_level as usize && level + 1 >= self.decide.min_level as usize
+    /// The level the indicator refines to.
+    fn flow_level(&self) -> u8 {
+        self.flow_level.min(self.decide.max_level)
     }
 
+    /// Whether the thresholds decide the refinement of a patch of `level`.
+    fn can_refine(&self, level: usize) -> bool {
+        level < self.flow_level() as usize && level + 1 >= self.decide.min_level as usize
+    }
+
+    /// Whether the thresholds decide the merging of a patch of `level`.
     fn can_coarsen(&self, level: usize) -> bool {
-        level >= 1 && level >= self.decide.min_level as usize && self.coarsen_ratio > 0.0
+        level >= 1
+            && level >= self.decide.min_level as usize
+            && level <= self.flow_level() as usize
+            && self.coarsen_ratio > 0.0
+    }
+
+    /// The thresholds of one evaluation as the requests read them.
+    fn args(&self, theta: f64, acoustic: f64) -> PlanArgs {
+        PlanArgs {
+            theta,
+            ratio: self.coarsen_ratio,
+            acoustic,
+            flow_level: i32::from(self.flow_level()),
+            reserved: 0,
+        }
     }
 }
 
@@ -282,18 +308,10 @@ struct Candidates {
 }
 
 impl<E: PlanExec> Search<'_, E> {
-    fn args(&self, theta: f64, acoustic: f64) -> PlanArgs {
-        PlanArgs {
-            theta,
-            ratio: self.cfg.coarsen_ratio,
-            acoustic,
-        }
-    }
-
     /// Cells of the mesh that the thresholds lead to, counted on the trial tree.
     fn count(&mut self, theta: f64, acoustic: f64) -> Result<u64, KernelError> {
         self.trial.copy_nodes_from(self.main)?;
-        let a = self.args(theta, acoustic);
+        let a = self.cfg.args(theta, acoustic);
         self.trial.plan_seed(self.values, 0, self.n_patches, &a)?;
         tree::decide(&mut *self.trial, self.derived, &self.cfg.decide)?;
         // a mesh whose nodes a trial tree of fixed size cannot hold (amr_pool.md 14.39, C-D49)
@@ -753,11 +771,7 @@ pub fn plan<E: PlanExec>(
                 acoustic,
             },
             cells,
-            PlanArgs {
-                theta,
-                ratio,
-                acoustic,
-            },
+            cfg.args(theta, acoustic),
         ),
         None => {
             // Nothing evaluated fits: no requests, the old mesh stays.
@@ -770,9 +784,8 @@ pub fn plan<E: PlanExec>(
                 },
                 cells_before,
                 PlanArgs {
-                    theta: f64::INFINITY,
                     ratio: 0.0,
-                    acoustic: f64::INFINITY,
+                    ..cfg.args(f64::INFINITY, f64::INFINITY)
                 },
             )
         }
