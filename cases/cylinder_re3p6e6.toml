@@ -1,0 +1,289 @@
+# Circular cylinder in cross-flow at Re_D 3.6e6, M 0.3: the separation of a turbulent boundary
+# layer from a smooth wall and the wake behind it, with the Spalart-Allmaras model as a DDES
+# (docs/spec/turbulence.md 3.2, the aligned shielding, "sa-ddes") and without shielding ("sa").
+#
+# 2026-12-18 (user's question 07:58 KST, whether a cylinder would be a better test than the
+# plate; run on the user's word 08:00, the airfoil run stopped at its step 459). First started at
+# 09:12 with M 0.2 and a span of 2 D: the grid grew to 6.8e7 cells by step 22 and a step to
+# 118 s (3 to 4 days for the run); the user changed it at 09:59 to a span of 0.5 D and M 0.3.
+# Its files are in runs/cylinder_re3p6e6_m02_span2. The second start (10:00, theta 1) stopped by
+# itself at step 176 (see [compressible]); its files are kept apart.
+#
+# Why this case: the wing of rae2822_case10 shows no separation behind its shock, where the
+# experiment has one. On a cylinder the place where the layer leaves the wall is decided by the
+# model and the wall law on a smooth wall under a pressure rise that the body itself makes
+# (no body force, unlike tests/adverse.rs of lbm-wall), and the wake behind it is where the
+# shielding must let the eddies free. Run it twice, `model = "sa"` and `model = "sa-ddes"`.
+#
+# Reference: Achenbach, J. Fluid Mech. 34 (1968) 625-639, pressure and skin friction around the
+# cylinder up to Re 5e6 in a pressurised tunnel (the separation angle from the skin friction);
+# Travin, Shur, Strelets, Spalart, Flow Turbul. Combust. 63 (2000) 293-313, DES of this flow.
+# The numbers to compare with are to be read from those papers before the comparison. The
+# Reynolds number is past the drag crisis: the layer is turbulent before it separates, which is
+# what a model without transition (SA from the stagnation point) can represent. Below the
+# crisis the layer separates laminar, near 80 degrees, and this model cannot give that.
+#
+# Diameter D = 1 m (the "chord" of the STL tool), centre at x = 0.5, y = 0. All quantities in SI
+# units; step counts are steps of level 0.
+
+[case]
+name = "cylinder_re3p6e6"
+output_dir = "runs/cylinder_re3p6e6"
+
+[reference]
+length = 1.0                   # m, the diameter
+velocity = 102.09              # m/s: M 0.3 at a sound speed of 340.3 m/s
+sound_speed = 340.3            # m/s
+
+# Re_D = U D / nu = 3.6e6. At M 0.3 the fastest air over the shoulders is about twice the free
+# stream, M 0.6: no shock (user decision 2026-12-18 09:59: M 0.3 is enough; it was 0.2). With
+# the acoustic scaling and theta 0.55 one free-stream passage of D is 52.7 steps of level 0.
+[fluid]
+density = 1.2                  # kg/m^3
+viscosity = 2.8358e-5          # m^2/s: 102.09 * 1 / 3.6e6                                     [runtime]
+bulk_viscosity_ratio = 0.6                                                                    # [runtime]
+
+# Integer path (the default, A-D1). Steps 815 to 1296 ran in an arithmetic of 32-bit words that
+# was taken out again on 2026-12-19 (compressible.md 17.10): the checkpoints that are left, of
+# steps 1280 and 1296, can only be read by a program of before that day.
+# theta 0.55 as on the wing (compressible.md 9): the
+# axial instability of u + c >= about 1 (lattice units) starts at a local Mach number of about
+# 0.46 with theta 1, and the shoulders reach 0.6 to 0.7. The run of 10:00 with theta 1 grew
+# stripes along x above the shoulders at 100-120 degrees from step 168 (u + c = 1.05) and left
+# the integer range at step 176 (density near 0, 5-9 cells off the wall). With theta 0.55 the
+# lattice velocity unit is 672 m/s and u + c stays below 0.85 up to local Mach 0.75.
+[compressible]
+theta = 0.55
+
+[compressible.amr]
+# From step 303 on (user decision 2026-12-18 16:50): with the defaults (4e-4, merge ratio 0.1 of
+# quality 1) the finest level covered everything to 2 D from the wall. The ripples of the level
+# boundaries themselves (about 7e-4 of the dynamic pressure) asked for finer cells, and what had
+# been refined once could not merge again (amr_pool.md 14.58).
+flow_threshold = 0.02          # as in rae2822_case10 (user decision 2026-12-09, C-D67)      [runtime]
+acoustic_threshold = 5e-3      # amplitude of the pressure waves followed / dynamic pressure [runtime]
+merge_ratio = 0.4              # merge below this times the thresholds, below 0.5            [runtime]
+
+# Box: 80 D across around the centre, span 0.5 D (user decision 2026-12-18 09:59; 2 D before).
+# The finest cells are D/256 (max_level 5 from dx0 = D/8): the first node is at y+ of about 270
+# and the layer is 4 to 5 cells thick where it separates, as on the wing near its shock (3 to 8
+# cells) - the situation to be tested. D/512 is the next step if this one holds.
+# Level 0: 640 x 640 x 4 cells: the span holds one patch of level 0, which sets dx0.
+[domain]
+min = [-39.5, -40.0, -0.25]
+max = [40.5, 40.0, 0.25]
+dx0 = 0.125                    # D/8
+periodic = [false, false, true]
+
+[frame]
+free_stream = [102.09, 0.0, 0.0]   # m/s                                                       [runtime]
+
+[startup]
+ramp_time = 0.04898            # s, 5 D/U                                                     [runtime]
+
+[boundary.xmin]
+type = "far_field"
+
+[boundary.xmin.layer]
+kind = "sponge"
+thickness = 10.0               # m, 10 D
+attenuation = 1.25
+
+[boundary.xmax]
+type = "outflow"
+
+[boundary.xmax.layer]
+kind = "sponge"
+thickness = 10.0
+attenuation = 1.25
+
+[boundary.ymin]
+type = "far_field"
+
+[boundary.ymin.layer]
+kind = "sponge"
+thickness = 10.0
+attenuation = 1.25
+
+[boundary.ymax]
+type = "far_field"
+
+[boundary.ymax.layer]
+kind = "sponge"
+thickness = 10.0
+attenuation = 1.25
+
+[boundary.zmin]
+type = "periodic"
+
+[boundary.zmax]
+type = "periodic"
+
+# The cylinder, z = -2 ... 2 m (wider than the box: the end caps are outside it). Made with
+#   cargo run -p lbm-geom --release --example airfoil_stl -- circle cases/geometry/cylinder_span4.stl --tol 1e-6 --z0 -2 --z1 2
+# (1576 corners, every facet within 1e-6 D of the circle).
+[[geometry]]
+name = "cylinder"
+file = "geometry/cylinder_span4.stl"
+scale = 1.0
+rotate = [0.0, 0.0, 0.0]
+translate = [0.0, 0.0, 0.0]
+surface = "wall_model"
+
+[amr]
+max_level = 5                  # D/256
+memory_gb = 111.6              # as in rae2822_case10: no cap below the memory               [runtime]
+quality = 1.0                                                                                 # [runtime]
+buffer_width = 1                                                                              # [runtime]
+regrid_interval = [2]
+
+[collision]
+sigma = 0.98                                                                                  # [runtime]
+wale_constant = 0.325          # not used with a turbulence model                              [runtime]
+
+# "sa-ddes": the aligned shielding (turbulence.md 3.2, form (d)); "sa": without shielding.
+[turbulence]
+model = "sa-ddes"
+
+# Pictures every 8 steps (0.15 of a passage of D). The wake on the mid-span plane
+# at 4 pixels per finest cell, the span seen from above (plane y = 0) to show whether the eddies
+# are three-dimensional, both as filled contours in the rainbow colours with automatic ranges,
+# each with and without the cells' edges (user decisions 2026-12-09, 12-11, 12-17).
+[[output.slice]]
+name = "vorticity_wake"
+plane = "z"
+position = 0.0
+field = "vorticity_z"
+range = "auto"
+colormap = "rainbow"
+grid = true
+interval = 8
+pixel_size = 0.00390625        # m, D/256
+scale = 4
+max_side = 8192
+window = [-0.5, 7.0, -2.0, 2.0]
+
+[[output.slice]]
+name = "vorticity_wake_nomesh"
+plane = "z"
+position = 0.0
+field = "vorticity_z"
+range = "auto"
+colormap = "rainbow"
+grid = false
+interval = 8
+pixel_size = 0.00390625
+scale = 4
+max_side = 8192
+window = [-0.5, 7.0, -2.0, 2.0]
+
+[[output.slice]]
+name = "eddy_viscosity_wake"
+plane = "z"
+position = 0.0
+field = "eddy_viscosity"
+range = "auto"
+colormap = "rainbow"
+grid = true
+interval = 8
+pixel_size = 0.00390625
+scale = 4
+max_side = 8192
+window = [-0.5, 7.0, -2.0, 2.0]
+
+[[output.slice]]
+name = "eddy_viscosity_wake_nomesh"
+plane = "z"
+position = 0.0
+field = "eddy_viscosity"
+range = "auto"
+colormap = "rainbow"
+grid = false
+interval = 8
+pixel_size = 0.00390625
+scale = 4
+max_side = 8192
+window = [-0.5, 7.0, -2.0, 2.0]
+
+[[output.slice]]
+name = "vorticity_span"
+plane = "y"
+position = 0.0
+field = "vorticity_magnitude"
+range = "auto"
+colormap = "rainbow"
+grid = true
+interval = 8
+pixel_size = 0.00390625
+scale = 4
+max_side = 8192
+window = [1.0, 7.0, -0.25, 0.25]
+
+[[output.slice]]
+name = "vorticity_span_nomesh"
+plane = "y"
+position = 0.0
+field = "vorticity_magnitude"
+range = "auto"
+colormap = "rainbow"
+grid = false
+interval = 8
+pixel_size = 0.00390625
+scale = 4
+max_side = 8192
+window = [1.0, 7.0, -0.25, 0.25]
+
+[[output.slice]]
+name = "grid_wake"
+plane = "z"
+position = 0.0
+field = "level"
+range = [0.0, 5.0]
+colormap = "rainbow"
+grid = true
+interval = 40
+pixel_size = 0.00390625
+scale = 1
+max_side = 8192
+window = [-5.0, 20.0, -6.0, 6.0]
+
+# C_p and the skin friction around the cylinder: the separation angle.
+[output.surface]
+interval = 8                                                                                  # [runtime]
+fields = ["pressure_coefficient", "wall_shear_stress", "y_plus"]                              # [runtime]
+compress = true                                                                               # [runtime]
+
+[output.vtk]
+interval = 0                                                                                  # [runtime]
+
+[checkpoint]
+interval = 128                 # level-0 steps: 2.4 passages of D                             [runtime]
+keep = 2                                                                                      # [runtime]
+
+# 40 passages of D: the ramp and about 10 passages to settle, then about 8 periods of the
+# shedding (a Strouhal number near 0.25-0.3 past the crisis) to average over. 2108 steps.
+[run]
+max_time = 0.3918              # s, 40 D/U (D/U = 9.795 ms)                                   [runtime]
+
+[devices]
+cpu_threads = 48
+gpus = [0]
+fine_levels = "pools"
+
+[devices.balance]
+host_memory_gb = 90.0
+enabled = false                                                                               # [runtime]
+window = 20                                                                                   # [runtime]
+tolerance = 0.1                                                                               # [runtime]
+
+# The values of the mid-span plane for the record page (.claude/skills/run-page), one ParaView
+# image file every 8 steps, runs/cylinder_re3p6e6/slice_data/wake_<step>.vti, one pixel a
+# finest cell (D/256), for the page the user asked for on 2026-12-18 09:54.
+[[output.slice_data]]
+name = "wake"
+plane = "z"
+position = 0.0
+fields = ["velocity", "pressure", "vorticity_z", "eddy_viscosity"]
+interval = 8
+pixel_size = 0.00390625
+window = [-0.5, 7.0, -2.0, 2.0]

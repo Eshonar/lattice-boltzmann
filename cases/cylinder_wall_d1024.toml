@@ -1,0 +1,131 @@
+# Circular cylinder at Re_D 3.6e6, M 0.3 (as cylinder_re3p6e6.toml) with the cells at the wall
+# alone at D/1024 and the wake at D/256 at most, on a span of 0.25 D: how the place of separation
+# depends on the size of the wall cells, and a case to compare the speed of devices with.
+# How to build, run and report it: docs/bench_cylinder_d1024.md.
+#
+# Run it on one GPU alone with LBM_SIM_OWNER=gpu. It needs about 21 GiB of GPU memory (estimated,
+# not run yet in int64) and 17 GiB of host memory. D/512 and D/256 are the same file with
+# max_level 5 or 4 (and pixel_size
+# 0.001953125 or 0.00390625).
+
+[case]
+name = "cylinder_wall_d1024"
+output_dir = "runs/cylinder_wall_d1024"
+
+[reference]
+length = 1.0                   # m, the diameter D
+velocity = 102.09              # m/s: M 0.3
+sound_speed = 340.3
+
+[fluid]
+density = 1.2
+viscosity = 2.8358e-5          # m^2/s: Re_D 3.6e6
+bulk_viscosity_ratio = 0.6
+
+[compressible]
+theta = 0.55
+arithmetic = "int64"           # the default (compressible.md 17.10)
+
+[compressible.amr]
+flow_threshold = 0.02
+acoustic_threshold = 5e-3
+merge_ratio = 0.4
+flow_max_level = 4             # the flow is refined to D/256; finer levels are for the wall (amr_pool.md 14.60)
+
+[domain]
+min = [-8.0, -8.0, -0.125]     # span 0.25 D
+max = [16.0, 8.0, 0.125]
+dx0 = 0.0625                   # D/16
+periodic = [false, false, true]
+
+[frame]
+free_stream = [102.09, 0.0, 0.0]
+
+[startup]
+ramp_time = 0.04898            # s, 5 D/U: the start-up ends at step 527
+
+[boundary.xmin]
+type = "far_field"
+[boundary.xmin.layer]
+kind = "sponge"
+thickness = 3.0
+attenuation = 1.25
+
+[boundary.xmax]
+type = "outflow"
+[boundary.xmax.layer]
+kind = "sponge"
+thickness = 3.0
+attenuation = 1.25
+
+[boundary.ymin]
+type = "far_field"
+[boundary.ymin.layer]
+kind = "sponge"
+thickness = 3.0
+attenuation = 1.25
+
+[boundary.ymax]
+type = "far_field"
+[boundary.ymax.layer]
+kind = "sponge"
+thickness = 3.0
+attenuation = 1.25
+
+[boundary.zmin]
+type = "periodic"
+[boundary.zmax]
+type = "periodic"
+
+[[geometry]]
+name = "cylinder"
+file = "geometry/cylinder_span4.stl"
+scale = 1.0
+rotate = [0.0, 0.0, 0.0]
+translate = [0.0, 0.0, 0.0]
+surface = "wall_model"
+
+[amr]
+max_level = 6                  # the wall: 6 = D/1024, 5 = D/512, 4 = D/256
+memory_gb = 60.0               # budget of the cells, more than the case takes
+quality = 1.0
+buffer_width = 1
+regrid_interval = [4]
+
+[collision]
+sigma = 0.98
+wale_constant = 0.325
+
+[turbulence]
+model = "sa-ddes"
+
+[output.forces]
+interval = 2
+reference_area = 0.25
+
+[output.surface]
+interval = 80
+fields = ["pressure_coefficient", "wall_shear_stress", "y_plus"]
+compress = true
+
+[output.vtk]
+interval = 0
+
+[checkpoint]
+interval = 0                   # only the one at the end of the run
+
+[run]
+max_time = 0.10422             # s, 1120 steps; `max_steps = 20` in its place for a measurement of speed
+
+[devices]
+cpu_threads = 48               # cutting the walls at the start; the cores of the machine
+gpus = [0]
+
+[[output.slice_data]]
+name = "wake"
+plane = "z"
+position = 0.0
+fields = ["velocity", "pressure", "vorticity_z", "eddy_viscosity"]
+interval = 80
+pixel_size = 0.0009765625      # D/1024: the finest cell
+window = [-0.25, 1.75, -0.75, 0.75]
