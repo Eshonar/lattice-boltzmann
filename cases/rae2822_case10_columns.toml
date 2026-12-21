@@ -34,13 +34,27 @@ bulk_viscosity_ratio = 0.6                                                      
 theta = 0.55
 arithmetic = "int64"
 
-# The regrids (amr_pool.md 12, 14.41): the acoustic demand (4e-4 of the dynamic pressure at 16
-# cells per wavelength, the defaults) and the flow indicator, which refines only where the
-# velocity changes by more than 2 % of the free stream across one cell (user decision
-# 2026-12-09, C-D67: 2 % is the velocity whose dynamic pressure is the acoustic 4e-4). The cell
-# budget (amr.memory_gb) bounds the refinement from above only.
+# The regrids (amr_pool.md 12, 14.41, 14.58): the acoustic demand follows pressure waves of 5e-3
+# of the dynamic pressure at 16 cells per wavelength, and the flow indicator refines where the
+# velocity changes by more than 7 % of the free stream across one cell: 0.07 is the velocity whose
+# dynamic pressure is the acoustic 5e-3, the rule of C-D67 that paired 2 % with 4e-4. Narrowed,
+# and the flow refined up to the level of the walls, on the user's word 2026-12-21 11:47 and 11:52
+# KST from step 464. Before (0.02, 4e-4, merge 0.1 of quality 1, flow_max_level 4) the grid was
+# full from step about 240: the regrids held a blanket of c/256 cells within a chord of the wing
+# that could not merge again, and the shock and the wake got no finer cells. The cell budget
+# (amr.memory_gb) bounds the refinement from above only.
 [compressible.amr]
-flow_threshold = 0.02          # velocity difference of neighbouring cells / free stream speed
+flow_threshold = 0.07          # velocity difference of neighbouring cells / free stream speed [runtime]
+acoustic_threshold = 5e-3      # amplitude of the pressure waves followed / dynamic pressure  [runtime]
+merge_ratio = 0.4              # merge below this times the thresholds, below 0.5, as on the  [runtime]
+                               # cylinder (2026-12-18): what was refined can merge again
+# Levels (amr_pool.md 14.60, 14.61): the flow is refined up to c/1024, the level of the walls
+# (flow_max_level was 4 from step 98 to the change above). With no level above the flow's,
+# devices.fine_levels = "walls_first" places as "pools" (14.63). Beyond one chord from the wing
+# the thresholds of the flow grow with the distance, as what a vortex does to the wing falls off
+# with it.
+flow_max_level = 6             # = amr.max_level                                              [runtime]
+threshold_distance = 1.0       # m, the chord                                                 [runtime]
 
 # Box: half width 145 c around the mid-chord in x and y, span 0.25 c.
 # Sizing (docs/reports/rae2822_case10.md): 80 % of host memory + GPU memory is 130.5 GB, at
@@ -185,8 +199,11 @@ wale_constant = 0.325                                                           
 # boundary layer had no turbulent mixing with the subgrid model alone and separated from the
 # trailing edge forward (docs/reports/rae2822_boundary_layer.md). 12 B more per cell (338 B).
 # A checkpoint written without the model continues with nu~ at its free stream value, 3 nu.
+# User decision 2026-12-22 05:45: the model as a DDES (turbulence.md 3.2) from chk 795 on, so
+# that separated flow and the wake take the cell edge as the length (an LES there); the
+# attached boundary layer and the wall columns stay the model without shielding.
 [turbulence]
-model = "sa"
+model = "sa-ddes"
 wall_columns = true            # columns of fine rows on the walls (docs/spec/wall_column.md)
 
 # Images every 8 steps of level 0 (512 steps of the finest level), on the mid-span plane
@@ -499,12 +516,14 @@ max_time = 0.1176              # s, 30 convective times (c/U = 3.92 ms)         
 [devices]
 cpu_threads = 48               # 48 of the 64 logical cores
 gpus = [0]
-fine_levels = "pools"          # the levels above 0 stay on the faster device while its pool
-                               # holds them (amr_pool.md 14.48, C-D77). Measured in this run
-                               # 2026-12-10: with every level above 0 on the GPU a step took
-                               # 34.4 s; with 7 % of their work on the CPU (Rule P by speed,
-                               # after the GPU's speed was measured at half) 52.9 s, the two
-                               # devices passing 16 GB a step at the cut through level 6
+fine_levels = "walls_first"    # the patches of the walls take the pool of the faster device
+                               # before those of the flow, so the patches the flow adds do not
+                               # push the wall off the GPU: the levels above flow_max_level
+                               # (amr_pool.md 14.63, C-D95) and on the walls' level the wall
+                               # region (14.64, C-D96, from step 535; with flow_max_level = 6
+                               # the region alone). Within each group as "pools" (14.48, C-D77):
+                               # the faster device first, as much as its pool holds. It was
+                               # "pools" up to step 98 (2026-12-20)
 
 # The compressible run reads the memory keys (amr_pool.md 14.39, C-D49) and `enabled` (14.55,
 # C-D87): the pool of every device is made once from the memory it may take, and Rule P places
