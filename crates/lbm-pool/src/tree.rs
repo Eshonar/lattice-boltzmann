@@ -281,6 +281,10 @@ impl Nodes {
             cuts_old: std::ptr::null(),
             n_devices: 1,
             cut_levels: 0,
+            own_keys: std::ptr::null(),
+            n_own: 0,
+            own_level: 0,
+            own_top: 0,
         }
     }
 
@@ -364,6 +368,13 @@ pub trait TreeExec {
     /// (`amr_pool.md` 8.2); a new tree is the only device.
     fn placement(&self) -> &Placement;
     fn set_placement(&mut self, p: Placement) -> Result<(), KernelError>;
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    /// The own set of this tree ([`crate::multi::OwnSet`]): the patch list of its level lists
+    /// the patches of the set and the others in the order its cuts take them, and every
+    /// placement set on the tree of several devices carries it. A new tree has none.
+    fn own(&self) -> Option<&crate::multi::OwnSet>;
+    fn set_own(&mut self, own: Option<crate::multi::OwnSet>) -> Result<(), KernelError>;
+    // ==================== own set of a level: end
     // ==================== fixed pools: begin (amr_pool.md 14.39, C-D49)
     /// Whether the data slots are a pool of fixed size: a round the free slots do not cover
     /// fails ([`pool_full`]) instead of growing the pool. A new tree grows.
@@ -810,19 +821,42 @@ fn outline<E: TreeExec>(ex: &mut E, tbox: &TreeBox, who: &str) -> Result<(Vec<u6
     ex.map(ffi::LBM_POOL_MAP_GHOST_SETUP, List::Levels, 0, n_tree, &args)?;
 
     // Patch list: per level real, ghost (from the leaves one level up), covered.
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    // On the level of the own set every role lists the patches of the set and the others
+    // apart, in the order the cuts of the level take them (`OwnSet::cut_key`).
+    let own = ex.own().map(|o| (o.level(), o.top()));
+    let passes = |l: usize, all: i32, of_set: i32, rest: i32| -> Vec<i32> {
+        match own {
+            Some((ol, top)) if ol == l => {
+                if top {
+                    vec![rest, of_set]
+                } else {
+                    vec![of_set, rest]
+                }
+            }
+            _ => vec![all],
+        }
+    };
+    // ==================== own set of a level: end
     let mut ranges = Vec::with_capacity(nl);
     let mut at = 0u64;
     for l in 0..nl {
         let (b, n) = span(l);
         let r0 = at;
-        at += ex.select(ffi::LBM_POOL_SEL_REAL, List::Levels, b, n, List::Patches, at)?;
+        for pass in passes(l, ffi::LBM_POOL_SEL_REAL, ffi::LBM_POOL_SEL_REAL_OWN, ffi::LBM_POOL_SEL_REAL_REST) {
+            at += ex.select(pass, List::Levels, b, n, List::Patches, at)?;
+        }
         let r1 = at;
         if l > 0 {
             let (bu, nu) = span(l - 1);
-            at += ex.select(ffi::LBM_POOL_SEL_GHOST, List::Levels, bu, nu, List::Patches, at)?;
+            for pass in passes(l, ffi::LBM_POOL_SEL_GHOST, ffi::LBM_POOL_SEL_GHOST_OWN, ffi::LBM_POOL_SEL_GHOST_REST) {
+                at += ex.select(pass, List::Levels, bu, nu, List::Patches, at)?;
+            }
         }
         let r2 = at;
-        at += ex.select(ffi::LBM_POOL_SEL_COVERED, List::Levels, b, n, List::Patches, at)?;
+        for pass in passes(l, ffi::LBM_POOL_SEL_COVERED, ffi::LBM_POOL_SEL_COVERED_OWN, ffi::LBM_POOL_SEL_COVERED_REST) {
+            at += ex.select(pass, List::Levels, b, n, List::Patches, at)?;
+        }
         ranges.push([r0, r1, r2, at]);
     }
     // Ghost rows, then the markers of the real rows.

@@ -1301,6 +1301,220 @@ fn p_t18_every_level_by_itself_gives_the_bits_of_one_device() {
 }
 // ==================== every level by itself: end
 
+// ==================== the levels of the walls first: begin (amr_pool.md 14.63, C-D95)
+/// What the devices own per level, `[device][level]`, in a run of [`walls_first_against_one`].
+struct OwnedByLevel {
+    /// With the levels of the walls first, at the start and after the last step.
+    start: Vec<Vec<u64>>,
+    end: Vec<Vec<u64>>,
+    /// By the pools alone on the same pools, at the start.
+    by_pools: Vec<Vec<u64>>,
+}
+
+/// The sphere with the flow held to level 1 on two devices with `devices.fine_levels =
+/// "walls_first"` against one device: the faster device, with a pool of `slots_0` slots, takes
+/// the levels above 1 before level 1.
+fn walls_first_against_one(
+    config: &mut Config,
+    dir: &Path,
+    want: &[Record],
+    name: &str,
+    devices: &[PoolDevice],
+    fast: usize,
+    slots_0: u64,
+) -> OwnedByLevel {
+    let steps = want.len();
+    let mut speeds = [1.0, 1.0];
+    speeds[fast] = 50.0;
+    let mut slots = [2 * BUDGET_PATCHES, 2 * BUDGET_PATCHES];
+    slots[fast] = slots_0;
+    let what = format!("{name}, the faster device with {slots_0} slots");
+    let placed = |config: &Config| {
+        let placing = Placing::Given {
+            speeds: &speeds,
+            slots: &slots,
+        };
+        CompPoolRun::new_placed(config, devices, placing, Some(2), dir).expect("devices")
+    };
+    config.devices.fine_levels = lbm_io::config::FineLevels::Pools;
+    let by_pools = placed(config).owned_by_level();
+    config.devices.fine_levels = lbm_io::config::FineLevels::WallsFirst;
+    let mut run = placed(config);
+    config.devices.fine_levels = lbm_io::config::FineLevels::Speed;
+    println!("  {what}: {}", run.devices_summary());
+    let start = run.owned_by_level();
+    let mut got = Vec::new();
+    for k in 0..steps {
+        advance(&mut run, config, 1, &mut got);
+        same(&got[k], &want[k], &format!("{what}, step {}", k + 1));
+    }
+    let end = run.owned_by_level();
+    println!(
+        "  {what}: {steps} steps with {} regrids of which {} moved the cuts; owned per level at the start {start:?}, now {end:?}, \
+         by the pools alone at the start {by_pools:?}: the bits of one device",
+        run.regrids(),
+        run.recuts(),
+    );
+    assert_eq!(run.back_offs(), (0, 0), "{what}: the patches fit the pools");
+    OwnedByLevel { start, end, by_pools }
+}
+
+/// P-T21 (`amr_pool.md` 14.63, C-D95): with `devices.fine_levels = "walls_first"` and the flow
+/// held to level 1 the faster device takes the levels of the walls before level 1, through
+/// regrids, and the run is the one of one device. With the walls on level 2 and on levels 2 and
+/// 3. A pool that holds the levels of the walls: the slower device owns none of their patches,
+/// and with the walls on level 2 it owns patches of level 1 (the cut of the flow goes through
+/// that level). A pool that does not hold the levels of the walls: the cut goes through them
+/// and the faster device owns no patch of level 1, where by the pools alone it owns some. The
+/// faster device first and last in the list; two CPUs, and the GPU with the CPU.
+#[test]
+fn p_t21_the_levels_of_the_walls_first_give_the_bits_of_one_device() {
+    let _beside = beside();
+    let dir = fresh_dir("comp_pool_devices_t21");
+    // the pools of the faster device: one that holds the levels of the walls, one that does not
+    let pools = |key: &str, default: [u64; 2]| -> [u64; 2] {
+        let given = std::env::var(key).unwrap_or_default();
+        let given: Vec<u64> = given.split(',').filter_map(|x| x.parse().ok()).collect();
+        if given.len() == 2 { [given[0], given[1]] } else { default }
+    };
+    let cases = [(2u8, 12usize, pools("P_T21_SLOTS_2", [2200, 1500])), (3, 8, pools("P_T21_SLOTS_3", [6200, 3000]))];
+    for (max_level, steps, slots) in cases {
+        let mut config = sphere_case(&dir, max_level);
+        config.compressible.as_mut().expect("a compressible case").amr.flow_max_level = Some(1);
+        let mut one = one_device(&config, &dir);
+        let mut want = Vec::new();
+        advance(&mut one, &config, steps as u64, &mut want);
+        assert!(one.regrids() >= 2, "max_level {max_level}: regrids");
+        println!(
+            "  max_level {max_level}, one device: real patches per level {:?}, patches per level {:?} after {steps} steps",
+            one.real_patches(),
+            one.owned_by_level()[0]
+        );
+        let mut sets = vec![
+            ("two CPUs, the first the faster".to_string(), vec![PoolDevice::Cpu; 2], 0usize),
+            ("two CPUs, the last the faster".to_string(), vec![PoolDevice::Cpu; 2], 1),
+        ];
+        if gpu_present() {
+            sets.push(("GPU + CPU".to_string(), vec![PoolDevice::Gpu(0), PoolDevice::Cpu], 0));
+        }
+        for (name, devices, fast) in sets {
+            let name = format!("max_level {max_level}, {name}");
+            let slow = 1 - fast;
+            // the levels of the walls fit the faster device
+            let o = walls_first_against_one(&mut config, &dir, &want, &name, &devices, fast, slots[0]);
+            assert!(o.end[slow][2..].iter().all(|&n| n == 0), "{name}: the slower device owns patches of the levels of the walls");
+            assert!(max_level > 2 || o.end[slow][1] > 0, "{name}: the faster device holds all of level 1");
+            // they do not fit: the cut goes through them and level 1 is on the slower device
+            let o = walls_first_against_one(&mut config, &dir, &want, &name, &devices, fast, slots[1]);
+            assert!(o.end[slow][2..].iter().any(|&n| n > 0), "{name}: the faster device holds the levels of the walls");
+            assert_eq!((o.start[fast][1], o.end[fast][1]), (0, 0), "{name}: the faster device owns patches of level 1");
+            assert!(o.by_pools[fast][1] > 0, "{name}: by the pools alone the faster device owns no patch of level 1 either");
+        }
+    }
+}
+// ==================== the levels of the walls first: end
+
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+/// P-T22 (`amr_pool.md` 14.64, C-D96): with `devices.fine_levels = "walls_first"` and the flow
+/// refined to the walls' level (no level above the flow's) the wall region of the finest level
+/// is placed apart from the rest of it: the faster device takes it first, and the run is the
+/// one of one device, through regrids. A pool of the faster device that holds the region and
+/// half of the rest of the levels above 0: the slower device owns no patch of the region; one
+/// that holds half of the region: the slower device owns some, and on the finest level the
+/// faster one owns patches of the region alone. (How many the faster one owns then is the
+/// rounds' matter, C-D52: with copies of more slots than its pool they leave it none, also by
+/// the pools alone, an open finding of 14.64.) The faster device first and last in the list
+/// (the region at the start and at the end of the curve); two CPUs, and the GPU with the CPU.
+#[test]
+fn p_t22_the_wall_region_first_gives_the_bits_of_one_device() {
+    let _beside = beside();
+    let dir = fresh_dir("comp_pool_devices_t22");
+    let max_level = 2u8;
+    let steps = 12usize;
+    let mut config = sphere_case(&dir, max_level);
+    config.compressible.as_mut().expect("a compressible case").amr.flow_max_level = Some(max_level);
+    let mut one = one_device(&config, &dir);
+    let mut want = Vec::new();
+    advance(&mut one, &config, steps as u64, &mut want);
+    assert!(one.regrids() >= 2, "regrids");
+    let fine: u64 = one.owned_by_level()[0][1..].iter().sum();
+    let mut sets = vec![
+        ("two CPUs, the first the faster".to_string(), vec![PoolDevice::Cpu; 2], 0usize),
+        ("two CPUs, the last the faster".to_string(), vec![PoolDevice::Cpu; 2], 1),
+    ];
+    if gpu_present() {
+        sets.push(("GPU + CPU".to_string(), vec![PoolDevice::Gpu(0), PoolDevice::Cpu], 0));
+    }
+    for (name, devices, fast) in sets {
+        let slow = 1 - fast;
+        // the size of the region, from a run whose faster pool holds everything
+        let mut speeds = [1.0, 1.0];
+        speeds[fast] = 50.0;
+        let region = {
+            let placing = Placing::Given {
+                speeds: &speeds,
+                slots: &[2 * BUDGET_PATCHES, 2 * BUDGET_PATCHES],
+            };
+            config.devices.fine_levels = lbm_io::config::FineLevels::WallsFirst;
+            let run = CompPoolRun::new_placed(&config, &devices, placing, Some(2), &dir).expect("devices");
+            config.devices.fine_levels = lbm_io::config::FineLevels::Speed;
+            run.owned_of_own_set().expect("an own set").1
+        };
+        assert!(region > 0 && region < fine, "{name}: a region of {region} of {fine} patches above level 0");
+        for (what, slots_0) in [("the region and more", (region + fine) / 2), ("half of the region", region / 2)] {
+            let what = format!("{name}, a faster pool for {what} ({slots_0} slots)");
+            let mut slots = [2 * BUDGET_PATCHES, 2 * BUDGET_PATCHES];
+            slots[fast] = slots_0;
+            let placed = |config: &Config| {
+                let placing = Placing::Given {
+                    speeds: &speeds,
+                    slots: &slots,
+                };
+                CompPoolRun::new_placed(config, &devices, placing, Some(2), &dir).expect("devices")
+            };
+            config.devices.fine_levels = lbm_io::config::FineLevels::Pools;
+            let by_pools = placed(&config).owned_by_level();
+            config.devices.fine_levels = lbm_io::config::FineLevels::WallsFirst;
+            let mut run = placed(&config);
+            config.devices.fine_levels = lbm_io::config::FineLevels::Speed;
+            println!("  {what}: {}", run.devices_summary());
+            let (start, _) = run.owned_of_own_set().expect("an own set");
+            let at_start = run.owned_by_level();
+            let mut got = Vec::new();
+            for k in 0..steps {
+                advance(&mut run, &config, 1, &mut got);
+                same(&got[k], &want[k], &format!("{what}, step {}", k + 1));
+            }
+            let (end, _) = run.owned_of_own_set().expect("an own set");
+            println!(
+                "  {what}: {steps} steps with {} regrids of which {} moved the cuts; the region of {region} patches owned \
+                 {start:?} at the start, {end:?} now; owned per level {:?}, by the pools alone at the start {by_pools:?}: \
+                 the bits of one device",
+                run.regrids(),
+                run.recuts(),
+                run.owned_by_level()
+            );
+            // the region first: of the finest level the faster device owns patches of the rest only
+            // when the slower one owns no patch of the region
+            let lw = usize::from(max_level);
+            for (when, own, by_level) in [("start", &start, &at_start), ("end", &end, &run.owned_by_level())] {
+                let rest_fast = by_level[fast][lw] - own[fast];
+                assert!(
+                    own[slow] == 0 || rest_fast == 0,
+                    "{what}, {when}: the faster device owns {rest_fast} patches of the rest, the slower {} of the region",
+                    own[slow]
+                );
+            }
+            if slots_0 > region {
+                assert_eq!((start[slow], end[slow]), (0, 0), "{what}: the slower device owns patches of the region");
+            } else {
+                assert!(start[slow] > 0 && end[slow] > 0, "{what}: the faster device holds the whole region");
+            }
+        }
+    }
+}
+// ==================== own set of a level: end
+
 // ==================== start benchmark: begin (docs/spec/load_queue.md, Q-D10)
 /// P-T19 (`docs/spec/load_queue.md` Q-D10): a GPU whose memory ends before its time does, with
 /// the CPU as the home of a lane of load movement. The run measures the speeds and the ways of

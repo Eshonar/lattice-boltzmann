@@ -1877,6 +1877,13 @@ pub enum FineLevels {
     /// where a pool binds. Every substep of every level then takes the devices the same time.
     /// A patch and the patch that covers it may lie on different devices.
     Levels,
+    /// By the pools as `Pools`, the levels above the flow's first (`docs/spec/amr_pool.md`
+    /// 14.63, C-D95). With `compressible.amr.flow_max_level` below `amr.max_level` the levels
+    /// above it hold the band at the walls and the steps down from it, whose patches are not
+    /// computed away from their device. They take the pools first, with one cut among them;
+    /// the levels of the flow take the slots that are left, with a cut of their own. Without
+    /// such levels it is `Pools`.
+    WallsFirst,
 }
 
 // ==================== start benchmark: begin (docs/spec/load_queue.md, Q-D10)

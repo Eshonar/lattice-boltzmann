@@ -33,14 +33,76 @@ pub use ffi::{
     LBM_POOL_NEED_STEP as NEED_STEP,
 };
 
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+/// The top bit of a key the cuts of the own level order by ([`OwnSet::cut_key`]); the Morton
+/// keys of a tree stay below it.
+pub const OWN_TOP: u64 = 1 << 63;
+
+/// Keys of one level that the cuts of that level order apart from the others (C-D96): the
+/// owner of a key of `level` is found from the key with [`OWN_TOP`] set for the keys of the set
+/// (`top`) or for the others, so along the cuts of the level the set comes after (`top`) or
+/// before the others, and the patch list of the level lists the two parts in that order
+/// (`lbm_pool_tree_view::own_keys`). Every tree of a run gets the same set before its first
+/// derive ([`crate::tree::TreeExec::set_own`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnSet {
+    level: usize,
+    top: bool,
+    keys: std::sync::Arc<Vec<u64>>,
+}
+
+impl OwnSet {
+    /// The set `keys` (increasing, below [`OWN_TOP`]) of level `level`.
+    pub fn new(level: usize, top: bool, keys: Vec<u64>) -> Result<Self, KernelError> {
+        if keys.windows(2).any(|w| w[0] >= w[1]) || keys.last().is_some_and(|&k| k >= OWN_TOP) {
+            return Err(KernelError::invalid(format!(
+                "OwnSet: the {} keys of level {level} do not increase below 2^63",
+                keys.len()
+            )));
+        }
+        Ok(OwnSet {
+            level,
+            top,
+            keys: std::sync::Arc::new(keys),
+        })
+    }
+
+    pub fn level(&self) -> usize {
+        self.level
+    }
+
+    /// Whether the set comes after the other keys of its level.
+    pub fn top(&self) -> bool {
+        self.top
+    }
+
+    pub fn keys(&self) -> &[u64] {
+        &self.keys
+    }
+
+    pub fn contains(&self, key: u64) -> bool {
+        self.keys.binary_search(&key).is_ok()
+    }
+
+    /// The key the cuts of level `l` order the patch `key` by (`cut_key` of `lbm/pool_tree.h`).
+    pub fn cut_key(&self, l: usize, key: u64) -> u64 {
+        if l != self.level || self.contains(key) != self.top { key } else { key | OWN_TOP }
+    }
+}
+// ==================== own set of a level: end
+
 /// The cuts of several devices (`amr_pool.md` 8.2): per level, `n_devices - 1` non-decreasing
 /// Morton keys. Device `d` owns the patches of the level whose key `k` has exactly `d` cuts at
 /// or below it. `u64::MAX` is "the end". Levels past the last one take its cuts shifted by 3
-/// bits a level.
+/// bits a level. With an [`OwnSet`] the cuts of its level order the keys of
+/// [`OwnSet::cut_key`] (C-D96).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cuts {
     n_devices: u32,
     keys: Vec<Vec<u64>>,
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    own: Option<OwnSet>,
+    // ==================== own set of a level: end
 }
 
 impl Cuts {
@@ -49,6 +111,7 @@ impl Cuts {
         Cuts {
             n_devices: 1,
             keys: Vec::new(),
+            own: None,
         }
     }
 
@@ -73,8 +136,27 @@ impl Cuts {
                 )));
             }
         }
-        Ok(Cuts { n_devices, keys })
+        Ok(Cuts {
+            n_devices,
+            keys,
+            own: None,
+        })
     }
+
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    /// These cuts with the own set `own`, whose level's cuts order the keys of
+    /// [`OwnSet::cut_key`]. One device keeps none.
+    pub fn with_own(mut self, own: Option<OwnSet>) -> Self {
+        if self.n_devices > 1 {
+            self.own = own;
+        }
+        self
+    }
+
+    pub fn own(&self) -> Option<&OwnSet> {
+        self.own.as_ref()
+    }
+    // ==================== own set of a level: end
 
     /// The cuts at curve positions (`lbm_mesh::Partition::splits`): `curves[l]` holds the
     /// Morton keys of all patches of level `l` (every role) in increasing order, `splits[l]`
@@ -129,7 +211,7 @@ impl Cuts {
             return Err(KernelError::invalid(format!("Cuts::set_level: no level {l}")));
         }
         all[l] = keys;
-        *self = Cuts::new(self.n_devices, all)?;
+        *self = Cuts::new(self.n_devices, all)?.with_own(self.own.clone());
         Ok(())
     }
 
@@ -144,6 +226,7 @@ impl Cuts {
         if self.n_devices <= 1 || self.keys.is_empty() {
             return 0;
         }
+        let key = self.own.as_ref().map_or(key, |o| o.cut_key(l, key));
         (0..self.n_devices as usize - 1)
             .filter(|&k| self.cut(l, k) <= key)
             .count() as u32
@@ -210,6 +293,14 @@ impl Placement {
                 "Placement: the old cuts have other devices or levels than the new ones",
             ));
         }
+        // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+        // a tree has one own set (the order of its patch list): the old cuts use it too
+        if let Some(o) = &self.old
+            && o.own() != self.cuts.own()
+        {
+            return Err(KernelError::invalid("Placement: the old cuts have another own set than the new ones"));
+        }
+        // ==================== own set of a level: end
         Ok(())
     }
 
@@ -219,8 +310,24 @@ impl Placement {
     }
 }
 
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+/// Whether the placement `p` fits a tree whose own set is `own`: the cuts of several devices
+/// order the patch list as the tree lists it, so they carry the tree's set.
+pub fn check_own(p: &Placement, own: Option<&OwnSet>) -> Result<(), KernelError> {
+    if p.cuts.n_devices() > 1 && p.cuts.own() != own {
+        return Err(KernelError::invalid(format!(
+            "Placement: cuts with {} own set on a tree with {}",
+            if p.cuts.own().is_some() { "an" } else { "no" },
+            if own.is_some() { "one" } else { "none" }
+        )));
+    }
+    Ok(())
+}
+// ==================== own set of a level: end
+
 /// The patches of each role that `device` owns, per level: `[[begin, end); 3]` in the patch
-/// list (real, ghost, covered), contiguous because the roles are in Morton order (8.3).
+/// list (real, ghost, covered), contiguous because the roles are in the order of the cut keys:
+/// Morton order (8.3), on the level of an own set its two parts in turn (14.64, C-D96).
 pub fn owned_ranges<E: TreeExec>(
     ex: &mut E,
     derived: &Derived,
@@ -663,3 +770,64 @@ pub(crate) fn dev_scatter(device: i32, bufs: &[DevRows], slots: &[u64], packed: 
     }
     Ok(())
 }
+
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+#[cfg(test)]
+mod own_tests {
+    use super::*;
+
+    #[test]
+    fn own_sets_are_increasing_keys_below_the_top_bit() {
+        assert!(OwnSet::new(2, true, vec![3, 5, 9]).is_ok());
+        assert!(OwnSet::new(2, true, vec![]).is_ok());
+        assert!(OwnSet::new(2, true, vec![5, 3]).is_err());
+        assert!(OwnSet::new(2, true, vec![3, 3]).is_err());
+        assert!(OwnSet::new(2, false, vec![OWN_TOP]).is_err());
+    }
+
+    /// The owner of a key of the own level is found from its cut key: the set after the rest
+    /// (`top`) or before it; the other levels by their keys.
+    #[test]
+    fn the_cuts_of_the_own_level_order_the_set_apart() {
+        let set = |top| OwnSet::new(1, top, vec![2, 3, 9]).unwrap();
+        // level 0 cut at 1, level 1: with `top` the rest below key 6 on device 0, all of the
+        // set on device 1
+        let cuts = Cuts::new(2, vec![vec![1], vec![6]]).unwrap().with_own(Some(set(true)));
+        assert_eq!(cuts.own().map(OwnSet::top), Some(true));
+        let of = |l: usize, keys: &[u64]| keys.iter().map(|&k| cuts.owner(l, k)).collect::<Vec<_>>();
+        assert_eq!(of(0, &[0, 1, 2]), [0, 1, 1]);
+        assert_eq!(of(1, &[0, 1, 4, 5, 6, 7, 10]), [0, 0, 0, 0, 1, 1, 1]);
+        assert_eq!(of(1, &[2, 3, 9]), [1, 1, 1]);
+        // a cut in the set: its keys below 3 on device 0, the rest of the level all on device 0
+        let cuts = Cuts::new(2, vec![vec![1], vec![OWN_TOP | 3]]).unwrap().with_own(Some(set(true)));
+        assert_eq!((cuts.owner(1, 2), cuts.owner(1, 3), cuts.owner(1, 9), cuts.owner(1, 100)), (0, 1, 1, 0));
+        // without `top` the set comes first and the rest has the top bit
+        let cuts = Cuts::new(2, vec![vec![1], vec![OWN_TOP | 5]]).unwrap().with_own(Some(set(false)));
+        assert_eq!((cuts.owner(1, 2), cuts.owner(1, 9), cuts.owner(1, 4), cuts.owner(1, 5), cuts.owner(1, 7)), (0, 0, 0, 1, 1));
+        // the cuts of a level changed keep the set
+        let mut c = cuts.clone();
+        c.set_level(1, vec![0]).unwrap();
+        assert_eq!(c.own(), cuts.own());
+        assert_eq!((c.owner(1, 2), c.owner(1, 4)), (1, 1));
+        // one device has no set
+        assert!(Cuts::single().with_own(Some(set(true))).own().is_none());
+    }
+
+    #[test]
+    fn a_placement_carries_the_set_of_its_tree() {
+        let set = OwnSet::new(1, true, vec![2]).unwrap();
+        let plain = Cuts::new(2, vec![vec![1], vec![6]]).unwrap();
+        let with = plain.clone().with_own(Some(set.clone()));
+        assert!(check_own(&Placement::new(0, with.clone()).unwrap(), Some(&set)).is_ok());
+        assert!(check_own(&Placement::new(0, plain.clone()).unwrap(), Some(&set)).is_err());
+        assert!(check_own(&Placement::new(0, with.clone()).unwrap(), None).is_err());
+        assert!(check_own(&Placement::single(), Some(&set)).is_ok());
+        let mixed = Placement {
+            device: 0,
+            cuts: with,
+            old: Some(plain),
+        };
+        assert!(mixed.check().is_err());
+    }
+}
+// ==================== own set of a level: end

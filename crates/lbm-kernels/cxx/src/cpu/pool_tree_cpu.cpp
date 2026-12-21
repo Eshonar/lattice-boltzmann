@@ -19,6 +19,10 @@ int check_view(const lbm_pool_tree_view* t, const char* who) {
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: %u devices with %u cut levels", who,
                               (unsigned)t->n_devices, (unsigned)t->cut_levels);
     }
+    if (t->n_own > 0 && !t->own_keys) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: %llu own keys without an array", who,
+                              (unsigned long long)t->n_own);
+    }
     if (t->n_nodes % lbm::pool::CHILDREN != 0) {
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: %llu nodes are not whole groups", who,
                               (unsigned long long)t->n_nodes);

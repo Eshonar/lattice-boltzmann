@@ -1994,6 +1994,18 @@ impl WallPiece {
 }
 
 impl WallPlan {
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    /// ℓ_w and the Morton keys of the region's patches on it, increasing: the patches that are
+    /// computed where their wall nodes are (the own set of the placement, C-D96).
+    pub fn region_keys(&self) -> (usize, Vec<u64>) {
+        let lw = self.level;
+        let mut keys: Vec<u64> = self.region.iter().map(|c| PatchKey::new(lw as u8, c[0], c[1], c[2]).morton()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        (lw, keys)
+    }
+    // ==================== own set of a level: end
+
     /// The ℓ_w patch (Morton key) and the cell in it of box cell `c`, `None` outside the domain
     /// (the cells of [`WallPlan::attach`]).
     fn box_cell(&self, c: [i64; 3]) -> Option<(u64, usize)> {

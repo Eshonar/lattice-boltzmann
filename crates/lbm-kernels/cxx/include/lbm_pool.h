@@ -147,6 +147,16 @@ int32_t lbm_pool_gpu_selftest_scan64(int32_t device, uint64_t n, uint64_t* out_t
 // Multi-level step (amr_pool.md 13.4): REAL node this device owns with a covered patch among its
 // 26 same-level neighbours (an interface patch of the refluxing) -> itself.
 #define LBM_POOL_SEL_INTERFACE 10
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+// REAL, GHOST and COVERED of the nodes whose key is in the own set (lbm_pool_tree_view::own_keys)
+// and of those whose key is not: the patch list of the own level is made of the two parts.
+#define LBM_POOL_SEL_REAL_OWN 11
+#define LBM_POOL_SEL_REAL_REST 12
+#define LBM_POOL_SEL_GHOST_OWN 13
+#define LBM_POOL_SEL_GHOST_REST 14
+#define LBM_POOL_SEL_COVERED_OWN 15
+#define LBM_POOL_SEL_COVERED_REST 16
+// ==================== own set of a level: end
 
 // Map passes: one call per list element, which writes its own nodes and outputs only.
 #define LBM_POOL_MAP_ROWS 0           // rows of a level >= 1 from the parents' rows
@@ -255,6 +265,17 @@ typedef struct lbm_pool_tree_view {
     const uint64_t* cuts_old; // the cuts before a recut (8.7); null: the same as cuts
     uint32_t n_devices;       // 1 .. LBM_POOL_MAX_DEVICES
     uint32_t cut_levels;      // levels with cuts; finer levels shift the last one (8.2)
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    // n_own keys of level own_level (increasing) that the cuts of the level order apart from
+    // the others: the owner of a key of that level is found from its key with the top bit set
+    // for the keys of the set (own_top 1) or for the others (own_top 0), so the set comes after
+    // or before the others, and the patch list of the level lists the two parts in that order.
+    // n_own 0: no such level.
+    const uint64_t* own_keys; // [n_own]
+    uint64_t n_own;
+    uint32_t own_level;
+    uint32_t own_top;
+    // ==================== own set of a level: end
 } lbm_pool_tree_view;
 
 // Extra inputs and outputs of a CPU map pass.
@@ -344,6 +365,10 @@ int32_t lbm_pool_tree_gpu_destroy(lbm_pool_tree_gpu* t);
 // cuts before a recut (null: none). n_devices 1 with null cuts is one device.
 int32_t lbm_pool_tree_gpu_set_cuts(lbm_pool_tree_gpu* t, uint32_t n_devices, uint32_t cut_levels,
                                    const uint64_t* cuts, const uint64_t* cuts_old);
+// The own set of a level (amr_pool.md 14.64, C-D96, lbm_pool_tree_view::own_keys): n_own keys
+// (increasing) of level own_level, ordered after the others when own_top is 1. n_own 0 drops it.
+int32_t lbm_pool_tree_gpu_set_own(lbm_pool_tree_gpu* t, uint32_t own_level, uint32_t own_top,
+                                  uint64_t n_own, const uint64_t* own_keys);
 // Raises the capacity of an allocator (never lowers it). New groups come with VOID nodes.
 int32_t lbm_pool_tree_gpu_grow(lbm_pool_tree_gpu* t, int32_t pool, uint64_t capacity);
 int32_t lbm_pool_tree_gpu_pool_state(const lbm_pool_tree_gpu* t, int32_t pool,

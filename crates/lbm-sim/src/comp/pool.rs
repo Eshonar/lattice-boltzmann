@@ -1365,6 +1365,14 @@ struct Rule {
     /// Every level is placed by itself (`devices.fine_levels = "levels"`).
     fine_by_levels: bool,
     // ==================== every level by itself: end
+    // ==================== the levels of the walls first: begin (amr_pool.md 14.63, C-D95)
+    /// The levels above the flow's take the pools before those of the flow
+    /// (`devices.fine_levels = "walls_first"`).
+    fine_walls_first: bool,
+    /// The first level above the flow's: `compressible.amr.flow_max_level` + 1 (C-D92), which
+    /// every regrid reads again. Beyond the finest level when the flow refines to it.
+    walls_from: usize,
+    // ==================== the levels of the walls first: end
     // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
     /// The speeds measured on a box of one level at the start (C-D39, C-D78). `speed` starts
     /// as these and then follows the steps ([`CompPoolRun::follow_steps`]).
@@ -1381,6 +1389,8 @@ impl Rule {
     fn fine(&self) -> FineLevels {
         if self.fine_by_levels {
             FineLevels::Levels
+        } else if self.fine_walls_first {
+            FineLevels::WallsFirst
         } else if self.fine_by_pools {
             FineLevels::Pools
         } else {
@@ -1466,6 +1476,8 @@ impl Rule {
             overhead: vec![0; n],
             fine_by_pools: false,
             fine_by_levels: false,
+            fine_walls_first: false,
+            walls_from: 0,
             budget,
             target_fraction,
         }
@@ -1482,11 +1494,21 @@ struct Outline {
     list: (Vec<u8>, Vec<u64>, Vec<u8>),
     /// The role ranges of every level in the list (`Derived::ranges`).
     ranges: Vec<[u64; 4]>,
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    /// The own set of the tree (its finest level): the keys of that level are those of
+    /// [`multi::OwnSet::cut_key`] wherever cuts are found or compared (`real`, [`Outline::level_by`]),
+    /// and the curve takes the patches of the coarser levels with the rest of it.
+    own: Option<multi::OwnSet>,
+    // ==================== own set of a level: end
 }
 
 impl Outline {
-    fn of(list: (Vec<u8>, Vec<u64>, Vec<u8>), ranges: Vec<[u64; 4]>, finest: u8) -> Outline {
+    fn of(list: (Vec<u8>, Vec<u64>, Vec<u8>), ranges: Vec<[u64; 4]>, finest: u8, own: Option<multi::OwnSet>) -> Outline {
         let nl = usize::from(finest) + 1;
+        // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+        let own = own.filter(|o| o.level() + 1 == nl && o.level() > 0);
+        let ckey = |l: usize, key: u64| own.as_ref().map_or(key, |o| o.cut_key(l, key));
+        // ==================== own set of a level: end
         let mut levels = vec![LevelLoad { real: 0, listed: 0 }; nl];
         let mut real = vec![Vec::new(); nl];
         for k in 0..list.0.len() {
@@ -1494,7 +1516,7 @@ impl Outline {
             levels[l].listed += 1;
             if list.2[k] == REAL {
                 levels[l].real += 1;
-                real[l].push(list.1[k]);
+                real[l].push(ckey(l, list.1[k]));
             }
         }
         for v in &mut real {
@@ -1507,8 +1529,16 @@ impl Outline {
             real,
             list,
             ranges,
+            own,
         }
     }
+
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    /// The key the cuts of level `l` order the patch `key` by.
+    fn ckey(&self, l: usize, key: u64) -> u64 {
+        self.own.as_ref().map_or(key, |o| o.cut_key(l, key))
+    }
+    // ==================== own set of a level: end
 
     /// Patches of the list.
     fn listed(&self) -> u64 {
@@ -1517,22 +1547,49 @@ impl Outline {
 
     /// The patches of the levels above 0 along the curve of the finest level (C-D56).
     fn curve(&self) -> Curve {
+        self.curve_of(1, self.levels.len() - 1)
+    }
+
+    /// [`Outline::curve`] of the patches of the levels `from..=to` alone (C-D95).
+    ///
+    /// With an own set (C-D96) the finest level is on the curve by the keys of
+    /// [`multi::OwnSet::cut_key`]: the set and the rest of the level are two runs of it, the set
+    /// at the end with `top` and at the start without, and the coarser levels lie along the
+    /// rest (their ends take the top bit where the rest has it).
+    fn curve_of(&self, from: usize, to: usize) -> Curve {
         let finest = self.levels.len() - 1;
+        // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+        let rest_top = self.own.as_ref().map(|o| !o.top());
+        // ==================== own set of a level: end
         let mut at: Vec<(u64, u64)> = Vec::new();
         for k in 0..self.list.0.len() {
             let l = usize::from(self.list.0[k]).min(finest);
-            if l == 0 {
+            if l < from || l > to {
                 continue;
             }
             let end = (u128::from(self.list.1[k]) + 1) << (3 * (finest - l));
+            let mut end = u64::try_from(end).unwrap_or(u64::MAX);
+            // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+            if let Some(rest_top) = rest_top {
+                end = if l == finest {
+                    self.ckey(l, self.list.1[k]) + 1
+                } else if rest_top {
+                    end | multi::OWN_TOP
+                } else {
+                    end
+                };
+            }
+            // ==================== own set of a level: end
             let work = if self.list.2[k] == REAL { 1u64 << l } else { 0 };
-            at.push((u64::try_from(end).unwrap_or(u64::MAX), work));
+            at.push((end, work));
         }
         at.sort_unstable_by_key(|a| a.0);
         let mut c = Curve {
             ends: Vec::new(),
             slots: vec![0],
             work: vec![0],
+            finest,
+            rest_top,
         };
         let (mut slots, mut work) = (0u64, 0u64);
         for (i, &(end, w)) in at.iter().enumerate() {
@@ -1560,7 +1617,8 @@ impl Outline {
         let (mut real, mut listed) = (vec![0u64; nd], vec![0u64; nd]);
         for k in 0..self.list.0.len() {
             if usize::from(self.list.0[k]).min(finest) == l {
-                let d = keys.iter().filter(|&&c| c <= self.list.1[k]).count();
+                let key = self.ckey(l, self.list.1[k]);
+                let d = keys.iter().filter(|&&c| c <= key).count();
                 listed[d] += 1;
                 if self.list.2[k] == REAL {
                     real[d] += 1;
@@ -1605,6 +1663,103 @@ struct Curve {
     /// `work[i]`: the steps one level-0 step asks of the real patches among them, `2^l` for a
     /// patch of level `l`; `work[0]` is 0.
     work: Vec<u64>,
+    /// The finest level of the tree.
+    finest: usize,
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    /// With an own set: whether the rest of the finest level, and the coarser levels with it,
+    /// lie on the curve with the top bit (the set first) ([`Outline::curve_of`]).
+    rest_top: Option<bool>,
+    // ==================== own set of a level: end
+}
+
+impl Curve {
+    /// The cuts of level `l`, for devices whose runs end at `runs` (the last one's at the end
+    /// of the curve): nothing before a run that ends at 0, everything before one that ends at
+    /// the end. A level's keys are those of the curve `3 (finest - l)` bits down; with an own
+    /// set the finest level's are those of [`multi::OwnSet::cut_key`], and a run that ends in
+    /// the set leaves the coarser levels after it (the set first) or before it (C-D96).
+    fn cuts(&self, runs: &[usize], l: usize) -> Vec<u64> {
+        let n = self.ends.len();
+        let shift = 3 * (self.finest - l) as u32;
+        runs[..runs.len().saturating_sub(1)]
+            .iter()
+            .map(|&j| match j {
+                0 => 0,
+                j if j == n => u64::MAX,
+                j => {
+                    let end = self.ends[j - 1];
+                    match self.rest_top {
+                        // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+                        Some(_) if l == self.finest => end,
+                        Some(rest_top) if (end & multi::OWN_TOP != 0) != rest_top => {
+                            if rest_top { 0 } else { u64::MAX }
+                        }
+                        Some(_) => (end & !multi::OWN_TOP) >> shift,
+                        // ==================== own set of a level: end
+                        None => end >> shift,
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// The runs of `curve` the devices take by their pools alone (C-D77), `room[d]` slots on device
+/// `d`: where the run of every device ends. From device 0 on each takes the longest run its
+/// pool holds and the last device the rest. With `back`, where the last device is the faster
+/// end, the devices take from the last one back instead, each the longest end of what is left
+/// that its pool holds, when device 0 holds the rest. `None` when the pools do not hold the
+/// curve.
+fn pool_runs(curve: &Curve, room: &[u64], back: bool) -> Option<Vec<usize>> {
+    let nd = room.len();
+    let n = curve.ends.len();
+    let mut runs = Vec::with_capacity(nd);
+    let mut at = 0usize;
+    for (d, &held) in room.iter().enumerate() {
+        let fits = |j: usize| curve.slots[j] - curve.slots[at] <= held;
+        let j = if d + 1 == nd {
+            if !fits(n) {
+                return None;
+            }
+            n
+        } else {
+            // the longest run that fits: `fits` holds up to its end and nowhere after
+            let (mut lo, mut hi) = (at, n);
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if fits(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+        runs.push(j);
+        at = j;
+    }
+    if back {
+        let mut from_back = vec![n; nd];
+        let mut at = n;
+        for d in (1..nd).rev() {
+            // the first start `j` whose run to `at` fits the pool: `fits` holds from it on
+            let (mut lo, mut hi) = (0usize, at);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if curve.slots[at] - curve.slots[mid] <= room[d] {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            from_back[d - 1] = lo;
+            at = lo;
+        }
+        if curve.slots[at] <= room[0] {
+            runs = from_back;
+        }
+    }
+    Some(runs)
 }
 
 /// How level 0 is placed ([`rule_p`]).
@@ -1641,14 +1796,66 @@ fn shifted_by(c: u64, l: usize) -> u64 {
 /// With `by_pools` (C-D77) the levels above 0 go by the pools alone: the devices take the
 /// curve from the end whose device is the faster, each as much as its pool holds, so no cut
 /// goes through these levels while they fit one device.
+///
+/// With [`FineLevels::WallsFirst`] (C-D95) they go by the pools in two groups, each with a cut
+/// of its own: first the levels `walls_from..`, those above the flow's (C-D92), which hold the
+/// band at the walls and the steps down from it, then the levels of the flow in the slots that
+/// are left. So the patches of the flow, however many the regrids make, take no slot of the
+/// faster device from those at the walls, which cannot be computed away from their device. A
+/// tree without a patch on the levels `walls_from..`, or without such levels, is placed by the
+/// pools alone.
 fn rule_p(
     o: &Outline,
     caps: &[u64],
     speed: &[f64],
     level0: Level0<'_>,
     fine: FineLevels,
+    walls_from: usize,
 ) -> Result<Option<Owners>, SimError> {
-    let by_pools = fine == FineLevels::Pools;
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    // the cuts order the keys of the tree's own set as its patch list does
+    Ok(rule_p_keys(o, caps, speed, level0, fine, walls_from)?.map(|w| Owners {
+        cuts: w.cuts.with_own(o.own.clone()),
+        owned: w.owned,
+    }))
+}
+
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+/// The own set of a run (C-D96): with several devices and [`FineLevels::WallsFirst`], the
+/// patches of the wall region on ℓ_w, the finest level. They are computed where their wall nodes
+/// are (their part of the table does not move), so the cuts of ℓ_w take them apart from the rest
+/// of the level: they lie at the end of the curve where the faster device is (`top` when that is
+/// the last one) and that device takes them first, whatever level the flow's threshold ends at
+/// (C-D92). `speed`: the speeds of the devices at the start; the set keeps its end through the
+/// run.
+fn own_set(setup: &Setup, config: &Config, speed: &[f64]) -> Result<Option<multi::OwnSet>, SimError> {
+    let nd = speed.len();
+    let Some(w) = &setup.walls else {
+        return Ok(None);
+    };
+    if nd < 2 || config.devices.fine_levels != FineLevels::WallsFirst {
+        return Ok(None);
+    }
+    let (lw, keys) = w.region_keys();
+    if lw == 0 || lw != usize::from(setup.finest) || keys.is_empty() {
+        return Ok(None);
+    }
+    let top = speed[nd - 1] > speed[0];
+    Ok(Some(multi::OwnSet::new(lw, top, keys)?))
+}
+// ==================== own set of a level: end
+
+/// [`rule_p`] before the own set joins its cuts.
+fn rule_p_keys(
+    o: &Outline,
+    caps: &[u64],
+    speed: &[f64],
+    level0: Level0<'_>,
+    fine: FineLevels,
+    walls_from: usize,
+) -> Result<Option<Owners>, SimError> {
+    // ==================== own set of a level: end
+    let by_pools = matches!(fine, FineLevels::Pools | FineLevels::WallsFirst);
     let nd = caps.len();
     let listed = o.listed();
     if nd <= 1 {
@@ -1659,8 +1866,7 @@ fn rule_p(
         }));
     }
     let nl = o.levels.len();
-    let l0 = o.levels[0];
-    let mut keys0: Option<Vec<u64>> = match level0 {
+    let keys0: Option<Vec<u64>> = match level0 {
         Level0::Kept(c) => Some(c.level(0).to_vec()),
         Level0::Given(x) => Some(o.level0_cuts(x)),
         Level0::Free => None,
@@ -1681,6 +1887,32 @@ fn rule_p(
         };
         room.push(r);
     }
+    // ==================== the levels of the walls first: begin (amr_pool.md 14.63, C-D95)
+    if fine == FineLevels::WallsFirst && (2..nl).contains(&walls_from) {
+        let walls = o.curve_of(walls_from, nl - 1);
+        if !walls.ends.is_empty() {
+            let flow = o.curve_of(1, walls_from - 1);
+            // the faster end of the devices first, as by the pools alone
+            let back = speed[nd - 1] > speed[0];
+            let mut taken = vec![0u64; nd];
+            let mut keys: Vec<Vec<u64>> = vec![Vec::new(); nl];
+            for (group, levels) in [(&walls, walls_from..nl), (&flow, 1..walls_from)] {
+                let Some(runs) = pool_runs(group, &room, back) else {
+                    return Ok(None);
+                };
+                for d in 0..nd {
+                    let slots = group.slots[runs[d]] - group.slots[if d == 0 { 0 } else { runs[d - 1] }];
+                    taken[d] += slots;
+                    room[d] -= slots;
+                }
+                for l in levels {
+                    keys[l] = group.cuts(&runs, l);
+                }
+            }
+            return level0_and_owners(o, caps, speed, keys0, &taken, keys, false);
+        }
+    }
+    // ==================== the levels of the walls first: end
     let curve = o.curve();
     let n = curve.ends.len();
     let total: f64 = speed.iter().map(|s| s.max(0.0)).sum();
@@ -1732,26 +1964,8 @@ fn rule_p(
     if by_pools {
         // `runs` fills the pools from device 0 on; from the last device back when that end is
         // the faster: the last device takes the longest end of the curve its pool holds
-        if speed[nd - 1] > speed[0] {
-            let mut back = vec![n; nd];
-            let mut at = n;
-            for d in (1..nd).rev() {
-                // the first start `j` whose run to `at` fits the pool: `fits` holds from it on
-                let (mut lo, mut hi) = (0usize, at);
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if curve.slots[at] - curve.slots[mid] <= room[d] {
-                        hi = mid;
-                    } else {
-                        lo = mid + 1;
-                    }
-                }
-                back[d - 1] = lo;
-                at = lo;
-            }
-            if curve.slots[at] <= room[0] {
-                runs = back;
-            }
+        if let Some(r) = pool_runs(&curve, &room, speed[nd - 1] > speed[0]) {
+            runs = r;
         }
     } else
     // ==================== fine levels by the pools: end
@@ -1774,30 +1988,44 @@ fn rule_p(
         .collect();
     let mut keys: Vec<Vec<u64>> = vec![Vec::new(); nl];
     for (l, level) in keys.iter_mut().enumerate().skip(1) {
-        let shift = 3 * (nl - 1 - l) as u32;
-        *level = runs[..nd - 1]
-            .iter()
-            .map(|&j| match j {
-                0 => 0,
-                j if j == n => u64::MAX,
-                j => curve.ends[j - 1] >> shift,
-            })
-            .collect();
+        *level = curve.cuts(&runs, l);
     }
-    if keys0.is_none() {
-        let room0: Vec<u64> = (0..nd).map(|d| l0.real_in(caps[d] - fine[d]).min(l0.real)).collect();
-        let Some(x0) = place::split_by_speed(l0.real, &room0, speed) else {
-            return Ok(None);
-        };
-        keys0 = Some(if l0.real == 0 && nl > 1 {
-            // no patch of level 0 computes: its patches follow the cut of the levels above
-            keys[1].iter().map(|&c| if c == u64::MAX { c } else { c >> 3 }).collect()
-        } else {
-            o.level0_cuts(&x0)
-        });
-    }
-    let keys0 = keys0.unwrap_or_default();
-    if n == 0 {
+    level0_and_owners(o, caps, speed, keys0, &fine, keys, n == 0)
+}
+
+/// The end of [`rule_p`], once the levels above 0 are placed: `keys[l]` holds their cuts for
+/// `l >= 1` and device `d` takes `fine[d]` slots for them. Level 0 keeps the cuts `keys0`;
+/// without them it is split by speed among the slots that remain. With `none`, a tree without
+/// a patch above level 0, the cuts of those levels follow level 0. `None` when level 0 does
+/// not fit.
+fn level0_and_owners(
+    o: &Outline,
+    caps: &[u64],
+    speed: &[f64],
+    keys0: Option<Vec<u64>>,
+    fine: &[u64],
+    mut keys: Vec<Vec<u64>>,
+    none: bool,
+) -> Result<Option<Owners>, SimError> {
+    let nd = caps.len();
+    let nl = o.levels.len();
+    let l0 = o.levels[0];
+    let keys0 = match keys0 {
+        Some(k) => k,
+        None => {
+            let room0: Vec<u64> = (0..nd).map(|d| l0.real_in(caps[d] - fine[d]).min(l0.real)).collect();
+            let Some(x0) = place::split_by_speed(l0.real, &room0, speed) else {
+                return Ok(None);
+            };
+            if l0.real == 0 && nl > 1 {
+                // no patch of level 0 computes: its patches follow the cut of the levels above
+                keys[1].iter().map(|&c| if c == u64::MAX { c } else { c >> 3 }).collect()
+            } else {
+                o.level0_cuts(&x0)
+            }
+        }
+    };
+    if none {
         // no patch above level 0: those the regrids make follow level 0
         for (l, level) in keys.iter_mut().enumerate().skip(1) {
             *level = keys0.iter().map(|&c| shifted_by(c, l)).collect();
@@ -1925,7 +2153,7 @@ fn outline_on<E: PoolDev>(main: &E, trial: &mut E, tbox: &TreeBox, finest: u8, c
         Ok((list, d.ranges))
     })();
     match made {
-        Ok((list, ranges)) => Ok(Some((Outline::of(list, ranges, finest), trial.hwm(PoolKind::Groups)?))),
+        Ok((list, ranges)) => Ok(Some((Outline::of(list, ranges, finest, trial.own().cloned()), trial.hwm(PoolKind::Groups)?))),
         Err(e) if tree::groups_full(&e).is_some() => Ok(None),
         Err(e) => Err(e),
     }
@@ -1946,7 +2174,7 @@ fn level0_split(o: &Outline, caps: &[u64], rule: &Rule) -> Option<Vec<u64>> {
     let fine = fine_now.max(goal).min(total.saturating_sub(l0.listed));
     let room: Vec<u64> = caps.iter().map(|&c| c.min(fine)).collect();
     // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
-    let f = if rule.fine_by_pools && caps.len() > 1 {
+    let f = if (rule.fine_by_pools || rule.fine_walls_first) && caps.len() > 1 {
         // as Rule P will place them: the faster end of the devices first, each to its pool
         let nd = caps.len();
         let back = rule.speed[nd - 1] > rule.speed[0];
@@ -2378,21 +2606,31 @@ macro_rules! on_raw {
     };
 }
 
-fn raw_of<E: PoolDev>(mut ex: E, threads: usize, forest: &Forest) -> Result<Raw<E>, SimError> {
+fn raw_of<E: PoolDev>(mut ex: E, threads: usize, forest: &Forest, own: &Option<multi::OwnSet>) -> Result<Raw<E>, SimError> {
     tree::load(&mut ex, forest)?;
-    let trial = ex.trial(threads)?;
+    let mut trial = ex.trial(threads)?;
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    ex.set_own(own.clone())?;
+    trial.set_own(own.clone())?;
+    // ==================== own set of a level: end
     Ok(Raw { ex, trial, f: None })
 }
 
-/// The trees of the devices `kinds` loaded with `forest`, each with its trial tree, and the
-/// outline of the tree with the nodes it has once its ghost groups are made. The forest ends
-/// here: the host holds no copy of the tree while the pools are made.
-fn load_devs(setup: &Setup, threads: usize, kinds: &[PoolDevice], forest: Forest) -> Result<(Vec<RawDev>, Outline, u64), SimError> {
+/// The trees of the devices `kinds` loaded with `forest`, each with its trial tree and the own
+/// set `own` (C-D96), and the outline of the tree with the nodes it has once its ghost groups
+/// are made. The forest ends here: the host holds no copy of the tree while the pools are made.
+fn load_devs(
+    setup: &Setup,
+    threads: usize,
+    kinds: &[PoolDevice],
+    forest: Forest,
+    own: Option<multi::OwnSet>,
+) -> Result<(Vec<RawDev>, Outline, u64), SimError> {
     let mut raws = Vec::with_capacity(kinds.len());
     for &kind in kinds {
         raws.push(match kind {
-            PoolDevice::Gpu(index) => RawDev::Gpu(raw_of(GpuTree::new(index, 1, 1)?, threads, &forest)?),
-            PoolDevice::Cpu | PoolDevice::CpuNode(_) => RawDev::Cpu(raw_of(kind.cpu_tree(threads)?, threads, &forest)?),
+            PoolDevice::Gpu(index) => RawDev::Gpu(raw_of(GpuTree::new(index, 1, 1)?, threads, &forest, &own)?),
+            PoolDevice::Cpu | PoolDevice::CpuNode(_) => RawDev::Cpu(raw_of(kind.cpu_tree(threads)?, threads, &forest, &own)?),
         });
     }
     drop(forest);
@@ -2574,7 +2812,8 @@ fn first_cuts(setup: &Setup, raws: &mut [RawDev], o: &Outline, rule: &Rule) -> R
         } else {
             None
         };
-        let Some(sp) = rule_p(o, &caps, &rule.speed, x0.as_deref().map_or(Level0::Free, Level0::Given), rule.fine())? else {
+        let level0 = x0.as_deref().map_or(Level0::Free, Level0::Given);
+        let Some(sp) = rule_p(o, &caps, &rule.speed, level0, rule.fine(), rule.walls_from)? else {
             rounds.push(format!("round {round}: the patches do not fit pools of {caps:?} slots"));
             break;
         };
@@ -3348,7 +3587,18 @@ impl CompPoolRun {
         // ==================== compressible pool walls: end
         lap("first grid");
         // ==================== placement: begin (amr_pool.md 14.39)
-        let (mut raws, outline, nodes) = load_devs(&setup, threads, devices, forest)?;
+        // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+        let own = own_set(&setup, config, &speed)?;
+        let own_note = own.as_ref().map(|o| {
+            format!(
+                "the {} patches of the wall region on level {} are placed apart from the rest of the level, at the end of device {} (amr_pool.md 14.64, C-D96)",
+                o.keys().len(),
+                o.level(),
+                if o.top() { devices.len() - 1 } else { 0 }
+            )
+        });
+        // ==================== own set of a level: end
+        let (mut raws, outline, nodes) = load_devs(&setup, threads, devices, forest, own)?;
         lap("trees");
         let budget = if config.regrid_interval(0) > 0 {
             config.cell_limit(setup.cell_bytes()).map(|b| b / PATCH_CELLS as u64)
@@ -3358,6 +3608,9 @@ impl CompPoolRun {
         let slot_bytes = place::slot_bytes(setup.cell_bytes());
         let target_fraction = lbm_mesh::regrid::Tuning::from_quality(config.amr.quality).target_fraction;
         let mut notes = numa_notes;
+        // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+        notes.extend(own_note);
+        // ==================== own set of a level: end
         // ==================== settled speeds: begin (amr_pool.md 14.48, C-D78)
         if !speed_notes.is_empty() {
             notes.push(format!("speeds on a box of one level (amr_pool.md 14.48, C-D78): {}", speed_notes.join("; ")));
@@ -3423,12 +3676,18 @@ impl CompPoolRun {
                 target_fraction,
                 fine_by_pools: false,
                 fine_by_levels: false,
+                fine_walls_first: false,
+                walls_from: 0,
             },
         };
         // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
         rule.fine_by_pools = config.devices.fine_levels == FineLevels::Pools;
         rule.fine_by_levels = config.devices.fine_levels == FineLevels::Levels;
         // ==================== fine levels by the pools: end
+        // ==================== the levels of the walls first: begin (amr_pool.md 14.63, C-D95)
+        rule.fine_walls_first = config.devices.fine_levels == FineLevels::WallsFirst;
+        rule.walls_from = usize::from(flow_level(config)) + 1;
+        // ==================== the levels of the walls first: end
         // ==================== speeds from the steps: begin (amr_pool.md 14.55, C-D87)
         let balance = &config.devices.balance;
         rule.follow = (rule.measured && balance.enabled && nd > 1).then_some(balance.tolerance);
@@ -4009,6 +4268,32 @@ impl CompPoolRun {
         n
     }
     // ==================== fine levels by the pools: end
+
+    // ==================== the levels of the walls first: begin (amr_pool.md 14.63, C-D95)
+    /// Patches of the present list each device owns on every level: `[device][level]`.
+    pub fn owned_by_level(&self) -> Vec<Vec<u64>> {
+        let mut n = vec![vec![0u64; self.levels()]; self.kinds.len()];
+        for (&o, &l) in self.layout.owner.iter().zip(&self.layout.level) {
+            n[usize::from(o)][usize::from(l)] += 1;
+        }
+        n
+    }
+    // ==================== the levels of the walls first: end
+
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    /// The patches of the own set (the wall region, C-D96) each device owns, and those the set
+    /// holds; `None` without one.
+    pub fn owned_of_own_set(&self) -> Option<(Vec<u64>, u64)> {
+        let set = self.cuts.own()?;
+        let mut n = vec![0u64; self.kinds.len()];
+        for k in 0..self.layout.owner.len() {
+            if usize::from(self.layout.level[k]) == set.level() && set.contains(self.layout.key[k]) {
+                n[usize::from(self.layout.owner[k])] += 1;
+            }
+        }
+        Some((n, set.keys().len() as u64))
+    }
+    // ==================== own set of a level: end
 
     /// Patches of the present list each device holds a slot for: its own and its copies of
     /// other devices'.
@@ -4967,7 +5252,7 @@ impl CompPoolRun {
         while round < PLACE_ROUNDS {
             let caps = self.rule.caps_less(&over);
             let level0 = keep0.as_ref().map_or(Level0::Free, Level0::Kept);
-            let Some(sp) = rule_p(o, &caps, &self.rule.speed, level0, self.rule.fine())? else {
+            let Some(sp) = rule_p(o, &caps, &self.rule.speed, level0, self.rule.fine(), self.rule.walls_from)? else {
                 if prior {
                     over.iter_mut().for_each(|v| *v = 0);
                     prior = false;
@@ -5054,7 +5339,8 @@ impl CompPoolRun {
         let mut over = self.rule.overhead.clone();
         for _ in 0..PLACE_ROUNDS {
             let caps = self.rule.caps_less(&over);
-            let Some(sp) = rule_p(&o, &caps, &self.rule.speed, keep0.map_or(Level0::Free, Level0::Kept), self.rule.fine())? else {
+            let level0 = keep0.map_or(Level0::Free, Level0::Kept);
+            let Some(sp) = rule_p(&o, &caps, &self.rule.speed, level0, self.rule.fine(), self.rule.walls_from)? else {
                 return Ok(None);
             };
             let to = (sp.cuts != self.cuts).then_some(&sp.cuts);
@@ -5095,6 +5381,10 @@ impl CompPoolRun {
         let finest = self.setup.finest;
         let np = before.n_patches();
         let mut cfg = *cfg;
+        // ==================== the levels of the walls first: begin (amr_pool.md 14.63, C-D95)
+        // the flow's finest level may change while the run is in progress (C-D92)
+        self.rule.walls_from = usize::from(cfg.flow_level) + 1;
+        // ==================== the levels of the walls first: end
         let mut tried: Option<plan::Plan> = None;
         let mut short: Option<(usize, u64)> = None;
         // ==================== first lowering by what was short: begin (amr_pool.md 14.51, C-D82)
@@ -6063,7 +6353,7 @@ impl CompPoolRun {
         }
         // ==================== load movement: end
         self.devs.clear();
-        let (mut raws, outline, _) = load_devs(&self.setup, self.threads, &self.kinds, forest)?;
+        let (mut raws, outline, _) = load_devs(&self.setup, self.threads, &self.kinds, forest, self.cuts.own().cloned())?;
         let mut rule = self.rule.clone();
         size_trees(&mut raws, &rule)?;
         let cuts = first_cuts(&self.setup, &mut raws, &outline, &rule)?;
@@ -6284,6 +6574,15 @@ impl CompPoolRun {
             );
         }
         // ==================== fine levels by the pools: end
+        // ==================== the levels of the walls first: begin (amr_pool.md 14.63, C-D95)
+        if self.rule.fine_walls_first {
+            return format!(
+                "devices: {}; the patches are placed at every regrid: the levels >= 1 by the pools alone, the faster device first, the levels above the flow's (from level {} on) before those of the flow (devices.fine_levels = \"walls_first\", amr_pool.md 14.63, C-D95), level 0 by the pools and speeds (C-D51)",
+                parts.join(", "),
+                self.rule.walls_from
+            );
+        }
+        // ==================== the levels of the walls first: end
         // ==================== every level by itself: begin (amr_pool.md 14.56, C-D88)
         if self.rule.fine_by_levels {
             return format!(
@@ -6962,6 +7261,7 @@ impl CompCase for CompPoolRun {
 mod placement_tests {
     use super::place::LevelLoad;
     use super::{COVERED, Cuts, FineLevels, GHOST, Level0, Outline, REAL, rule_p};
+    use lbm_pool::multi::OwnSet;
 
     fn listed(patches: &[(u8, u64, u8)], finest: u8) -> Outline {
         let mut list = (Vec::new(), Vec::new(), Vec::new());
@@ -6970,7 +7270,7 @@ mod placement_tests {
             list.1.push(key);
             list.2.push(role);
         }
-        Outline::of(list, Vec::new(), finest)
+        Outline::of(list, Vec::new(), finest, None)
     }
 
     /// The patch list of a tree whose finest level is 2: level 0 with the real keys 0 to 7
@@ -6995,7 +7295,7 @@ mod placement_tests {
     }
 
     fn cut(o: &Outline, caps: &[u64], speed: &[f64], level0: Level0<'_>) -> Option<(Cuts, Vec<u64>)> {
-        rule_p(o, caps, speed, level0, FineLevels::Speed).expect("rule P").map(|s| (s.cuts, s.owned))
+        rule_p(o, caps, speed, level0, FineLevels::Speed, 0).expect("rule P").map(|s| (s.cuts, s.owned))
     }
 
     // ==================== every level by itself: begin (amr_pool.md 14.56, C-D88)
@@ -7007,7 +7307,7 @@ mod placement_tests {
     fn every_level_by_itself_takes_its_share_of_the_speeds() {
         let o = deep();
         let by = |caps: &[u64], speed: &[f64], level0: Level0<'_>| {
-            rule_p(&o, caps, speed, level0, FineLevels::Levels)
+            rule_p(&o, caps, speed, level0, FineLevels::Levels, 0)
                 .expect("rule P")
                 .map(|s| (s.cuts, s.owned))
         };
@@ -7044,7 +7344,7 @@ mod placement_tests {
 
     // ==================== fine levels by the pools: begin (amr_pool.md 14.48, C-D77)
     fn cut_by_pools(o: &Outline, caps: &[u64], speed: &[f64], level0: Level0<'_>) -> Option<(Cuts, Vec<u64>)> {
-        rule_p(o, caps, speed, level0, FineLevels::Pools).expect("rule P").map(|s| (s.cuts, s.owned))
+        rule_p(o, caps, speed, level0, FineLevels::Pools, 0).expect("rule P").map(|s| (s.cuts, s.owned))
     }
 
     /// C-D77: by the pools alone the faster end of the devices takes every patch above level
@@ -7082,6 +7382,131 @@ mod placement_tests {
         assert!(cut_by_pools(&o, &[10, 10], &[3.0, 1.0], Level0::Kept(&kept)).is_none());
     }
     // ==================== fine levels by the pools: end
+
+    // ==================== the levels of the walls first: begin (amr_pool.md 14.63, C-D95)
+    /// C-D95: with the levels of the walls first the faster end of the devices takes the
+    /// levels above the flow's before those of the flow. In [`deep`] with the flow's finest
+    /// level 1, the 16 patches of level 2 go first and the 8 of level 1 take what is left;
+    /// pools that hold everything, or no level above the flow's, give the cuts of the pools
+    /// alone.
+    #[test]
+    fn the_levels_above_the_flow_s_take_the_pools_first() {
+        let o = deep();
+        let by = |caps: &[u64], speed: &[f64], walls_from: usize, level0: Level0<'_>| {
+            rule_p(&o, caps, speed, level0, FineLevels::WallsFirst, walls_from)
+                .expect("rule P")
+                .map(|s| (s.cuts, s.owned))
+        };
+        // level 0: three real patches and the covered one on device 0, four on device 1
+        let (kept, _) = cut(&o, &[100, 100], &[1.0, 1.0], Level0::Given(&[3, 4])).expect("the patches fit");
+        // pools that hold everything: all 24 patches above level 0 on the faster device
+        let (cuts, owned) = by(&[100, 100], &[3.0, 1.0], 2, Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!((cuts.level(1), cuts.level(2)), (&[u64::MAX][..], &[u64::MAX][..]));
+        assert_eq!(owned, vec![4 + 24, 4]);
+        // the pool of the faster device holds 4 + 10 patches: the first ten of level 2 (208 to
+        // 217) and none of level 1. By the pools alone it took 24, 25 and seven of level 2
+        let (cuts, owned) = by(&[14, 100], &[3.0, 1.0], 2, Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!(cuts.level(2), &[218]);
+        assert_eq!(cuts.level(1), &[0]);
+        assert_eq!(owned, vec![4 + 10, 4 + 6 + 8]);
+        // the last device the faster: the last ten of level 2 (214 to 223), level 1 on device 0
+        let (cuts, owned) = by(&[100, 14], &[1.0, 3.0], 2, Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!(cuts.level(2), &[214]);
+        assert_eq!(cuts.level(1), &[u64::MAX]);
+        assert_eq!(owned, vec![4 + 6 + 8, 4 + 10]);
+        // a pool that holds level 2 and three more patches: the first three of level 1 (24, 25
+        // and 26; 27 lies on the other device, away from the patches it covers)
+        let (cuts, owned) = by(&[4 + 16 + 3, 100], &[3.0, 1.0], 2, Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!((cuts.level(1), cuts.level(2)), (&[27u64][..], &[u64::MAX][..]));
+        assert_eq!(owned, vec![4 + 16 + 3, 4 + 5]);
+        // no level above the flow's (the flow refines to the finest level) and no level of the
+        // flow above 0: by the pools alone
+        for walls_from in [0, 1, 3] {
+            assert_eq!(
+                by(&[14, 100], &[3.0, 1.0], walls_from, Level0::Kept(&kept)),
+                cut_by_pools(&o, &[14, 100], &[3.0, 1.0], Level0::Kept(&kept)),
+                "walls from level {walls_from}"
+            );
+        }
+        // neither pool holds them
+        assert!(by(&[10, 10], &[3.0, 1.0], 2, Level0::Kept(&kept)).is_none());
+    }
+
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    /// [`deep`] with the own set `own` on level 2, its patch list as the tree lists it: on
+    /// level 2 the rest and the set apart, the set second with `top`.
+    fn deep_own(own: &[u64], top: bool) -> Outline {
+        let mut patches: Vec<(u8, u64, u8)> = [0, 1, 2, 4, 5, 6, 7].iter().map(|&k| (0, k, REAL)).collect();
+        patches.push((0, 3, COVERED));
+        patches.extend((24..32).map(|k| (1, k, if k == 26 || k == 27 { COVERED } else { REAL })));
+        let (set, rest): (Vec<u64>, Vec<u64>) = (208..224).partition(|k| own.contains(k));
+        let level2 = if top { [rest, set].concat() } else { [set, rest].concat() };
+        patches.extend(level2.into_iter().map(|k| (2, k, REAL)));
+        let set = OwnSet::new(2, top, own.to_vec()).unwrap();
+        Outline::of(listed(&patches, 2).list, Vec::new(), 2, Some(set))
+    }
+
+    /// The owners of the patches of `o` by `cuts`, in list order, never fall within a level and
+    /// role (the patches a device owns are one range of the list, `multi::owned_ranges`).
+    fn assert_ranges(o: &Outline, cuts: &Cuts) {
+        let (level, key, role) = &o.list;
+        for k in 1..level.len() {
+            if level[k] == level[k - 1] && role[k] == role[k - 1] {
+                let (a, b) = (cuts.owner(usize::from(level[k - 1]), key[k - 1]), cuts.owner(usize::from(level[k]), key[k]));
+                assert!(a <= b, "patch {k} (level {}, key {}) on device {b} after one on device {a}", level[k], key[k]);
+            }
+        }
+    }
+
+    /// C-D96: the wall region of the finest level (the own set) lies at the end of the curve
+    /// where the faster device is, which takes it first, though no level lies above the flow's
+    /// (C-D95 places such a tree by the pools alone). Every placement keeps the patches of a
+    /// device one range of the list.
+    #[test]
+    fn the_wall_region_takes_the_pool_of_the_faster_device_first() {
+        let own = [209, 213, 218, 222];
+        let by = |o: &Outline, caps: &[u64], speed: &[f64], fine: FineLevels, level0: Level0<'_>| {
+            rule_p(o, caps, speed, level0, fine, 3).expect("rule P").map(|s| (s.cuts, s.owned))
+        };
+        let o = deep_own(&own, true);
+        let (kept, _) = cut(&o, &[100, 100], &[1.0, 1.0], Level0::Given(&[3, 4])).expect("the patches fit");
+        // the last device the faster, its pool 4 + 4: the set alone. The cut of level 2 is the
+        // end of the curve before the set (level-1 key 31), that of level 1 key 32
+        let (cuts, owned) = by(&o, &[100, 8], &[1.0, 3.0], FineLevels::WallsFirst, Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!((cuts.level(1), cuts.level(2)), (&[32u64][..], &[256u64][..]));
+        assert_eq!(owned, vec![4 + 8 + 12, 4 + 4]);
+        assert!(own.iter().all(|&k| cuts.owner(2, k) == 1));
+        assert!((208..224).filter(|k| !own.contains(k)).all(|k| cuts.owner(2, k) == 0));
+        assert!(cuts.own().is_some_and(|s| s.top() && s.keys() == own));
+        assert_ranges(&o, &cuts);
+        // a pool of 4 + 6: the set and the last two patches before it (level-1 keys 30, 31)
+        let (cuts, owned) = by(&o, &[100, 10], &[1.0, 3.0], FineLevels::WallsFirst, Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!((cuts.level(1), cuts.level(2)), (&[30u64][..], &[240u64][..]));
+        assert_eq!(owned, vec![4 + 6 + 12, 4 + 4 + 2]);
+        assert_ranges(&o, &cuts);
+        // the set first when device 0 is the faster: it takes the set, level 1 and the rest of
+        // level 2 go to device 1
+        let o = deep_own(&own, false);
+        let (kept, _) = cut(&o, &[100, 100], &[1.0, 1.0], Level0::Given(&[3, 4])).expect("the patches fit");
+        let (cuts, owned) = by(&o, &[8, 100], &[3.0, 1.0], FineLevels::WallsFirst, Level0::Kept(&kept)).expect("the patches fit");
+        assert_eq!((cuts.level(1), cuts.level(2)), (&[0u64][..], &[223u64][..]));
+        assert_eq!(owned, vec![4 + 4, 4 + 8 + 12]);
+        assert!(own.iter().all(|&k| cuts.owner(2, k) == 0));
+        assert_ranges(&o, &cuts);
+        // the other rules give ranges of the list too, and the cuts carry the set
+        for top in [false, true] {
+            let o = deep_own(&own, top);
+            for fine in [FineLevels::Speed, FineLevels::Pools, FineLevels::Levels, FineLevels::WallsFirst] {
+                for speed in [[1.0, 1.0], [3.0, 1.0], [1.0, 3.0]] {
+                    let (cuts, _) = by(&o, &[100, 100], &speed, fine, Level0::Free).expect("the patches fit");
+                    assert!(cuts.own().is_some_and(|s| s.top() == top), "{fine:?}");
+                    assert_ranges(&o, &cuts);
+                }
+            }
+        }
+    }
+    // ==================== own set of a level: end
+    // ==================== the levels of the walls first: end
 
     #[test]
     fn the_outline_counts_every_level() {

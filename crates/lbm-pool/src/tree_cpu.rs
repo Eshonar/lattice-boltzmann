@@ -24,6 +24,9 @@ pub struct CpuTree {
     /// The placement's cuts in the view's layout.
     cuts: Vec<u64>,
     cuts_old: Vec<u64>,
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    own: Option<crate::multi::OwnSet>,
+    // ==================== own set of a level: end
     /// The data slots are a pool of fixed size (amr_pool.md 14.39, C-D49).
     slots_fixed: bool,
     /// The sibling groups are a pool of fixed size (amr_pool.md 14.39, C-D49).
@@ -104,6 +107,7 @@ impl CpuTree {
             placement: crate::multi::Placement::single(),
             cuts: Vec::new(),
             cuts_old: Vec::new(),
+            own: None,
             slots_fixed: false,
             groups_fixed: false,
             numa_node: None,
@@ -136,6 +140,14 @@ impl CpuTree {
             v.n_devices = n;
             v.cut_levels = self.placement.cuts.levels() as u32;
         }
+        // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+        if let Some(o) = &self.own {
+            v.own_keys = o.keys().as_ptr();
+            v.n_own = o.keys().len() as u64;
+            v.own_level = o.level() as u32;
+            v.own_top = u32::from(o.top());
+        }
+        // ==================== own set of a level: end
         v
     }
 
@@ -424,12 +436,24 @@ impl TreeExec for CpuTree {
 
     fn set_placement(&mut self, p: crate::multi::Placement) -> Result<(), KernelError> {
         p.check()?;
+        crate::multi::check_own(&p, self.own.as_ref())?;
         let (cuts, old) = p.flat();
         self.cuts = cuts;
         self.cuts_old = old;
         self.placement = p;
         Ok(())
     }
+
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    fn own(&self) -> Option<&crate::multi::OwnSet> {
+        self.own.as_ref()
+    }
+
+    fn set_own(&mut self, own: Option<crate::multi::OwnSet>) -> Result<(), KernelError> {
+        self.own = own;
+        Ok(())
+    }
+    // ==================== own set of a level: end
 
     fn slots_fixed(&self) -> bool {
         self.slots_fixed

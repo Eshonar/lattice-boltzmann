@@ -15,6 +15,9 @@ pub struct GpuTree {
     raw: NonNull<ffi::LbmPoolTreeGpu>,
     device: i32,
     placement: crate::multi::Placement,
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    own: Option<crate::multi::OwnSet>,
+    // ==================== own set of a level: end
     /// The data slots are a pool of fixed size (amr_pool.md 14.39, C-D49).
     slots_fixed: bool,
     /// The sibling groups are a pool of fixed size (amr_pool.md 14.39, C-D49).
@@ -40,6 +43,7 @@ impl GpuTree {
             raw,
             device,
             placement: crate::multi::Placement::single(),
+            own: None,
             slots_fixed: false,
             groups_fixed: false,
             stage: None,
@@ -237,6 +241,7 @@ impl TreeExec for GpuTree {
 
     fn set_placement(&mut self, p: crate::multi::Placement) -> Result<(), KernelError> {
         p.check()?;
+        crate::multi::check_own(&p, self.own.as_ref())?;
         let (cuts, old) = p.flat();
         let n = p.cuts.n_devices();
         let levels = p.cuts.levels() as u32;
@@ -254,6 +259,20 @@ impl TreeExec for GpuTree {
         self.placement = p;
         Ok(())
     }
+
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    fn own(&self) -> Option<&crate::multi::OwnSet> {
+        self.own.as_ref()
+    }
+
+    fn set_own(&mut self, own: Option<crate::multi::OwnSet>) -> Result<(), KernelError> {
+        let (level, top, keys) = own.as_ref().map_or((0, 0, &[][..]), |o| (o.level() as u32, u32::from(o.top()), o.keys()));
+        // SAFETY: live handle; `keys` holds `keys.len()` keys.
+        check(unsafe { ffi::lbm_pool_tree_gpu_set_own(self.raw.as_ptr(), level, top, keys.len() as u64, keys.as_ptr()) })?;
+        self.own = own;
+        Ok(())
+    }
+    // ==================== own set of a level: end
 
     fn slots_fixed(&self) -> bool {
         self.slots_fixed

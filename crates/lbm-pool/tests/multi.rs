@@ -18,8 +18,8 @@ use lbm_mesh::{
 };
 use lbm_pool::data_move::{GpuSlotFields, MoveExec, Moved, SlotFields, move_data};
 use lbm_pool::multi::{
-    self, Cuts, NEED_CKID, NEED_GSRC, NEED_HALO, NEED_MIG, NEED_MSRC, NEED_OWN, NEED_RFX, Placement,
-    SlotRows,
+    self, Cuts, NEED_CKID, NEED_GSRC, NEED_HALO, NEED_MIG, NEED_MSRC, NEED_OWN, NEED_RFX, OwnSet,
+    Placement, SlotRows,
 };
 use lbm_pool::tree::{
     self, CHILDREN, DecideOptions, Decided, Derived, Forest, NBR, Nodes, Pool, Snapshot, TreeBox,
@@ -1151,3 +1151,100 @@ fn slot_rows_cross_devices() {
     // Built with CUDA, a machine without a device fails the test here.
     lbm_kernels::gpu_for_test();
 }
+
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+// ------------------------------------------------------------------ M7: an own set
+
+/// A random own set of the finest level of `t` (some of its real leaves and a key that is no
+/// patch) and random cuts of `n_dev` devices in the order of its cut keys.
+fn own_case(t: &Topology, n_dev: usize, top: bool, rng: &mut Rng) -> (OwnSet, Cuts) {
+    let lw = t.num_levels() - 1;
+    let mut keys: Vec<u64> = t.leaves().iter().filter(|k| k.level as usize == lw).map(|k| k.morton()).filter(|_| rng.chance(0.4)).collect();
+    keys.push(t.leaves().iter().filter(|k| k.level as usize == lw).map(|k| k.morton()).max().unwrap_or(0) + 1);
+    keys.sort_unstable();
+    keys.dedup();
+    let set = OwnSet::new(lw, top, keys).unwrap();
+    let cuts: Vec<Vec<u64>> = (0..t.num_levels())
+        .map(|l| {
+            let mut at: Vec<u64> = t.leaves().iter().filter(|k| k.level as usize == l).map(|k| set.cut_key(l, k.morton())).collect();
+            at.sort_unstable();
+            let mut pick: Vec<usize> = (1..n_dev).map(|_| rng.below(at.len() as u64 + 1) as usize).collect();
+            pick.sort_unstable();
+            pick.into_iter().map(|i| at.get(i).copied().unwrap_or(u64::MAX)).collect()
+        })
+        .collect();
+    (set.clone(), Cuts::new(n_dev as u32, cuts).unwrap().with_own(Some(set)))
+}
+
+/// The patches of every level and role of a snapshot by key, and the keys in list order.
+fn role_keys(s: &Snapshot) -> Vec<[Vec<u64>; 3]> {
+    s.derived
+        .ranges
+        .iter()
+        .map(|r| [0, 1, 2].map(|j| (r[j]..r[j + 1]).map(|k| s.nodes.key[s.patches[k as usize] as usize]).collect()))
+        .collect()
+}
+
+/// M7 (C-D96): with an own set the tree lists the patches of its level apart, in the order of
+/// their cut keys, every role (the same patches as without one); the patches a device owns by
+/// the cuts are its owned ranges and carry its OWN flag; CPU splits give the same bits.
+#[test]
+fn an_own_set_lists_its_level_by_the_cut_keys() {
+    let mut checked = 0usize;
+    for (name, t) in meshes() {
+        if t.num_levels() < 2 {
+            continue;
+        }
+        let f = forest_of(&t);
+        let lw = t.num_levels() - 1;
+        let mut plain = CpuTree::new(f.nodes.groups(), 1, Split::serial()).unwrap();
+        load(&mut plain, &f).unwrap();
+        let der = derive(&mut plain, &f.tbox).unwrap();
+        let plain = role_keys(&snapshot(&mut plain, &der).unwrap());
+        let mut rng = Rng(0x0c0d96 ^ t.num_patches() as u64);
+        for n_dev in [2usize, 3] {
+            for top in [false, true] {
+                let (set, cuts) = own_case(&t, n_dev, top, &mut rng);
+                for d in 0..n_dev {
+                    let dname = format!("{name}, {n_dev} devices, top {top}, device {d}");
+                    let mut runs = Vec::new();
+                    for (sname, split) in cpu_splits() {
+                        let mut c = CpuTree::new(f.nodes.groups(), 1, split).unwrap();
+                        c.set_own(Some(set.clone())).unwrap();
+                        runs.push((sname, fresh(&mut c, &f, Placement::new(d as u32, cuts.clone()).unwrap())));
+                    }
+                    let (bname, (s0, r0)) = &runs[0];
+                    for (rname, (s, r)) in &runs[1..] {
+                        assert!(s == s0, "{dname}: {rname} differs from {bname}");
+                        assert!(r == r0, "{dname}: {rname} owned ranges differ");
+                    }
+                    let got = role_keys(s0);
+                    for (l, roles) in got.iter().enumerate() {
+                        for (j, keys) in roles.iter().enumerate() {
+                            let ck: Vec<u64> = keys.iter().map(|&k| set.cut_key(l, k)).collect();
+                            assert!(ck.windows(2).all(|w| w[0] < w[1]), "{dname}: level {l} role {j} not in the order of the cut keys");
+                            let mut sorted = keys.clone();
+                            sorted.sort_unstable();
+                            assert_eq!(sorted, plain[l][j], "{dname}: level {l} role {j} lists other patches");
+                            let at = s0.derived.ranges[l][j];
+                            let [a, b] = r0[l][j];
+                            for (i, &k) in keys.iter().enumerate() {
+                                let mine = cuts.owner(l, k) == d as u32;
+                                let pos = at + i as u64;
+                                let range = format!("{dname}: level {l} role {j} key {k} and the owned range [{a}, {b})");
+                                assert_eq!(mine, (a..b).contains(&pos), "{range}");
+                                let node = s0.patches[pos as usize] as usize;
+                                assert_eq!(s0.nodes.need[node] & NEED_OWN != 0, mine, "{dname}: OWN of level {l} key {k}");
+                            }
+                            if l == lw && j == 0 && keys.iter().any(|&k| set.contains(k)) {
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no mesh had a real patch of the set");
+}
+// ==================== own set of a level: end

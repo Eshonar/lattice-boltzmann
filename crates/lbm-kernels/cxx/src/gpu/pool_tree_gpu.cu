@@ -109,6 +109,7 @@ struct lbm_pool_tree_gpu {
     size_t temp_bytes = 0;
     uint64_t* cuts = nullptr;              // [cut_levels * (n_devices - 1)] (amr_pool.md 8.2)
     uint64_t* cuts_old = nullptr;          // null outside a recut
+    uint64_t* own_keys = nullptr;          // [n_own] (amr_pool.md 14.64, C-D96)
 };
 
 namespace {
@@ -262,6 +263,7 @@ cudaError_t release_all(Tree* t) {
     note(cudaFree(t->v.peer));
     note(cudaFree(t->cuts));
     note(cudaFree(t->cuts_old));
+    note(cudaFree(t->own_keys));
     note(cudaFree(t->v.child));
     note(cudaFree(t->v.data));
     note(cudaFree(t->v.nbr));
@@ -436,6 +438,44 @@ extern "C" int32_t lbm_pool_tree_gpu_set_cuts(lbm_pool_tree_gpu* t, uint32_t n_d
     }
     return LBM_OK;
 }
+
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+extern "C" int32_t lbm_pool_tree_gpu_set_own(lbm_pool_tree_gpu* t, uint32_t own_level,
+                                             uint32_t own_top, uint64_t n_own,
+                                             const uint64_t* own_keys) {
+    const char* who = "lbm_pool_tree_gpu_set_own";
+    if (int rc = select_device(t, who)) return rc;
+    if (n_own > 0 && !own_keys) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: %llu keys without an array", who,
+                              (unsigned long long)n_own);
+    }
+    for (uint64_t k = 1; k < n_own; ++k) {
+        if (own_keys[k - 1] >= own_keys[k]) {
+            return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: keys %llu and %llu do not increase",
+                                  who, (unsigned long long)(k - 1), (unsigned long long)k);
+        }
+    }
+    LBM_CUDA_CHECK(cudaStreamSynchronize(t->stream));
+    LBM_CUDA_CHECK(cudaFree(t->own_keys));
+    t->own_keys = nullptr;
+    t->v.own_keys = nullptr;
+    t->v.n_own = 0;
+    t->v.own_level = 0;
+    t->v.own_top = 0;
+    if (n_own > 0) {
+        LBM_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&t->own_keys), n_own * sizeof(uint64_t)));
+        LBM_CUDA_CHECK(cudaMemcpy(t->own_keys, own_keys, n_own * sizeof(uint64_t),
+                                  cudaMemcpyHostToDevice));
+        // pageable copies may still be in flight on the legacy stream (as in set_cuts)
+        LBM_CUDA_CHECK(cudaStreamSynchronize(cudaStreamLegacy));
+        t->v.own_keys = t->own_keys;
+        t->v.n_own = n_own;
+        t->v.own_level = own_level;
+        t->v.own_top = own_top != 0 ? 1u : 0u;
+    }
+    return LBM_OK;
+}
+// ==================== own set of a level: end
 
 extern "C" int32_t lbm_pool_tree_gpu_pool_state(const lbm_pool_tree_gpu* t, int32_t pool,
                                                 uint64_t* out_capacity, uint64_t* out_hwm) {

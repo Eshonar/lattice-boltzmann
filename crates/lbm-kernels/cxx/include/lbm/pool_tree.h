@@ -182,8 +182,39 @@ LBM_HD LBM_INLINE uint32_t owner_by(const uint64_t* cuts, uint32_t n_dev, uint32
     return d;
 }
 
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+constexpr uint64_t OWN_TOP = 1ull << 63;
+
+// Whether `key` of the own level is in the own set (the keys are increasing).
+LBM_HD LBM_INLINE bool in_own(const TreeView& t, uint64_t key) {
+    uint64_t lo = 0u, hi = t.n_own;
+    while (lo < hi) {
+        const uint64_t mid = lo + (hi - lo) / 2u;
+        if (t.own_keys[mid] < key) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < t.n_own && t.own_keys[lo] == key;
+}
+
+// Whether the patch at level l with Morton code `key` is in the own set: only patches of the own
+// level are.
+LBM_HD LBM_INLINE bool in_own_at(const TreeView& t, uint32_t l, uint64_t key) {
+    return t.n_own != 0u && l == t.own_level && in_own(t, key);
+}
+
+// The key the cuts of level l order the patch `key` by: on the own level the top bit marks the
+// part that comes second (Morton keys of a tree stay below it).
+LBM_HD LBM_INLINE uint64_t cut_key(const TreeView& t, uint32_t l, uint64_t key) {
+    if (t.n_own == 0u || l != t.own_level) return key;
+    return (in_own_at(t, l, key) == (t.own_top != 0u)) ? key | OWN_TOP : key;
+}
+// ==================== own set of a level: end
+
 LBM_HD LBM_INLINE uint32_t owner_at(const TreeView& t, uint32_t l, uint64_t key) {
-    return owner_by(t.cuts, t.n_devices, t.cut_levels, l, key);
+    return owner_by(t.cuts, t.n_devices, t.cut_levels, l, cut_key(t, l, key));
 }
 
 LBM_HD LBM_INLINE uint32_t owner(const TreeView& t, uint64_t i) {
@@ -193,7 +224,7 @@ LBM_HD LBM_INLINE uint32_t owner(const TreeView& t, uint64_t i) {
 // The owner under the cuts before a recut (the same cuts outside a recut).
 LBM_HD LBM_INLINE uint32_t owner_old(const TreeView& t, uint64_t i) {
     return owner_by(t.cuts_old ? t.cuts_old : t.cuts, t.n_devices, t.cut_levels, t.level[i],
-                    t.key[i]);
+                    cut_key(t, t.level[i], t.key[i]));
 }
 
 // Whether node n holds a patch that this device keeps a slot for.
@@ -318,9 +349,42 @@ LBM_HD LBM_INLINE uint64_t patches_held(const TreeView& t, uint64_t i) {
 
 // ------------------------------------------------------------------------ selection passes
 
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+// Bit o is set when octant o of node i is a ghost node whose key is in the own set (`own`) or
+// is not.
+LBM_HD LBM_INLINE uint8_t ghost_part(const TreeView& t, uint64_t i, bool own) {
+    uint8_t bits = 0u;
+    for (int o = 0; o < CHILDREN; ++o) {
+        const uint64_t c = (uint64_t)t.child[i] + (uint64_t)o;
+        if (((t.role[i] >> o) & 1) && in_own_at(t, t.level[c], t.key[c]) == own) {
+            bits = (uint8_t)(bits | (1u << o));
+        }
+    }
+    return bits;
+}
+// ==================== own set of a level: end
+
 LBM_HD LBM_INLINE uint64_t select_count(const TreeView& t, int pass, uint64_t i) {
     const uint8_t s = t.state[i];
     switch (pass) {
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    case LBM_POOL_SEL_REAL_OWN:
+    case LBM_POOL_SEL_REAL_REST:
+        return (s == ST_REAL && in_own_at(t, t.level[i], t.key[i]) == (pass == LBM_POOL_SEL_REAL_OWN))
+                   ? 1u
+                   : 0u;
+    case LBM_POOL_SEL_GHOST_OWN:
+    case LBM_POOL_SEL_GHOST_REST:
+        return (s == ST_REAL && t.child[i] >= 0)
+                   ? (uint64_t)popcount8(ghost_part(t, i, pass == LBM_POOL_SEL_GHOST_OWN))
+                   : 0u;
+    case LBM_POOL_SEL_COVERED_OWN:
+    case LBM_POOL_SEL_COVERED_REST:
+        return (s == ST_INNER && t.role[i] == ROLE_COVERED &&
+                in_own_at(t, t.level[i], t.key[i]) == (pass == LBM_POOL_SEL_COVERED_OWN))
+                   ? 1u
+                   : 0u;
+    // ==================== own set of a level: end
     case LBM_POOL_SEL_EXPAND:
         return s == ST_INNER ? (uint64_t)CHILDREN : 0u;
     case LBM_POOL_SEL_REAL:
@@ -365,6 +429,17 @@ LBM_HD LBM_INLINE void select_write(const TreeView& t, int pass, uint64_t i, uin
         }
         return;
     }
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    case LBM_POOL_SEL_GHOST_OWN:
+    case LBM_POOL_SEL_GHOST_REST: {
+        const uint8_t bits = ghost_part(t, i, pass == LBM_POOL_SEL_GHOST_OWN);
+        int k = 0;
+        for (int o = 0; o < CHILDREN; ++o) {
+            if ((bits >> o) & 1) out[k++] = (uint64_t)t.child[i] + (uint64_t)o;
+        }
+        return;
+    }
+    // ==================== own set of a level: end
     default:
         out[0] = i;
         return;
@@ -973,7 +1048,7 @@ LBM_HD LBM_INLINE bool is_count_pass(int pass) {
 }
 
 LBM_HD LBM_INLINE bool valid_select(int pass) {
-    return pass >= LBM_POOL_SEL_EXPAND && pass <= LBM_POOL_SEL_INTERFACE;
+    return pass >= LBM_POOL_SEL_EXPAND && pass <= LBM_POOL_SEL_COVERED_REST;
 }
 
 } // namespace lbm::pool

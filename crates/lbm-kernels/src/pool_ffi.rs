@@ -177,6 +177,16 @@ pub const LBM_POOL_SEL_PEER: i32 = 9;
 /// Multi-level step (`amr_pool.md` 13.4): REAL node this device owns with a covered patch
 /// among its 26 same-level neighbours.
 pub const LBM_POOL_SEL_INTERFACE: i32 = 10;
+// ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+/// REAL, GHOST and COVERED of the nodes whose key is in the own set of the view
+/// (`LbmPoolTreeView::own_keys`), and of those whose key is not.
+pub const LBM_POOL_SEL_REAL_OWN: i32 = 11;
+pub const LBM_POOL_SEL_REAL_REST: i32 = 12;
+pub const LBM_POOL_SEL_GHOST_OWN: i32 = 13;
+pub const LBM_POOL_SEL_GHOST_REST: i32 = 14;
+pub const LBM_POOL_SEL_COVERED_OWN: i32 = 15;
+pub const LBM_POOL_SEL_COVERED_REST: i32 = 16;
+// ==================== own set of a level: end
 
 pub const LBM_POOL_MAP_ROWS: i32 = 0;
 pub const LBM_POOL_MAP_ROLES: i32 = 1;
@@ -289,6 +299,12 @@ pub struct LbmPoolTreeView {
     pub cuts_old: *const u64,
     pub n_devices: u32,
     pub cut_levels: u32,
+    // ==================== own set of a level: begin (amr_pool.md 14.64, C-D96)
+    pub own_keys: *const u64,
+    pub n_own: u64,
+    pub own_level: u32,
+    pub own_top: u32,
+    // ==================== own set of a level: end
 }
 
 /// `lbm_pool_tree_args`: extra inputs and outputs of a CPU map pass.
@@ -416,6 +432,7 @@ unsafe extern "C" {
         cuts: *const u64,
         cuts_old: *const u64,
     ) -> i32;
+    pub fn lbm_pool_tree_gpu_set_own(t: *mut LbmPoolTreeGpu, own_level: u32, own_top: u32, n_own: u64, own_keys: *const u64) -> i32;
     pub fn lbm_pool_tree_gpu_pool_state(
         t: *const LbmPoolTreeGpu,
         pool: i32,
