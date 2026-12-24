@@ -202,8 +202,17 @@ wale_constant = 0.325                                                           
 # User decision 2026-12-22 05:45: the model as a DDES (turbulence.md 3.2) from chk 795 on, so
 # that separated flow and the wake take the cell edge as the length (an LES there); the
 # attached boundary layer and the wall columns stay the model without shielding.
+# User decision 2026-12-24 12:45: from chk 903 on the k-omega SST model without shielding
+# ("sst", turbulence.md 14), with the columns' layer rule of wall_column.md 7. k and omega are
+# made once from the file's nu~ right after reading (turbulence.md 14, continuing a run of the
+# one-equation model); the cells hold more bytes than with nu~ alone. Before: "sa" to step
+# 795, "sa-ddes" from 795 to 903.
+# User decision 2026-12-24 16:33: the same model as a DDES ("sst-ddes", turbulence.md 14.7)
+# from the step the run was stopped at for it (the log names it), so that the separated flow
+# and the wake are resolved by the cells. The files of "sst" and "sst-ddes" hold the same
+# values (turbulence.md, S11).
 [turbulence]
-model = "sa-ddes"
+model = "sst-ddes"
 wall_columns = true            # columns of fine rows on the walls (docs/spec/wall_column.md)
 
 # Images every 8 steps of level 0 (512 steps of the finest level), on the mid-span plane
