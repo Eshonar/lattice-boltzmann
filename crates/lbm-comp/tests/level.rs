@@ -41,6 +41,7 @@ fn level(par: CompParams, force: ForceStep) -> LevelParams {
         force,
         use_grad: true,
         sa: None,
+        sst: false,
     }
 }
 
@@ -301,6 +302,8 @@ fn ghost_of_a_cubic_field_is_exact() {
             x: [0.0; 3],
             nt: [0.0; STENCIL],
             nt_holder: 0.0,
+            sst: [[0.0; STENCIL]; 2],
+            sst_holder: [0.0; 2],
         };
         let (s, a, used, _) = prolong_state(&lv, &lv, &inp);
         assert!(used);
@@ -351,6 +354,8 @@ fn ghost_falls_back_to_the_holder_cell() {
         x: [0.0; 3],
         nt: [0.0; STENCIL],
         nt_holder: 0.0,
+        sst: [[0.0; STENCIL]; 2],
+        sst_holder: [0.0; 2],
     };
     let g = prolong_cell(&lat, &lv, &lv, &inp);
     let missing = prolong_cell(
@@ -414,6 +419,8 @@ fn uniform_state_passes_the_interface_unchanged() {
             x: [0.0; 3],
             nt: [0.0; STENCIL],
             nt_holder: 0.0,
+            sst: [[0.0; STENCIL]; 2],
+            sst_holder: [0.0; 2],
         },
     );
     assert!(ghost.from_stencil);
@@ -435,6 +442,7 @@ fn uniform_state_passes_the_interface_unchanged() {
         fluid: [true; OCTANTS],
         x: [0.0; 3],
         nt: [0.0; OCTANTS],
+        sst: [[0.0; OCTANTS]; 2],
     };
     let cov = restrict_cell(&lat, &fine, &coarse, &ch, 1).expect("fluid children");
     assert_eq!((cov.e, cov.r), (e, 0));
@@ -525,6 +533,8 @@ fn a_uniform_velocity_crosses_the_interface_with_a_force() {
             x: xf,
             nt: [0.0; STENCIL],
             nt_holder: 0.0,
+            sst: [[0.0; STENCIL]; 2],
+            sst_holder: [0.0; 2],
         };
         let ghost = prolong_cell(&lat, &fine, &coarse, &inp);
         assert!(ghost.from_stencil);
@@ -542,6 +552,7 @@ fn a_uniform_velocity_crosses_the_interface_with_a_force() {
             fluid: [true; OCTANTS],
             x: x0,
             nt: [0.0; OCTANTS],
+            sst: [[0.0; OCTANTS]; 2],
         };
         for k in 0..OCTANTS {
             let xk = [0, 1, 2].map(|ax| x0[ax] + if (k >> ax) & 1 == 1 { 0.25 } else { -0.25 });
@@ -585,6 +596,7 @@ fn covered_cell_without_a_fluid_child_set() {
         fluid: [false; OCTANTS],
         x: [0.0; 3],
         nt: [0.0; OCTANTS],
+        sst: [[0.0; OCTANTS]; 2],
     };
     assert!(restrict_cell(&lat, &lv, &lv, &ch, 1).is_none());
     // one solid child: E is not kept, the gradient is zero, A is the mean of the others

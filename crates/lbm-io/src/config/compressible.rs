@@ -341,11 +341,12 @@ impl Config {
     // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
     /// Field bytes per cell of the compressible step of this case on the pool:
     /// [`POOL_BYTES_PER_CELL`], and [`POOL_SA_BYTES_PER_CELL`] with the Spalart-Allmaras
-    /// model.
+    /// model; with the k-omega SST model these and [`POOL_SST_BYTES_PER_CELL`].
     pub fn pool_bytes_per_cell(&self) -> u64 {
         match self.turbulence.model {
             TurbulenceModel::Subgrid => POOL_BYTES_PER_CELL,
             TurbulenceModel::Sa | TurbulenceModel::SaDdes => POOL_BYTES_PER_CELL + POOL_SA_BYTES_PER_CELL,
+            TurbulenceModel::Sst | TurbulenceModel::SstDdes => POOL_BYTES_PER_CELL + POOL_SA_BYTES_PER_CELL + POOL_SST_BYTES_PER_CELL,
         }
     }
     // ==================== turbulence: end
@@ -366,7 +367,7 @@ pub(super) fn issues(config: &Config) -> Vec<KeyIssue> {
     };
     let positive = |v: f64| v.is_finite() && v > 0.0;
     // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
-    if config.turbulence.model.spalart_allmaras() {
+    if config.turbulence.model.transported() {
         let model = config.turbulence.model.name();
         if config.max_level() == 0 {
             add(
@@ -395,10 +396,11 @@ pub(super) fn issues(config: &Config) -> Vec<KeyIssue> {
     // ==================== turbulence: end
     // ==================== wall columns: begin (docs/spec/wall_column.md)
     if config.turbulence.wall_columns {
-        if !config.turbulence.model.spalart_allmaras() {
+        if !config.turbulence.model.transported() {
             add(
                 "turbulence.wall_columns",
-                "the columns carry nu~ of the Spalart-Allmaras model: set turbulence.model (docs/spec/wall_column.md)".to_string(),
+                "the columns carry the values of a turbulence model (nu~, or k and omega): set turbulence.model (docs/spec/wall_column.md)"
+                    .to_string(),
             );
         }
         if config.geometry.is_empty() {
@@ -663,6 +665,11 @@ pub const POOL_BYTES_PER_CELL: u64 = 326;
 /// Field bytes per cell the Spalart-Allmaras model adds (`docs/spec/turbulence.md` 9.1): `nu~`
 /// 8 and the wall distance 4.
 pub const POOL_SA_BYTES_PER_CELL: u64 = 12;
+
+/// Field bytes per cell the k-omega SST model adds to those of the Spalart-Allmaras model, whose
+/// `nu~` is its `k` (`docs/spec/turbulence.md` 14.8): `omega` and `S F2` 16, and the copies of
+/// `omega` and of the eddy viscosity of the step 16.
+pub const POOL_SST_BYTES_PER_CELL: u64 = 32;
 
 /// Advice about a compressible case: what the compressible run leaves out, and values
 /// that are valid but unusual. Nothing here stops a run.

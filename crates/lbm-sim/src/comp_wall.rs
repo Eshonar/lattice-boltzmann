@@ -128,8 +128,12 @@ pub struct WallState {
     pub a: Vec<f64>,
     pub e: Vec<i64>,
     /// The stored `nu~` of the Spalart-Allmaras model per table node, in the lattice units of
-    /// level 0 (`docs/spec/turbulence.md` 9.5); empty without the model.
+    /// level 0 (`docs/spec/turbulence.md` 9.5); empty without the model. With the k-omega SST
+    /// model its `k`.
     pub nt: Vec<f64>,
+    /// `omega` and `S F2` of the k-omega SST model per table node, in the time units of level 0
+    /// (`docs/spec/turbulence.md` 14.8); empty without that model.
+    pub sst: [Vec<f64>; 2],
     // ==================== wall columns: begin (docs/spec/wall_column.md)
     pub columns: ColumnState,
     // ==================== wall columns: end
@@ -700,7 +704,7 @@ pub fn ffi_comp_table(t: &KernelTable, ct: &CompKernelTable) -> LbmWallCompTable
         sf_slot: ct.sf_slot.as_ptr(),
         eg_start: ct.eg_start.as_ptr(),
         eg_item: ct.eg_item.as_ptr(),
-        sa: i64::from(ct.sa),
+        sa: ct.model_kind(),
         sa_class: ct.sa_class.as_ptr(),
         sa_ring: ct.sa_ring.as_ptr(),
         sa_dist: ct.sa_dist.as_ptr(),

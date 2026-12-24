@@ -66,35 +66,69 @@ pub const DOWN_ROWS_SA: [CompRows; 5] = [CompRows::F(0), CompRows::State, CompRo
 /// The bytes of the buffers of [`DOWN_ROWS_SA`] per slot: F, E, A, r, `nu~`, the wall
 /// distance, M.
 pub const ROW_BYTES_SA: [usize; 7] = [Q * CELLS * 8, CELLS * 8, CELLS * 8, CELLS * 4, CELLS * 8, CELLS * 4, M_ROWS * CELLS * 8];
+// ==================== k-omega SST: begin (docs/spec/turbulence.md 14.8)
+/// [`UP_ROWS`] of a run with the k-omega SST model: `k` (the row of `nu~`), the wall distance,
+/// and `omega` and `S F2` go with the patches.
+pub const UP_ROWS_SST: [CompRows; 5] = [CompRows::F(0), CompRows::State, CompRows::Nt, CompRows::Dist, CompRows::Sst];
+/// [`DOWN_ROWS`] of a run with that model: with M the copies of `omega` and of the eddy
+/// viscosity, which the prolongation reads beside it.
+pub const DOWN_ROWS_SST: [CompRows; 7] =
+    [CompRows::F(0), CompRows::State, CompRows::Nt, CompRows::Dist, CompRows::Sst, CompRows::M, CompRows::Mt];
+/// The bytes of the buffers of [`DOWN_ROWS_SST`] per slot: F, E, A, r, `k`, the wall distance,
+/// `omega` and `S F2`, M, the copies.
+pub const ROW_BYTES_SST: [usize; 9] =
+    [Q * CELLS * 8, CELLS * 8, CELLS * 8, CELLS * 4, CELLS * 8, CELLS * 4, 2 * CELLS * 8, M_ROWS * CELLS * 8, 2 * CELLS * 8];
+// ==================== k-omega SST: end
 /// The most buffers the rows of a window have.
-const MAX_DOWN: usize = 7;
+const MAX_DOWN: usize = 9;
 
 /// Which rows the windows of a run move: with the Spalart-Allmaras model those of the model
-/// too. The buffers of the rows on the way back are those on the way in and, last, M.
+/// too. The buffers of the rows on the way back are those on the way in and then M (with the
+/// k-omega SST model M and the copies of the macroscopic pass).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransitRows {
     pub sa: bool,
+    /// The k-omega SST model, which has the rows of `sa` too (`docs/spec/turbulence.md` 14.8).
+    pub sst: bool,
 }
 
 impl TransitRows {
     /// The rows a chunk takes into the buffer.
     pub fn up_rows(self) -> &'static [CompRows] {
-        if self.sa { &UP_ROWS_SA } else { &UP_ROWS }
+        if self.sst {
+            &UP_ROWS_SST
+        } else if self.sa {
+            &UP_ROWS_SA
+        } else {
+            &UP_ROWS
+        }
     }
 
     /// The rows a chunk brings back.
     pub fn down_rows(self) -> &'static [CompRows] {
-        if self.sa { &DOWN_ROWS_SA } else { &DOWN_ROWS }
+        if self.sst {
+            &DOWN_ROWS_SST
+        } else if self.sa {
+            &DOWN_ROWS_SA
+        } else {
+            &DOWN_ROWS
+        }
     }
 
     /// The bytes per slot of the buffers of [`TransitRows::down_rows`].
     pub fn row_bytes(self) -> &'static [usize] {
-        if self.sa { &ROW_BYTES_SA } else { &ROW_BYTES }
+        if self.sst {
+            &ROW_BYTES_SST
+        } else if self.sa {
+            &ROW_BYTES_SA
+        } else {
+            &ROW_BYTES
+        }
     }
 
-    /// Buffers of the rows on the way in.
+    /// Buffers of the rows on the way in: the others only come back.
     pub fn up(self) -> usize {
-        self.row_bytes().len() - 1
+        self.row_bytes().len() - if self.sst { 2 } else { 1 }
     }
 
     /// Buffers of the rows on the way back.
@@ -114,10 +148,13 @@ impl TransitRows {
 }
 
 /// The rows a list of buffers is: those of a run with the model have `nu~` where the others
-/// have M, which their bytes tell apart.
+/// have M, and those of a run with the k-omega SST model `omega` and `S F2` where these have M,
+/// which their bytes tell apart.
 fn kind_of(bufs: &[Buf]) -> TransitRows {
+    let sa = bufs.get(4).is_some_and(|b| b.row_bytes as usize == ROW_BYTES_SA[4]);
     TransitRows {
-        sa: bufs.get(4).is_some_and(|b| b.row_bytes as usize == ROW_BYTES_SA[4]),
+        sa,
+        sst: sa && bufs.get(6).is_some_and(|b| b.row_bytes as usize == ROW_BYTES_SST[6]),
     }
 }
 // ==================== turbulence: end
@@ -445,7 +482,8 @@ pub struct RowsAccess {
 #[derive(Clone, Copy)]
 struct Side {
     base: [*mut u8; MAX_DOWN],
-    /// Side rows `0..kept` are kept rows (no row of M), `kept..rows` held results.
+    /// Side rows `0..kept` are kept rows (no row of the buffers that only come back, M and the
+    /// copies of the k-omega SST model), `kept..rows` held results.
     kept: u64,
     rows: u64,
 }
@@ -584,7 +622,7 @@ impl RowsAccess {
         let Some(s) = &self.side else {
             return Err(KernelError::invalid(format!("{who}: side row {i} and the access has no side rows")));
         };
-        let first = if k + 1 == self.kind.down() { s.kept } else { 0 };
+        let first = if k >= self.kind.up() { s.kept } else { 0 };
         if i < first || i >= s.rows {
             return Err(KernelError::invalid(format!("{who}: side row {i} of buffer {k}, which holds the rows {first}..{}", s.rows)));
         }
@@ -983,6 +1021,8 @@ pub struct TransitInputs {
     /// The home steps with the Spalart-Allmaras model: its rows move too
     /// (`docs/spec/turbulence.md` 9.6).
     pub sa: bool,
+    /// The home steps with the k-omega SST model (14.8): `sa` and the rows of that model.
+    pub sst: bool,
 }
 
 impl TransitInputs {
@@ -1011,6 +1051,7 @@ pub fn inputs<E: CompStepExec>(ex: &mut E, f: &mut E::CompStepFields, ms: &CompM
         return Ok(TransitInputs {
             steps,
             sa: ms.sa(),
+            sst: ms.sst(),
             ..TransitInputs::default()
         });
     }
@@ -1065,6 +1106,7 @@ pub fn inputs<E: CompStepExec>(ex: &mut E, f: &mut E::CompStepFields, ms: &CompM
         steps,
         free,
         sa: ms.sa(),
+        sst: ms.sst(),
     })
 }
 
@@ -1617,7 +1659,10 @@ pub fn plan(
     if inp.nbr.len() != n * NBR || inp.origin.len() != n * 3 || inp.plain.len() != n || inp.n_real + inp.n_ghost > n || !covers_fit {
         return Err(KernelError::invalid(format!("{who}: the inputs do not match {n} patches")));
     }
-    let kind = TransitRows { sa: inp.sa };
+    let kind = TransitRows {
+        sa: inp.sa,
+        sst: inp.sst,
+    };
     // a window of one step of the level
     let one = inp.steps != 2;
     let mut out = TransitPlan {
@@ -2154,11 +2199,13 @@ pub struct CoverRows<'a> {
     of: std::marker::PhantomData<&'a [u8]>,
 }
 
-/// Bytes of the buffers of [`CoverRows`] of one patch: F, E, A, nu~, r.
-const COVER_BYTES: [usize; 5] = [Q * 8 * 8, 8 * 8, 8 * 8, 8 * 8, 8 * 4];
+/// Bytes of the buffers of [`CoverRows`] of one patch: F, E, A, nu~, `omega` and `S F2` of the
+/// k-omega SST model, r.
+const COVER_BYTES: [usize; 6] = [Q * 8 * 8, 8 * 8, 8 * 8, 8 * 8, 2 * 8 * 8, 8 * 4];
 
-/// Bytes of [`COVER_BYTES`] of one patch together (nu~ counted whether there is one or not).
-const COVER_ALL: usize = COVER_BYTES[0] + COVER_BYTES[1] + COVER_BYTES[2] + COVER_BYTES[3] + COVER_BYTES[4];
+/// Bytes of [`COVER_BYTES`] of one patch together (the rows of the models counted whether there
+/// is one or not).
+const COVER_ALL: usize = COVER_BYTES[0] + COVER_BYTES[1] + COVER_BYTES[2] + COVER_BYTES[3] + COVER_BYTES[4] + COVER_BYTES[5];
 
 /// The buffers of [`CoverRows`] of `cap` patches behind each other at `base`, which is aligned to
 /// 8 bytes.
@@ -2173,7 +2220,8 @@ unsafe fn cover_rows(base: *mut u8, cap: usize) -> cffi::LbmPoolCoverRows {
         e: at(1) as *mut i64,
         a: at(2) as *mut f64,
         nt: at(3) as *mut f64,
-        r: at(4) as *mut u32,
+        sst: at(4) as *mut f64,
+        r: at(5) as *mut u32,
     }
 }
 
@@ -2339,8 +2387,12 @@ struct CpuDone {
 
 /// Buffer `k` of the rows `kind` in the fields of a buffer in host memory.
 fn cpu_field(f: &mut CompStepFields, kind: TransitRows, k: usize) -> &mut [u8] {
-    if k + 1 == kind.down() {
+    // the buffers that only come back: M and, with the k-omega SST model, the copies after it
+    if k == kind.up() {
         return bytes_of_mut(&mut f.comp.m);
+    }
+    if k > kind.up() {
+        return bytes_of_mut(&mut f.comp.mt);
     }
     match k {
         0 => bytes_of_mut(&mut f.f[0]),
@@ -2348,7 +2400,8 @@ fn cpu_field(f: &mut CompStepFields, kind: TransitRows, k: usize) -> &mut [u8] {
         2 => bytes_of_mut(&mut f.comp.a),
         3 => bytes_of_mut(&mut f.comp.r),
         4 => bytes_of_mut(&mut f.comp.nt),
-        _ => bytes_of_mut(&mut f.comp.dist),
+        5 => bytes_of_mut(&mut f.comp.dist),
+        _ => bytes_of_mut(&mut f.comp.sst),
     }
 }
 
@@ -2369,6 +2422,9 @@ impl CpuTransit {
         let mut f = CompStepFields::new_aa(capacity);
         if rows.sa {
             f.comp.enable_sa();
+        }
+        if rows.sst {
+            f.comp.enable_sst();
         }
         CpuTransit {
             f,
@@ -2838,6 +2894,9 @@ impl GpuSet {
         if rows.sa {
             f.enable_sa()?;
         }
+        if rows.sst {
+            f.enable_sst()?;
+        }
         let nbr = DeviceBuf::filled(device, (cap * NBR).max(1), -1i64)?;
         let origin = DeviceBuf::filled(device, (cap * 3).max(1), 0i32)?;
         let n_ifaces = iface_capacity(capacity) as usize;
@@ -2895,6 +2954,14 @@ impl GpuSet {
                 .ok_or_else(|| KernelError::invalid("GpuTransit: the fields have no rows of the Spalart-Allmaras model"))?;
             b[4] = nt.ptr();
             b[5] = dist.ptr();
+        }
+        if rows.sst {
+            let (sst, mt) = c
+                .sst
+                .as_ref()
+                .ok_or_else(|| KernelError::invalid("GpuTransit: the fields have no rows of the k-omega SST model"))?;
+            b[6] = sst.ptr();
+            b[rows.up() + 1] = mt.ptr();
         }
         b[rows.up()] = c.m.ptr();
         Ok(b)
@@ -2955,9 +3022,10 @@ impl GpuTransit {
     const COVER_SLOT_BYTES: usize = std::mem::size_of::<CoverPlace>() + COVER_ALL;
 
     /// Device bytes of one slot of one set (fields and tables); with the Spalart-Allmaras
-    /// model `nu~` and the wall distance too.
+    /// model `nu~` and the wall distance too, and with the k-omega SST model `omega`, `S F2`
+    /// and the two copies as well.
     pub fn set_device_bytes(rows: TransitRows) -> u64 {
-        let sa = if rows.sa { CELLS * (8 + 4) } else { 0 };
+        let sa = if rows.sa { CELLS * (8 + 4) } else { 0 } + if rows.sst { 4 * CELLS * 8 } else { 0 };
         (Q * CELLS * 8 + M_ROWS * CELLS * 8 + 3 * CELLS * 8 + CELLS * (8 + 8 + 4 + 1) + 2 + NBR * 8 + 12 + sa + Self::IFACE_BYTES + Self::COVER_SLOT_BYTES) as u64
     }
 
@@ -3145,6 +3213,9 @@ impl GpuTransit {
             let mut rows = unsafe { cover_rows(set.covers.ptr() as *mut u8, nv) };
             if !kind.sa {
                 rows.nt = std::ptr::null_mut();
+            }
+            if !kind.sst {
+                rows.sst = std::ptr::null_mut();
             }
             // SAFETY: as for the passes; the kernel writes the rows of the `nv` patches.
             check(unsafe {

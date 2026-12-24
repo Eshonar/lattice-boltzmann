@@ -113,6 +113,9 @@ pub struct Wanted {
     /// `nu~ / nu_inf` of the Spalart-Allmaras model: the cell's own stored value, which needs
     /// no neighbours (not part of [`Wanted::any`]).
     pub nu_tilde: bool,
+    /// `k` and `omega` of the k-omega SST model: the cell's own stored values, as `nu_tilde`.
+    pub turbulent_energy: bool,
+    pub specific_dissipation: bool,
 }
 
 impl Wanted {
@@ -135,6 +138,9 @@ pub struct LevelFields {
     pub schlieren: Vec<f64>,
     /// `nu~ / nu_inf` of the Spalart-Allmaras model; the run fills it, not [`LevelFields::set`].
     pub nu_tilde: Vec<f64>,
+    /// `k` in m^2/s^2 and `omega` in 1/s of the k-omega SST model; the run fills them.
+    pub turbulent_energy: Vec<f64>,
+    pub specific_dissipation: Vec<f64>,
 }
 
 impl LevelFields {
@@ -150,6 +156,8 @@ impl LevelFields {
             sensor: sized(wanted.sensor, 1),
             schlieren: sized(wanted.schlieren, 1),
             nu_tilde: sized(wanted.nu_tilde, 1),
+            turbulent_energy: sized(wanted.turbulent_energy, 1),
+            specific_dissipation: sized(wanted.specific_dissipation, 1),
         }
     }
 

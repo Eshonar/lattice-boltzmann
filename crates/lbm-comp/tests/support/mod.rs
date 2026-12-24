@@ -113,6 +113,9 @@ pub fn kernel_params_force(
         sa_scale: 1.0,
         sa_far: 0.0,
         sigma_dist: 0.0,
+        sst_k: 0.0,
+        sst_omega: 0.0,
+        sst_cd: 0.0,
         sa: 0,
         reserved: 0,
     }

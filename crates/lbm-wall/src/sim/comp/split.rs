@@ -24,6 +24,14 @@
 //! that sees the wall. An upwind step reads its six gradient neighbours, and one of them that
 //! is a node of the wall function holds the value C2 of this very step gives it: such a
 //! neighbour is in T3 (C2 runs where C3 does).
+//!
+//! With the k-omega SST model (`docs/spec/turbulence.md` 14.8) every node that sees the wall
+//! holds given values, the full cells among them, which the stencils of the cells around read:
+//! those of the own masked cells and those of the regular cells the device owns, whose step
+//! runs in the collision of the level. Such a node has the values of this step from C2 (the
+//! log layer's of its wall function, or what the wall columns gave it), so every one within
+//! two cells of a cell the device owns is in T3. The other tiers get `k`, `omega` and `S F2`
+//! from their owners with the wall exchange.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -752,11 +760,19 @@ impl WholeTable {
                 own(canon(std::array::from_fn(|a| c[a] + off[a])))
             })
         };
-        (0..n).into_par_iter().for_each(|x| {
+        // k-omega SST: the given values of a node there are those of this step's C2, and the
+        // stencils of the model's step read them (turbulence.md 14.8)
+        let given = |x: usize| ct.sst && ct.sa_class[x] <= SA_K_CURVE;
+        work.extend(on_threads(n, &|x, work| {
             if !own_t[x] && near_own(node_cell[x]) {
-                cl.c1(Entry::Node(x));
+                if given(x) {
+                    cl.c3(Entry::Node(x), work);
+                } else {
+                    cl.c1(Entry::Node(x));
+                }
             }
-        });
+            Ok(())
+        })?);
         (0..n_ring).into_par_iter().for_each(|r| {
             if !own_r[r] && near_own(ring_cell[r]) {
                 cl.c1(Entry::Ring(r));
@@ -1077,6 +1093,7 @@ impl WholeTable {
         // the model's classes of the part's masked cells, in its order
         if ct.sa {
             pc.sa = true;
+            pc.sst = ct.sst;
             pc.sa_class = nodes.iter().map(|&(_, i)| ct.sa_class[i]).collect();
             pc.sa_dist = nodes.iter().map(|&(_, i)| ct.sa_dist[i]).collect();
             pc.sa_full = nodes.iter().map(|&(_, i)| ct.sa_full[i]).collect();

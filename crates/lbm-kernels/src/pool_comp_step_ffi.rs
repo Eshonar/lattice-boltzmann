@@ -48,6 +48,12 @@ pub struct LbmPoolCompFields {
     pub nt: *mut f64,
     /// `[n_slots][64]`: wall distance in cells of the slot's level; as `nt`.
     pub dist: *const f32,
+    /// `[n_slots][2][64]`: `omega` and `S F2` of the k-omega SST model, whose `k` is `nt`
+    /// (`docs/spec/turbulence.md` 14.8); null for none (the model is then refused).
+    pub sst: *mut f64,
+    /// `[n_slots][2][64]`: `omega` and the eddy viscosity of the step, the copies of the
+    /// macroscopic pass; as `sst`.
+    pub mt: *mut f64,
 }
 
 /// One interface patch whose fine refluxing passes a transit buffer runs
@@ -76,7 +82,7 @@ pub struct LbmPoolCoverPlace {
 }
 
 /// `lbm_pool_cover_rows`: what the restriction writes for the eight covered cells above each of
-/// these patches.
+/// these patches. `sst` (`[i][2][8]`, `omega` and `S F2`) is null without the k-omega SST model.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LbmPoolCoverRows {
@@ -85,6 +91,7 @@ pub struct LbmPoolCoverRows {
     pub a: *mut f64,
     pub r: *mut u32,
     pub nt: *mut f64,
+    pub sst: *mut f64,
 }
 
 unsafe extern "C" {

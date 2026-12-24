@@ -41,15 +41,16 @@ use lbm_pool::comp_wall::{
 use lbm_kernels::wall_column::columns_bytes;
 use lbm_kernels::wall_comp::{
     LBM_WALL_COMP_BUF_EXCHANGE, LBM_WALL_COMP_BUF_M, LBM_WALL_COMP_BUF_NT, LBM_WALL_COMP_BUF_NU_W, LBM_WALL_COMP_BUF_T_DIR, LBM_WALL_COMP_BUF_TAU_W,
-    LBM_WALL_COMP_BUF_THETA_W, LBM_WALL_COMP_BUF_U_TAU,
+    LBM_WALL_COMP_BUF_OMEGA, LBM_WALL_COMP_BUF_SF, LBM_WALL_COMP_BUF_THETA_W, LBM_WALL_COMP_BUF_U_TAU,
 };
 use lbm_pool::tree::{self, DecideOptions, Forest, List, Pool as PoolKind, TreeBox, TreeExec};
 use lbm_pool::comp_move::SA_DIST_FAR;
 use lbm_pool::{CpuTree, Split};
 use lbm_wall::{
-    AxisKind, CellFrame, ColumnFluid, ColumnMesh, ColumnOptions, CompWallSim, Face as BoxFace, Held, SaOuter, SaWallNodes, SpalartAllmaras,
-    WallGeometry, WallRule, WallSim, WholeTable,
+    AxisKind, CellFrame, ColumnFluid, ColumnMesh, ColumnOptions, CompWallSim, Face as BoxFace, Held, MenterSst, SaOuter, SaWallNodes,
+    SpalartAllmaras, WallGeometry, WallRule, WallSim, WholeTable,
 };
+use lbm_wall::sst::Ambient;
 use rayon::prelude::*;
 
 use super::kernel_params;
@@ -110,6 +111,18 @@ pub struct NodeWallValues {
 /// of open faces and the table nodes of new walls (`docs/spec/turbulence.md` 2: 3, the value
 /// of the fully turbulent form).
 pub const SA_FREE_STREAM: f64 = 3.0;
+
+// ==================== k-omega SST: begin (docs/spec/turbulence.md 14)
+/// `CD_min` of the blending function of the k-omega SST model in kg m^-3 s^-2: Menter's 1e-10,
+/// read in SI units (`docs/spec/turbulence.md` 14.3).
+pub const SST_CD_MIN: f64 = 1.0e-10;
+
+/// The stored free stream of the model of `p` (the parameters of a level): `nu~`, or with the
+/// k-omega SST model `k`, and then `omega` in the time units of level 0 (`S F2` is zero there).
+pub fn model_stream(p: &CompParams) -> (f64, Option<f64>) {
+    if comp::is_sst(p.sa) { (p.sst_k, Some(p.sst_omega * p.sa_scale)) } else { (p.sa_far, None) }
+}
+// ==================== k-omega SST: end
 
 /// The shifts of the copies of the bodies beyond periodic faces that a wall distance looks at:
 /// one period back and forth along every periodic axis the bodies' box `bounds` does not
@@ -834,6 +847,8 @@ impl WallPlan {
         want.sa = params.sa;
         want.sa_scale = params.sa_scale;
         want.sa_far = params.sa_far;
+        // (and the free stream of the k-omega SST model, turbulence.md 14.8)
+        (want.sst_k, want.sst_omega, want.sst_cd) = (params.sst_k, params.sst_omega, params.sst_cd);
         // and the height of the wall columns (docs/spec/wall_column.md)
         want.sigma_dist = params.sigma_dist;
         if want != *params {
@@ -880,9 +895,16 @@ impl WallPlan {
         let sa = params.sa != comp::SA_OFF;
         if sa && !matches!(rule, WallRule::WallModel { .. }) {
             return Err(SimError::Unsupported(
-                "the Spalart-Allmaras model (turbulence.model) needs surface = \"wall_model\" on the bodies (docs/spec/turbulence.md 4)".into(),
+                "a turbulence model with transport equations (turbulence.model) needs surface = \"wall_model\" on the bodies (docs/spec/turbulence.md 4)"
+                    .into(),
             ));
         }
+        // the free stream of the k-omega SST model in the lattice units of ℓ_w (turbulence.md 14.3)
+        let sst = comp::is_sst(params.sa).then_some(Ambient {
+            k: params.sst_k,
+            omega: params.sst_omega,
+            cd_min: params.sst_cd,
+        });
         // ==================== turbulence: end
         lap("bodies, band and region");
 
@@ -903,7 +925,18 @@ impl WallPlan {
         // the model of the run on the reference stepper, which gives the table its classes,
         // stencils and distances: no shielding, nu~ solved in the cells of the wall function
         // (T-D2, turbulence.md 4.1). The distance of a node is that of its centroid, in cells.
-        if sa {
+        if let Some(ambient) = sst {
+            // the k-omega SST model: every node that sees a wall is given its values, the
+            // others carry k and omega (turbulence.md 14.5)
+            let (surface, images) = (surface.clone(), images.clone());
+            sim.set_sst(Some(MenterSst {
+                distance: Box::new(move |x: [f64; 3]| body_distance(&surface, &images, [0, 1, 2].map(|a| corner[a] + x[a] * dx)) / dx),
+                ambient,
+                // (the shielding of "sst-ddes" is the kernels': it changes no table)
+                shield: None,
+            }));
+            lap("classes and distances of the model");
+        } else if sa {
             let (surface, images) = (surface.clone(), images.clone());
             sim.set_spalart_allmaras(Some(SpalartAllmaras {
                 distance: Box::new(move |x: [f64; 3]| body_distance(&surface, &images, [0, 1, 2].map(|a| corner[a] + x[a] * dx)) / dx),
@@ -1025,6 +1058,7 @@ impl WallPlan {
                 first: COLUMN_FIRST * nu / (COLUMN_FRICTION * speed),
                 grow: COLUMN_GROW,
                 free_stream: SA_FREE_STREAM,
+                sst,
             };
             let mesh = ColumnMesh::new(geo, ColumnFluid::Compressible(*stepper.params()), opt);
             let keys: HashSet<[u32; 3]> = region.iter().copied().collect();
@@ -1190,6 +1224,38 @@ impl WallPlan {
     pub fn column_len(&self) -> usize {
         self.columns.as_ref().map_or(0, |c| c.mesh.state_len())
     }
+
+    /// Numbers in the state of the columns that stood before the rule of the turning wall
+    /// (`docs/spec/wall_column.md` 3.8), with the lines of the Spalart-Allmaras model
+    /// (`nu_tilde`) or those of the run's model.
+    pub fn column_len_earlier(&self, nu_tilde: bool) -> usize {
+        self.columns.as_ref().map_or(0, |c| c.mesh.state_len_earlier(if nu_tilde { 3 } else { c.mesh.lines() }))
+    }
+
+    /// The state of the columns from that of a file written before that rule
+    /// ([`ColumnMesh::state_from_earlier`]).
+    pub fn columns_from_earlier(&self, rows: &[f64]) -> Result<Vec<f64>, String> {
+        match &self.columns {
+            Some(c) => c.mesh.state_from_earlier(rows),
+            None => Err("no wall columns".into()),
+        }
+    }
+
+    // ==================== k-omega SST: begin (docs/spec/turbulence.md 14.6)
+    /// Numbers in the state of the same columns when they solve the Spalart-Allmaras model.
+    pub fn column_len_nu_tilde(&self) -> usize {
+        self.columns.as_ref().map_or(0, |c| c.mesh.state_len_nu_tilde())
+    }
+
+    /// The state of the columns of the k-omega SST model from that of the same columns with the
+    /// Spalart-Allmaras model ([`ColumnMesh::sst_state_from_nu_tilde`]).
+    pub fn columns_from_nu_tilde(&self, rows: &[f64]) -> Result<Vec<f64>, String> {
+        match &self.columns {
+            Some(c) => c.mesh.sst_state_from_nu_tilde(rows),
+            None => Err("no wall columns".into()),
+        }
+    }
+    // ==================== k-omega SST: end
 
     /// The columns of a device that holds the patches `by_key` (slot by key) and the part `part`
     /// of the walls' table, and owns the patches for which `own` is true.
@@ -1504,7 +1570,12 @@ impl WallPlan {
         walls.set_i64(ex, f, ms, LBM_WALL_COMP_BUF_E, &vec![ENERGY_NONE; nn])?;
         // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
         if ms.sa() {
-            walls.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, &vec![ms.params(lw).sa_far; nn])?;
+            let (nt, omega) = model_stream(ms.params(lw));
+            walls.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, &vec![nt; nn])?;
+            if let Some(omega) = omega {
+                walls.set(ex, f, ms, LBM_WALL_COMP_BUF_OMEGA, &vec![omega; nn])?;
+                walls.set(ex, f, ms, LBM_WALL_COMP_BUF_SF, &vec![0.0; nn])?;
+            }
         }
         // ==================== turbulence: end
         // ==================== wall band: begin (amr_pool.md 14.36, C-D46)
@@ -1776,6 +1847,11 @@ impl<W> PoolWalls<W> {
             a: self.walls.get(ex, f, ms, LBM_WALL_COMP_BUF_A)?,
             e: self.walls.get_i64(ex, f, ms, LBM_WALL_COMP_BUF_E)?,
             nt: if ms.sa() { self.walls.get(ex, f, ms, LBM_WALL_COMP_BUF_NT)? } else { Vec::new() },
+            sst: if ms.sst() {
+                [self.walls.get(ex, f, ms, LBM_WALL_COMP_BUF_OMEGA)?, self.walls.get(ex, f, ms, LBM_WALL_COMP_BUF_SF)?]
+            } else {
+                Default::default()
+            },
             columns: match &self.columns {
                 Some(c) => {
                     let part = c.get(&mut self.walls, ex, f)?;
@@ -1817,6 +1893,19 @@ impl<W> PoolWalls<W> {
                 )));
             }
             self.walls.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, &state.nt)?;
+        }
+        // omega and S F2 of the k-omega SST model, as nu~ (turbulence.md 14.8)
+        if ms.sst() && !state.sst[0].is_empty() {
+            if state.sst.iter().any(|v| v.len() != want[1]) {
+                return Err(KernelError::invalid(format!(
+                    "PoolWalls::set_state: {} and {} values of omega and S F2 for {} table nodes",
+                    state.sst[0].len(),
+                    state.sst[1].len(),
+                    want[1]
+                )));
+            }
+            self.walls.set(ex, f, ms, LBM_WALL_COMP_BUF_OMEGA, &state.sst[0])?;
+            self.walls.set(ex, f, ms, LBM_WALL_COMP_BUF_SF, &state.sst[1])?;
         }
         // ==================== turbulence: end
         self.columns.as_ref().map_or(Ok(()), |c| c.set(&mut self.walls, ex, f, &state.columns))
@@ -1983,9 +2072,27 @@ pub struct WallPiece {
     nodes: usize,
     /// The wall columns of the device.
     columns: Option<ColumnPiece>,
+    /// The wall-clock seconds the columns took of the cutting of the piece.
+    columns_seconds: f64,
 }
 
 impl WallPiece {
+    /// The wall-clock seconds the wall columns took of the cutting of the piece (for the log).
+    pub fn columns_seconds(&self) -> f64 {
+        self.columns_seconds
+    }
+
+    /// The columns the device solves, those it holds rows of, those of the whole walls, its cells
+    /// that get populations from them and its copies that get only what the columns give (`None`
+    /// without wall columns; for the log).
+    pub fn column_counts(&self) -> Option<[usize; 5]> {
+        self.columns.as_ref().map(|c| {
+            // (a column of ring 3 is only read: `ColumnSplit::sites_away`)
+            let solved = c.part.table.ring.iter().filter(|&&r| r <= 2).count();
+            [solved, c.sites.len(), c.whole[1], c.part.with_f, c.part.copies]
+        })
+    }
+
     /// The tiers of the part (own, to C3, to C1).
     pub fn tiers(&self) -> WallTiers {
         let p = &self.part;
@@ -2062,8 +2169,10 @@ impl WallPlan {
         }
         part.table.n_patches = cap;
         part.comp.mask.resize(cap, 0);
+        let clock = Instant::now();
         let columns = self.column_part(&by_key, &part, |key| pl.cuts.owner(lw, key) == me)?;
         Ok(WallPiece {
+            columns_seconds: clock.elapsed().as_secs_f64(),
             columns,
             device: me,
             n_devices: pl.cuts.n_devices().max(1),
@@ -2171,7 +2280,12 @@ impl WallPlan {
         // nu~ of every table node at the free stream of the model (the secondary nodes hold
         // none yet; the first nodes' cells hold it already at a start)
         if ms.sa() {
-            w.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, &vec![ms.params(lw).sa_far; nn])?;
+            let (nt, omega) = model_stream(ms.params(lw));
+            w.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, &vec![nt; nn])?;
+            if let Some(omega) = omega {
+                w.set(ex, f, ms, LBM_WALL_COMP_BUF_OMEGA, &vec![omega; nn])?;
+                w.set(ex, f, ms, LBM_WALL_COMP_BUF_SF, &vec![0.0; nn])?;
+            }
         }
         // ==================== turbulence: end
         // the marks of the cells the device holds
@@ -2203,6 +2317,7 @@ impl WallPlan {
         Ok(DeviceWalls {
             walls,
             columns: hold,
+            column_counts: piece.column_counts(),
             masked,
             level: lw,
             device: piece.device,
@@ -2306,16 +2421,20 @@ pub fn wall_parts(pieces: &[&WallPiece]) -> Result<Vec<WallPart>, SimError> {
 pub fn join_state(nodes: usize, parts: &[(Vec<u32>, WallState)]) -> Result<WallState, SimError> {
     // nu~ of the Spalart-Allmaras model when the parts hold it (turbulence.md 9.8)
     let sa = parts.iter().any(|(_, s)| !s.nt.is_empty());
+    // and omega and S F2 of the k-omega SST model (turbulence.md 14.8)
+    let sst = parts.iter().any(|(_, s)| !s.sst[0].is_empty());
     let mut out = WallState {
         f: vec![0.0; nodes * Q],
         a: vec![0.0; nodes],
         e: vec![0; nodes],
         nt: vec![0.0; if sa { nodes } else { 0 }],
+        sst: std::array::from_fn(|_| vec![0.0; if sst { nodes } else { 0 }]),
         columns: ColumnState::default(),
     };
     let mut seen = vec![false; nodes];
     for (ids, s) in parts {
-        if s.f.len() != ids.len() * Q || s.a.len() != ids.len() || s.e.len() != ids.len() || (sa && s.nt.len() != ids.len()) {
+        let model = (sa && s.nt.len() != ids.len()) || (sst && s.sst.iter().any(|v| v.len() != ids.len()));
+        if s.f.len() != ids.len() * Q || s.a.len() != ids.len() || s.e.len() != ids.len() || model {
             return Err(SimError::Invalid(format!(
                 "join_state: {} table nodes with {} populations, {} A and {} E",
                 ids.len(),
@@ -2334,6 +2453,10 @@ pub fn join_state(nodes: usize, parts: &[(Vec<u32>, WallState)]) -> Result<WallS
             out.e[g] = s.e[k];
             if sa {
                 out.nt[g] = s.nt[k];
+            }
+            if sst {
+                out.sst[0][g] = s.sst[0][k];
+                out.sst[1][g] = s.sst[1][k];
             }
         }
     }
@@ -2367,6 +2490,8 @@ pub struct DeviceWalls<W> {
     walls: CompWallDevice<W>,
     /// The wall columns (`docs/spec/wall_column.md`).
     columns: Option<ColumnHold>,
+    /// [`WallPiece::column_counts`] of the piece the walls were made from.
+    column_counts: Option<[usize; 5]>,
     level: usize,
     device: u32,
     /// The format of the F slots of ℓ_w.
@@ -2447,12 +2572,18 @@ impl<W> DeviceWalls<W> {
         [self.nodes * Q, self.nodes, self.nodes]
     }
 
+    /// The seconds the wall stages of the device took since the last call: the kernels of the wall
+    /// columns, the other stages ([`CompWalls::take_seconds`]).
+    pub fn take_stage_seconds(&mut self) -> [f64; 2] {
+        self.walls.walls().take_seconds()
+    }
+
     /// One line on the device's part for the log.
     pub fn describe(&self) -> String {
         let t = &self.tiers;
         let n = self.node_global.len();
         let secondary = self.node_slot[..t.n_own].iter().filter(|&&x| x < 0).count();
-        format!(
+        let line = format!(
             "device {}: {} of the {} compressible wall nodes on level {} ({} secondary) and {} ring cells, again for other devices {} nodes ({} to C3) and {} ring cells; {} cells without fluid around the bodies (a band of {} cells in a box of {} x {} x {} cells of the level)",
             self.device,
             t.n_own,
@@ -2468,7 +2599,23 @@ impl<W> DeviceWalls<W> {
             self.box_cells[0],
             self.box_cells[1],
             self.box_cells[2]
-        )
+        );
+        match self.describe_columns() {
+            Some(c) => format!("{line}; {c}"),
+            None => line,
+        }
+    }
+
+    /// What the device does of the wall columns, for the log (`None` without columns): a device
+    /// solves every column that reaches one of its cells, copies too (`ColumnMesh::split`).
+    pub fn describe_columns(&self) -> Option<String> {
+        self.column_counts.map(|[solved, held, all, with_f, copies]| {
+            format!(
+                "it solves {solved} of the {all} wall columns and reads the rows of {} more, {with_f} of its cells get populations from \
+                 them and {copies} copies what the columns give",
+                held - solved
+            )
+        })
     }
 
     /// The populations (raw F slots), A and E of the table nodes the device owns, with their
@@ -2490,7 +2637,22 @@ impl<W> DeviceWalls<W> {
         // nu~ of the Spalart-Allmaras model, in a run with it (turbulence.md 9.8)
         let mut nt = if ms.sa() { w.get(ex, f, ms, LBM_WALL_COMP_BUF_NT)? } else { Vec::new() };
         nt.truncate(n);
-        Ok((self.node_global[..n].to_vec(), WallState { f: fv, a: av, e: ev, nt, columns: ColumnState::default() }))
+        // omega and S F2 of the k-omega SST model (turbulence.md 14.8)
+        let mut sst: [Vec<f64>; 2] = if ms.sst() {
+            [w.get(ex, f, ms, LBM_WALL_COMP_BUF_OMEGA)?, w.get(ex, f, ms, LBM_WALL_COMP_BUF_SF)?]
+        } else {
+            Default::default()
+        };
+        sst.iter_mut().for_each(|v| v.truncate(n));
+        let state = WallState {
+            f: fv,
+            a: av,
+            e: ev,
+            nt,
+            sst,
+            columns: ColumnState::default(),
+        };
+        Ok((self.node_global[..n].to_vec(), state))
     }
 
     // ==================== wall columns: begin (docs/spec/wall_column.md)
@@ -2600,6 +2762,21 @@ impl<W> DeviceWalls<W> {
         w.set_i64(ex, f, ms, LBM_WALL_COMP_BUF_E, &ev)?;
         if let Some(nt) = &nt {
             w.set(ex, f, ms, LBM_WALL_COMP_BUF_NT, nt)?;
+        }
+        // omega and S F2 of the k-omega SST model, as nu~ (turbulence.md 14.8)
+        if ms.sst() && !state.sst[0].is_empty() {
+            if state.sst.iter().any(|v| v.len() != want[1]) {
+                return Err(KernelError::invalid(format!(
+                    "DeviceWalls::set_state: {} and {} values of omega and S F2 for {} table nodes",
+                    state.sst[0].len(),
+                    state.sst[1].len(),
+                    want[1]
+                )));
+            }
+            for (buf, v) in [(LBM_WALL_COMP_BUF_OMEGA, &state.sst[0]), (LBM_WALL_COMP_BUF_SF, &state.sst[1])] {
+                let own: Vec<f64> = g.iter().map(|&i| v[i as usize]).collect();
+                w.set(ex, f, ms, buf, &own)?;
+            }
         }
         if let Some(c) = &self.columns {
             c.set(self.walls.walls(), ex, f, &state.columns)?;

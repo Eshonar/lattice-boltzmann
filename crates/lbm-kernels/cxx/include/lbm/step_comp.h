@@ -30,6 +30,7 @@
 
 #include "comp.h"
 #include "sa.h"
+#include "sst.h"
 #include "storage.h"
 
 namespace lbm {
@@ -55,6 +56,11 @@ struct View {
     // nu~ [P][64] in the lattice units of level 0 and the wall distance [P][64] in cells.
     double* nt = nullptr;
     const float* dist = nullptr;
+    // The k-omega SST model (turbulence.md 14.8), read only with sst_on(prm): omega
+    // and S F2 [P][2][64], and their copies of the step, omega and the eddy viscosity,
+    // [P][2][64]; nt holds k. All in the lattice units of level 0.
+    double* sst = nullptr;
+    double* mt = nullptr;
 };
 
 // True when the wall stage takes cell c of patch p: the passes skip it.
@@ -132,6 +138,39 @@ LBM_HD LBM_INLINE void load_velocity(const View& v, CellRef r, double* u) {
     u[1] = mval(v, r, 2);
     u[2] = mval(v, r, 3);
 }
+
+// ==================== k-omega SST: begin (turbulence.md 14.8)
+// What the cells around read of a cell of the k-omega SST model during a step: k is the eighth
+// value of M, omega and the eddy viscosity are in mt. sa_scale is a power of two wherever levels
+// differ, so a value scaled to the level's units has the digits of the stored one.
+
+LBM_HD LBM_INLINE double mt_val(const View& v, CellRef r, int k) {
+    return v.mt[(size_t)r.p * MT_PER_PATCH + (size_t)k * PATCH_CELLS + r.c];
+}
+
+// A stored rate (omega, S F2) times this is the rate of the level.
+LBM_HD LBM_INLINE double sst_rate_unit(const lbm_comp_params& prm) { return 1.0 / prm.sa_scale; }
+
+// k, omega and the eddy viscosity of cell r before the step, lattice units of the level.
+LBM_HD LBM_INLINE double sst_k(const View& v, CellRef r) { return mval(v, r, MC_NT); }
+LBM_HD LBM_INLINE double sst_omega(const View& v, const lbm_comp_params& prm, CellRef r) {
+    return mt_val(v, r, MT_OMEGA) * sst_rate_unit(prm);
+}
+LBM_HD LBM_INLINE double sst_nut(const View& v, const lbm_comp_params& prm, CellRef r) {
+    return prm.sa_scale * mt_val(v, r, MT_NUT);
+}
+
+// The copies of cell c of patch p for the step: omega, and the eddy viscosity from k, omega and
+// S F2 of the step before (spec 14.4, T-D11), all three in the stored units.
+LBM_HD LBM_INLINE void sst_copy(const View& v, patch_t p, uint32_t c) {
+    const double* s = v.sst + (size_t)p * MT_PER_PATCH + c;
+    double* m = v.mt + (size_t)p * MT_PER_PATCH + c;
+    m[(size_t)MT_OMEGA * PATCH_CELLS] = s[(size_t)SST_OMEGA * PATCH_CELLS];
+    m[(size_t)MT_NUT * PATCH_CELLS] =
+        sst::eddy_viscosity(v.nt[(size_t)p * PATCH_CELLS + c], s[(size_t)SST_OMEGA * PATCH_CELLS],
+                            s[(size_t)SST_SF * PATCH_CELLS]);
+}
+// ==================== k-omega SST: end
 
 // Layouts of lbm_comp_layout.
 constexpr int LAYOUT_TWO = LBM_COMP_LAYOUT_TWO;
@@ -225,6 +264,7 @@ LBM_HD LBM_INLINE void macro_cell(const View& v, const S& st, const lbm_comp_par
     // nu~ of the step: the cells around read it from M while the collision pass writes nt.
     // 0 without the model: the pass writes every value of M
     m[(size_t)MC_NT * PATCH_CELLS] = prm.sa != LBM_COMP_SA_OFF ? v.nt[ic] : 0.0;
+    if (sst_on(prm)) sst_copy(v, p, c);
     if (sync) {
         v.a[ic] = a;
         v.e[ic] = e;
@@ -697,6 +737,251 @@ LBM_HD LBM_INLINE void sa_store(const View& v, const lbm_comp_params& prm, CellR
     v.nt[(size_t)r.p * PATCH_CELLS + r.c] = x / prm.sa_scale;
 }
 
+// ==================== k-omega SST: begin (turbulence.md 14.4)
+//
+// The functions follow lbm_wall::sim::WallSim::sst_node_with (crates/lbm-wall/src/sim/sst.rs)
+// operation by operation, with k, omega and the eddy viscosity of the step from the copies of
+// the macroscopic pass.
+
+// S^2 = 2 S_ab S_ab and the divergence of the velocity from G[3 a + b] = d u_b / d x_a.
+LBM_HD LBM_INLINE void sst_strain(const double* G, double& s2, double& div) {
+    const double s01 = G[1] + G[3];
+    const double s02 = G[2] + G[6];
+    const double s12 = G[5] + G[7];
+    s2 = 2.0 * (G[0] * G[0] + G[4] * G[4] + G[8] * G[8]) + (s01 * s01 + s02 * s02 + s12 * s12);
+    div = G[0] + G[4] + G[8];
+}
+
+// The bounds of k and omega over the cells around a departure point, by comparisons: the same
+// zero on every machine.
+struct SstBound {
+    double lo[2];
+    double hi[2];
+};
+
+LBM_HD LBM_INLINE SstBound sst_bound() {
+    SstBound b;
+    b.lo[0] = INFINITY;
+    b.lo[1] = INFINITY;
+    b.hi[0] = -INFINITY;
+    b.hi[1] = -INFINITY;
+    return b;
+}
+
+LBM_HD LBM_INLINE void sst_bound_take(SstBound& b, const double* x) {
+    for (int c = 0; c < 2; ++c) {
+        if (x[c] < b.lo[c]) b.lo[c] = x[c];
+        if (x[c] > b.hi[c]) b.hi[c] = x[c];
+    }
+}
+
+// The interpolated values x held within the bounds; low takes the lower ones.
+LBM_HD LBM_INLINE void sst_bound_hold(const SstBound& b, double* x, double* low) {
+    for (int c = 0; c < 2; ++c) {
+        if (x[c] < b.lo[c]) x[c] = b.lo[c];
+        if (x[c] > b.hi[c]) x[c] = b.hi[c];
+        low[c] = b.lo[c];
+    }
+}
+
+// k and omega at the departure point `dep` of cell r by cubic interpolation over 4^3 cells, bound
+// by the 2^3 cells around the point (class cubic). x: the two values of the cell itself.
+LBM_HD LBM_INLINE void sst_advect_cubic(const View& v, const lbm_comp_params& prm, CellRef r,
+                                        const double* dep, const double* x, double* advected,
+                                        double* low) {
+    const Stencil1 sx = axis_stencil(dep[0]);
+    const Stencil1 sy = axis_stencil(dep[1]);
+    const Stencil1 sz = axis_stencil(dep[2]);
+    const double unit = sst_rate_unit(prm);
+    double acc[2] = {0.0, 0.0};
+    SstBound b = sst_bound();
+    for (int kz = 0; kz < 4; ++kz) {
+        for (int ky = 0; ky < 4; ++ky) {
+            const double wyz = sy.w[ky] * sz.w[kz];
+            for (int kx = 0; kx < 4; ++kx) {
+                const CellRef n =
+                    cell_at(v, r.p, r.c, sx.i0 - 1 + kx, sy.i0 - 1 + ky, sz.i0 - 1 + kz);
+                const double vj[2] = {sst_k(v, n), mt_val(v, n, MT_OMEGA) * unit};
+                const double wt = sx.w[kx] * wyz;
+                acc[0] += wt * (vj[0] - x[0]);
+                acc[1] += wt * (vj[1] - x[1]);
+                const bool inner = (kx == 1 || kx == 2) && (ky == 1 || ky == 2) &&
+                                   (kz == 1 || kz == 2);
+                if (inner) sst_bound_take(b, vj);
+            }
+        }
+    }
+    advected[0] = x[0] + acc[0];
+    advected[1] = x[1] + acc[1];
+    sst_bound_hold(b, advected, low);
+}
+
+// The same by quadratic interpolation over the 3^3 values val[c][(dx + 1) + 3 (dy + 1) +
+// 9 (dz + 1)] around a cell (c = 0: k, 1: omega), bound by the 2^3 values around the point
+// (class quadratic).
+LBM_HD LBM_INLINE void sst_advect_quadratic(const double (*val)[27], const double* dep,
+                                            const double* x, double* advected, double* low) {
+    double w[3][3];
+    for (int a = 0; a < 3; ++a) sa::quadratic_weights(dep[a], w[a]);
+    double acc[2] = {0.0, 0.0};
+    for (int kz = 0; kz < 3; ++kz) {
+        for (int ky = 0; ky < 3; ++ky) {
+            const double wyz = w[1][ky] * w[2][kz];
+            for (int kx = 0; kx < 3; ++kx) {
+                const double wt = w[0][kx] * wyz;
+                acc[0] += wt * (val[0][kx + 3 * ky + 9 * kz] - x[0]);
+                acc[1] += wt * (val[1][kx + 3 * ky + 9 * kz] - x[1]);
+            }
+        }
+    }
+    const int i0[3] = {sa_cell_below(dep[0]), sa_cell_below(dep[1]), sa_cell_below(dep[2])};
+    SstBound b = sst_bound();
+    for (int kz = 0; kz < 2; ++kz) {
+        for (int ky = 0; ky < 2; ++ky) {
+            for (int kx = 0; kx < 2; ++kx) {
+                const int at = (i0[0] + kx + 1) + 3 * (i0[1] + ky + 1) + 9 * (i0[2] + kz + 1);
+                const double vj[2] = {val[0][at], val[1][at]};
+                sst_bound_take(b, vj);
+            }
+        }
+    }
+    advected[0] = x[0] + acc[0];
+    advected[1] = x[1] + acc[1];
+    sst_bound_hold(b, advected, low);
+}
+
+// The same for a cell r whose 3^3 cells around are full cells.
+LBM_HD LBM_INLINE void sst_advect_quadratic_at(const View& v, const lbm_comp_params& prm,
+                                               CellRef r, const double* dep, const double* x,
+                                               double* advected, double* low) {
+    const double unit = sst_rate_unit(prm);
+    double val[2][27];
+    for (int k = 0; k < 27; ++k) {
+        const CellRef n = cell_at(v, r.p, r.c, k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1);
+        val[0][k] = sst_k(v, n);
+        val[1][k] = mt_val(v, n, MT_OMEGA) * unit;
+    }
+    sst_advect_quadratic(val, dep, x, advected, low);
+}
+
+// First-order upwind values of k and omega from the six neighbours' k6 and w6 (class upwind; a
+// wall face passes the cell's own values); the lower bounds are the cell's own values.
+LBM_HD LBM_INLINE void sst_advect_upwind(const double* k6, const double* w6, const double* u,
+                                         const double* x, double* advected, double* low) {
+    advected[0] = x[0];
+    advected[1] = x[1];
+    for (int a = 0; a < 3; ++a) {
+        const int up = 2 * a + (u[a] > 0.0 ? 0 : 1);
+        advected[0] -= fabs(u[a]) * (x[0] - k6[up]);
+        advected[1] -= fabs(u[a]) * (x[1] - w6[up]);
+    }
+    low[0] = x[0];
+    low[1] = x[1];
+}
+
+// k, omega and the eddy viscosity of the six cells `reach` cells from r along the axes, in the
+// order -x, +x, -y, +y, -z, +z.
+LBM_HD LBM_INLINE void sst_six(const View& v, const lbm_comp_params& prm, CellRef r, int reach,
+                               double* k, double* w, double* nut) {
+    const double unit = sst_rate_unit(prm);
+    for (int a = 0; a < 3; ++a) {
+        for (int side = 0; side < 2; ++side) {
+            const int dir = side == 0 ? -1 : 1;
+            CellRef n = along(v, r, a, dir);
+            if (reach == 2) n = along(v, n, a, dir);
+            k[2 * a + side] = sst_k(v, n);
+            w[2 * a + side] = mt_val(v, n, MT_OMEGA) * unit;
+            nut[2 * a + side] = sst_nut(v, prm, n);
+        }
+    }
+}
+
+// The shielding function of DDES in cell r, which has no wall node (turbulence.md 14.7): that of
+// the Spalart-Allmaras model's DDES (sa_length) with the model's eddy viscosity nut of the step
+// and its own strength; 0 without LBM_COMP_SST_DDES. u, G and nu are those of the cell's
+// collision, d its wall distance (WallSim::sst_node_with).
+LBM_HD LBM_INLINE double sst_shield(const View& v, const lbm_comp_params& prm, CellRef r,
+                                    const double* u, const double* G, double nu, double nut,
+                                    double d) {
+    if (prm.sa != LBM_COMP_SST_DDES) return 0.0;
+    double gg = 0.0;
+    for (int k = 0; k < 9; ++k) gg += G[k] * G[k];
+    double n[3];
+    sa_wall_normal(v, r, n);
+    const double c = sst::C_SHIELD * sa::flow_alignment(u, n);
+    return sa::shield(nut, nu, sqrt(gg), d, c);
+}
+
+// What the step of the model reads of cell r itself, in the lattice units of the level: u, nu
+// (the molecular viscosity) and G are those of the cell's collision, d its wall distance. S F2
+// is the state of the cell: no other cell reads or writes it.
+LBM_HD LBM_INLINE sst::Node sst_node(const View& v, const lbm_comp_params& prm, CellRef r,
+                                     const double* u, const double* G, double nu, double d) {
+    sst::Node n;
+    n.nu = nu;
+    n.k = sst_k(v, r);
+    n.omega = sst_omega(v, prm, r);
+    n.d = d;
+    n.sf = v.sst[(size_t)r.p * MT_PER_PATCH + (size_t)SST_SF * PATCH_CELLS + r.c] *
+           sst_rate_unit(prm);
+    n.nut = sst_nut(v, prm, r);
+    sst_strain(G, n.s2, n.div);
+    n.fd = sst_shield(v, prm, r, u, G, nu, n.nut, d);
+    return n;
+}
+
+// The step of a cell from its six neighbours (and, with far_k not null, those two cells away).
+LBM_HD LBM_INLINE sst::Stepped sst_step_of(const lbm_comp_params& prm, const sst::Node& n,
+                                           const double* advected, const double* low,
+                                           const double* k6, const double* w6, const double* n6,
+                                           const double* kf, const double* wf, const double* nf) {
+    sst::Around a;
+    a.advected[0] = advected[0];
+    a.advected[1] = advected[1];
+    a.low[0] = low[0];
+    a.low[1] = low[1];
+    a.k = k6;
+    a.omega = w6;
+    a.nut = n6;
+    a.far_k = kf;
+    a.far_omega = wf;
+    a.far_nut = nf;
+    return sst::step(n, prm.sst_k, prm.sst_omega, prm.sst_cd, a);
+}
+
+// The new k, omega and S F2 of a cell of class cubic in the lattice units of the level, from
+// its values at the departure point and their lower bounds. u is the velocity of the cell.
+LBM_HD LBM_INLINE sst::Stepped sst_advance(const View& v, const lbm_comp_params& prm, CellRef r,
+                                           const double* u, const double* G, double nu,
+                                           const double* advected, const double* low) {
+    double k6[6], w6[6], n6[6], kf[6], wf[6], nf[6];
+    sst_six(v, prm, r, 1, k6, w6, n6);
+    sst_six(v, prm, r, 2, kf, wf, nf);
+    const sst::Node n = sst_node(v, prm, r, u, G, nu, sa_distance(v, r));
+    return sst_step_of(prm, n, advected, low, k6, w6, n6, kf, wf, nf);
+}
+
+// The same with the advection in fp64.
+LBM_HD LBM_INLINE sst::Stepped sst_step_cubic(const View& v, const lbm_comp_params& prm, CellRef r,
+                                              const Mac& m, const double* G, double nu) {
+    double dep[3];
+    sa::departure(m.u, G, dep);
+    const double x[2] = {sst_k(v, r), sst_omega(v, prm, r)};
+    double advected[2], low[2];
+    sst_advect_cubic(v, prm, r, dep, x, advected, low);
+    return sst_advance(v, prm, r, m.u, G, nu, advected, low);
+}
+
+// Stores k, omega and S F2 of cell r given in the lattice units of the level.
+LBM_HD LBM_INLINE void sst_store(const View& v, const lbm_comp_params& prm, CellRef r,
+                                 const sst::Stepped& s) {
+    v.nt[(size_t)r.p * PATCH_CELLS + r.c] = s.k;
+    double* x = v.sst + (size_t)r.p * MT_PER_PATCH + r.c;
+    x[(size_t)SST_OMEGA * PATCH_CELLS] = s.omega * prm.sa_scale;
+    x[(size_t)SST_SF * PATCH_CELLS] = s.sf * prm.sa_scale;
+}
+// ==================== k-omega SST: end
+
 // Collision pass for one cell (lbm_comp::CompSim::update_cell, then the push). With the
 // Spalart-Allmaras model the cell is one of class cubic without a wall function: every cell
 // that sees a wall or has a cell that is not full within two cells is the wall stage's.
@@ -724,6 +1009,14 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const S& st, const lbm_comp_p
         collide_with(prm, f, exc, G, grho, has_grad, x, out, col, false);
         col.nu_t = nu_t;
         if (!sa_hold(prm)) sa_store(v, prm, self, sa_step_cubic(v, prm, self, m, G, ex.nu, x0));
+    } else if (sst_on(prm)) {
+        // the eddy viscosity of the step in the same place (turbulence.md 14.4)
+        const double nu_t = sst_nut(v, prm, self);
+        lbm_comp_extras exc = ex;
+        exc.nu = ex.nu + nu_t;
+        collide_with(prm, f, exc, G, grho, has_grad, x, out, col, false);
+        col.nu_t = nu_t;
+        if (!sa_hold(prm)) sst_store(v, prm, self, sst_step_cubic(v, prm, self, m, G, ex.nu));
     } else {
         collide(prm, f, ex, G, grho, has_grad, x, out, col);
     }
@@ -793,6 +1086,8 @@ LBM_HD LBM_INLINE FaceTerms face_terms(const View& v, const lbm_comp_params& prm
     if (sa_on(prm)) {
         // the eddy viscosity of the collision of the two cells (turbulence.md 8, 9.3)
         nu_t = (sa_eddy(v, prm, l) + sa_eddy(v, prm, r)) * 0.5;
+    } else if (sst_on(prm)) {
+        nu_t = (sst_nut(v, prm, l) + sst_nut(v, prm, r)) * 0.5;
     } else if (prm.c_wale != 0.0) {
         // face gradient g[3 d + k] = d u_k / d x_d
         double g[9];

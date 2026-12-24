@@ -354,6 +354,7 @@ LBM_HD LBM_INLINE void macro_cell(const View& v, const lbm_comp_params& prm, pat
     m[6 * PATCH_CELLS] = mac.rpow;
     // nu~ of the step, as step_comp.h's macro_cell (fp64 on this path too, turbulence.md 9.7)
     m[(size_t)MC_NT * PATCH_CELLS] = prm.sa != LBM_COMP_SA_OFF ? v.nt[ic] : 0.0;
+    if (sst_on(prm)) sst_copy(v, p, c);
     if (sync) {
         v.a[ic] = mac.a;
         v.e[ic] = mac.e;
@@ -655,7 +656,8 @@ LBM_HD LBM_INLINE void departure(const I64* u, const I64* g, I64* d) {
 // limited to the 2^3 nodes around the point. node(dx, dy, dz, x) gives the fields of the node at
 // that offset (-2 .. 2) from the cell as integers.
 template <int N, class Node>
-LBM_HD LBM_INLINE void advect(const I64* d, const bool* clip, const Node& node, I64* out) {
+LBM_HD LBM_INLINE void advect(const I64* d, const bool* clip, const Node& node, I64* out,
+                              I64* low = nullptr) {
     const Stencil sx = stencil_of(d[0]), sy = stencil_of(d[1]), sz = stencil_of(d[2]);
     int64_t own[N], lo[N], hi[N];
     node(0, 0, 0, own);
@@ -695,6 +697,8 @@ LBM_HD LBM_INLINE void advect(const I64* d, const bool* clip, const Node& node, 
             if (a > hi[k]) a = hi[k];
         }
         out[k] = I64(a);
+        // the smallest of the 2^3 nodes around the point, for a caller that bounds from below
+        if (low != nullptr) low[k] = I64(lo[k]);
     }
 }
 
@@ -703,14 +707,25 @@ LBM_HD LBM_INLINE void advect(const I64* d, const bool* clip, const Node& node, 
 // the sums over the weights of three axes (1.25 each in magnitude) stay below 8.
 constexpr double NT_UNIT = 8.0;
 
-// A (and for N = 2 nu~ times `unit` = NT_UNIT sa_scale) of the cells around r, from M. `flags`
-// takes R6 for an A and R4 for a nu~ that has no integer, which counts as 0.
+// k of the k-omega SST model times K_UNIT, and its omega in the lattice units of the level times
+// W_UNIT, are interpolated beside A (turbulence.md 14.8). k is a velocity squared and stays below
+// 1/8. The largest omega is that of a cell of the wall function 1/16 of a cell from the wall,
+// below 20480 nu + 130 u_tau: below 4096 for nu up to 1/6. So both integers stay below one and
+// the interpolation cannot leave the range; a value that has no integer raises R4. Each
+// interpolated value is held within those of the cells around the point.
+constexpr double K_UNIT = 8.0;
+constexpr double W_UNIT = 1.0 / 4096.0;
+
+// A (and for N = 2 nu~ times `unit` = NT_UNIT sa_scale; for N = 3 k times `unit` = K_UNIT and the
+// stored omega times `unit2` = W_UNIT / sa_scale) of the cells around r, from M and mt. `flags`
+// takes R6 for an A and R4 for a value of the model that has no integer, which counts as 0.
 template <int N>
 struct NodeOfLevel {
     const View* v;
     CellRef r;
     double unit;
     uint32_t* flags;
+    double unit2 = 0.0;
     LBM_HD LBM_INLINE void operator()(int dx, int dy, int dz, int64_t* x) const {
         const CellRef n = cell_at(*v, r.p, r.c, dx, dy, dz);
         if (!energy_to_fix_many(mval(*v, n, MC_A), x[0])) {
@@ -720,6 +735,16 @@ struct NodeOfLevel {
         if constexpr (N == 2) {
             if (!scaled_to_fix(mval(*v, n, MC_NT), unit, x[1])) {
                 x[1] = 0;
+                *flags |= R4;
+            }
+        }
+        if constexpr (N == 3) {
+            if (!scaled_to_fix(mval(*v, n, MC_NT), unit, x[1])) {
+                x[1] = 0;
+                *flags |= R4;
+            }
+            if (!scaled_to_fix(mt_val(*v, n, MT_OMEGA), unit2, x[2])) {
+                x[2] = 0;
                 *flags |= R4;
             }
         }
@@ -743,8 +768,10 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const lbm_comp_params& prm, p
     // with the Spalart-Allmaras model its eddy viscosity instead of WALE, as step_comp.h's
     // collide_cell; a nu~ that is not finite or too large ends in R4 through nu + nu_t
     const bool model = sa_on(prm);
+    const bool two = sst_on(prm);
     const double x0 = model ? sa_value(v, prm, self) : 0.0;
     s.nu_t = model ? sa::eddy_viscosity(x0, ex.nu)
+             : two ? sst_nut(v, prm, self)
                    : (has_grad && prm.c_wale != 0.0) ? wale_ref(G, prm.c_wale) : 0.0;
     s.zeta_a = ex.zeta_a;
     s.sigma = ex.sigma;
@@ -777,10 +804,11 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const lbm_comp_params& prm, p
 
     const bool entropy = has(prm, LBM_COMP_ENTROPY);
     const bool eddies = model && !sa_hold(prm);
+    const bool pair = two && !sa_hold(prm);
     double a_new = m.a;
-    if (entropy || eddies) {
+    if (entropy || eddies || pair) {
         // A and nu~ go with the same point (the model needs LBM_COMP_SECOND_ORDER, comp_check.h)
-        I64 u[3], d[3], at[2];
+        I64 u[3], d[3], at[3];
         for (int b = 0; b < 3; ++b) {
             int64_t ub = 0;
             if (!fix(m.u[b], ub)) {
@@ -795,6 +823,18 @@ LBM_HD LBM_INLINE void collide_cell(const View& v, const lbm_comp_params& prm, p
             advect<2>(d, clip, NodeOfLevel<2>{&v, self, NT_UNIT * prm.sa_scale, &flags}, at);
             const double advected = to_f64(at[1].v) * (1.0 / NT_UNIT);
             sa_store(v, prm, self, sa_advance(v, prm, self, m, G, ex.nu, x0, advected));
+        } else if (pair) {
+            // k and omega of the k-omega SST model with A; what the sources add is fp64
+            const bool clip3[3] = {clip[0], true, true};
+            I64 lo[3];
+            advect<3>(d, clip3,
+                      NodeOfLevel<3>{&v, self, K_UNIT, &flags, W_UNIT * sst_rate_unit(prm)}, at,
+                      lo);
+            const double advected[2] = {to_f64(at[1].v) * (1.0 / K_UNIT),
+                                        to_f64(at[2].v) * (1.0 / W_UNIT)};
+            const double low[2] = {to_f64(lo[1].v) * (1.0 / K_UNIT),
+                                   to_f64(lo[2].v) * (1.0 / W_UNIT)};
+            sst_store(v, prm, self, sst_advance(v, prm, self, m.u, G, ex.nu, advected, low));
         } else {
             advect<1>(d, clip, NodeOfLevel<1>{&v, self, 1.0, &flags}, at);
         }

@@ -215,6 +215,8 @@ impl ColumnMesh {
             suth: g.s,
             one_s: g.one_s,
             stream: self.free,
+            model: i32::from(self.sst.is_some()),
+            ambient: self.sst.map_or([0.0; 3], |a| [a.k, a.omega, a.cd_min]),
             grid: lines.into_iter().flatten().copied().collect(),
             ..ColumnTable::default()
         }
@@ -224,6 +226,7 @@ impl ColumnMesh {
     pub fn counts(&self) -> ColumnCounts {
         ColumnCounts {
             rows: self.y.len(),
+            lines: self.lines(),
             sites: self.sites.len(),
             cells: self.cells().len(),
             under: self.under.len(),

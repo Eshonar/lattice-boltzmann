@@ -630,19 +630,34 @@ fn kind(x: Exchange) -> usize {
 /// The rows of exchange `x` when its level holds its state in `F[parity]` (14.14); with the
 /// AA layout (`aa`) the same rows of `F0`, which holds every parity (14.16). With the
 /// Spalart-Allmaras model (`sa`) the children also bring their `nu~` (turbulence.md 9.5: the
-/// covered cell's mean); the other passes read `nu~` of the step in M.
-pub fn rows_of(x: Exchange, parity: u8, aa: bool, sa: bool) -> Vec<CompRows> {
+/// covered cell's mean); the other passes read `nu~` of the step in M. With the k-omega SST model
+/// (`sst`, which has the rows of `sa` too; 14.8) the copies of `omega` and of the eddy
+/// viscosity go with M, and so do `omega` and `S F2` themselves: a device gives the copies
+/// under its wall columns their eddy viscosity of the step, which takes the owner's `S F2`
+/// (`put_cell` of the wall stages). The children bring `omega` and `S F2` as well.
+pub fn rows_of(x: Exchange, parity: u8, aa: bool, sa: bool, sst: bool) -> Vec<CompRows> {
     if aa {
-        return rows_of(x, 0, false, sa).into_iter().map(|r| if let CompRows::F(_) = r { CompRows::F(0) } else { r }).collect();
+        return rows_of(x, 0, false, sa, sst)
+            .into_iter()
+            .map(|r| if let CompRows::F(_) = r { CompRows::F(0) } else { r })
+            .collect();
     }
-    match x {
+    let mut rows = match x {
         Exchange::Macro(_) => vec![CompRows::M],
         Exchange::Push(_) | Exchange::Post(_) => vec![CompRows::F(1 - parity)],
         Exchange::Faces(_) => vec![CompRows::Flux],
         Exchange::Reflux(_) => vec![CompRows::F(parity), CompRows::Flux],
         Exchange::Children(_) if sa => vec![CompRows::F(parity), CompRows::State, CompRows::Nt],
         Exchange::Children(_) => vec![CompRows::F(parity), CompRows::State],
+    };
+    if sst {
+        match x {
+            Exchange::Macro(_) => rows.extend([CompRows::Mt, CompRows::Sst]),
+            Exchange::Children(_) => rows.push(CompRows::Sst),
+            _ => {}
+        }
     }
+    rows
 }
 
 /// The rows a move reads in the old slots of its sources (14.14, regrid step 3): F0, M, E, A
@@ -650,11 +665,16 @@ pub fn rows_of(x: Exchange, parity: u8, aa: bool, sa: bool) -> Vec<CompRows> {
 pub const MOVE_ROWS: [CompRows; 3] = [CompRows::F(0), CompRows::M, CompRows::State];
 
 /// [`MOVE_ROWS`], and with the Spalart-Allmaras model (`sa`) `nu~`: a merged cell takes the
-/// mean of its old children's (a new child reads its parent's neighbourhood in M).
-pub fn move_rows(sa: bool) -> Vec<CompRows> {
+/// mean of its old children's (a new child reads its parent's neighbourhood in M). With the
+/// k-omega SST model (`sst`) `omega` and `S F2` for the merged cells and the copies of the
+/// macroscopic pass for the new children too.
+pub fn move_rows(sa: bool, sst: bool) -> Vec<CompRows> {
     let mut rows = MOVE_ROWS.to_vec();
     if sa {
         rows.push(CompRows::Nt);
+    }
+    if sst {
+        rows.extend([CompRows::Sst, CompRows::Mt]);
     }
     rows
 }
@@ -697,7 +717,7 @@ fn check_devices(devs: &[&mut dyn CompStepDevice], who: &str) -> Result<(), Kern
         if dev.aa() != first.aa() {
             return Err(KernelError::invalid(format!("{who}: device {d} has another F layout")));
         }
-        if dev.state().sa() != first.state().sa() {
+        if dev.state().sa() != first.state().sa() || dev.state().sst() != first.state().sst() {
             return Err(KernelError::invalid(format!(
                 "{who}: device {d} differs from device 0 in the Spalart-Allmaras model"
             )));
@@ -784,7 +804,7 @@ pub fn exchange(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, x: Exch
     for (i, d) in devs.iter_mut().enumerate() {
         timed(|| d.sync(), |t, s| *StepTimes::at(&mut t.sync, i) += s)?;
     }
-    let rows = rows_of(x, parity, aa, devs[0].state().sa());
+    let rows = rows_of(x, parity, aa, devs[0].state().sa(), devs[0].state().sst());
     let merge_into = if aa { 0 } else { 1 - parity };
     for k in list {
         let (from, to_i) = (k.from as usize, k.to as usize);
@@ -938,7 +958,10 @@ pub fn plan_lane_levels(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks,
     }
     // with the Spalart-Allmaras model nu~ and the wall distance move with the patches
     // (turbulence.md 9.6): the buffer is made for the rows of the run
-    let rows = crate::transit::TransitRows { sa: dev.state().sa() };
+    let rows = crate::transit::TransitRows {
+        sa: dev.state().sa(),
+        sst: dev.state().sst(),
+    };
     if let Some(e) = lane.execs.iter().find(|e| e.rows() != rows) {
         return Err(KernelError::invalid(format!("{who}: a buffer carries the rows {:?}, the home steps with {rows:?}", e.rows())));
     }
@@ -1476,7 +1499,7 @@ fn exchange_thread(dev: &mut dyn CompStepDevice, links: &CompLinks, x: Exchange,
         return Ok(());
     }
     timed(|| dev.sync(), |t, s| *StepTimes::at(&mut t.sync, me) += s)?;
-    let rows = rows_of(x, parity, aa, dev.state().sa());
+    let rows = rows_of(x, parity, aa, dev.state().sa(), dev.state().sst());
     for k in list.iter().filter(|k| k.from == me32) {
         let packed = timed(|| dev.gather(&rows, &k.send), |t, s| *StepTimes::at(&mut t.gather, me) += s)?;
         if let Ok(mut t) = TIMES.lock() {
@@ -1731,7 +1754,7 @@ fn macro_levels(devs: &mut [&mut dyn CompStepDevice], links: &CompLinks, align: 
 /// source from its owner to every device that needs it. `n_patches` is the old patch count.
 pub fn move_sources(devs: &mut [&mut dyn CompStepDevice], n_patches: u64) -> Result<u64, KernelError> {
     let nd = devs.len();
-    let row_list = move_rows(devs.first().is_some_and(|d| d.state().sa()));
+    let row_list = move_rows(devs.first().is_some_and(|d| d.state().sa()), devs.first().is_some_and(|d| d.state().sst()));
     let mut rows = 0u64;
     for from in 0..nd {
         for to in 0..nd {
@@ -1764,11 +1787,15 @@ pub fn move_sources(devs: &mut [&mut dyn CompStepDevice], n_patches: u64) -> Res
 /// (F in the one buffer, M, E, A, r) and the cell flags.
 pub const RECUT_ROWS: [CompRows; 4] = [CompRows::F(0), CompRows::M, CompRows::State, CompRows::Flags];
 
-/// [`RECUT_ROWS`], and with the Spalart-Allmaras model (`sa`) `nu~` and the wall distance.
-pub fn recut_rows_of(sa: bool) -> Vec<CompRows> {
+/// [`RECUT_ROWS`], and with the Spalart-Allmaras model (`sa`) `nu~` and the wall distance; with
+/// the k-omega SST model (`sst`) `omega` and `S F2` and the copies that go with M too.
+pub fn recut_rows_of(sa: bool, sst: bool) -> Vec<CompRows> {
     let mut rows = RECUT_ROWS.to_vec();
     if sa {
         rows.extend([CompRows::Nt, CompRows::Dist]);
+    }
+    if sst {
+        rows.extend([CompRows::Sst, CompRows::Mt]);
     }
     rows
 }
@@ -1780,7 +1807,7 @@ pub fn recut_rows_of(sa: bool) -> Vec<CompRows> {
 pub fn recut_rows(devs: &mut [&mut dyn CompStepDevice], n_patches: u64, piece: usize) -> Result<u64, KernelError> {
     let nd = devs.len();
     let piece = piece.max(1);
-    let recut = recut_rows_of(devs.first().is_some_and(|d| d.state().sa()));
+    let recut = recut_rows_of(devs.first().is_some_and(|d| d.state().sa()), devs.first().is_some_and(|d| d.state().sst()));
     let mut rows = 0u64;
     for from in 0..nd {
         for to in 0..nd {
@@ -1814,22 +1841,33 @@ mod tests {
 
     #[test]
     fn rows_follow_the_parity() {
-        assert_eq!(rows_of(Exchange::Push(1), 0, false, false), vec![CompRows::F(1)]);
-        assert_eq!(rows_of(Exchange::Post(1), 1, false, false), vec![CompRows::F(0)]);
-        assert_eq!(rows_of(Exchange::Reflux(2), 1, false, false), vec![CompRows::F(1), CompRows::Flux]);
-        assert_eq!(rows_of(Exchange::Children(1), 0, false, false), vec![CompRows::F(0), CompRows::State]);
+        assert_eq!(rows_of(Exchange::Push(1), 0, false, false, false), vec![CompRows::F(1)]);
+        assert_eq!(rows_of(Exchange::Post(1), 1, false, false, false), vec![CompRows::F(0)]);
+        assert_eq!(rows_of(Exchange::Reflux(2), 1, false, false, false), vec![CompRows::F(1), CompRows::Flux]);
+        assert_eq!(rows_of(Exchange::Children(1), 0, false, false, false), vec![CompRows::F(0), CompRows::State]);
         // the AA layout: every parity in F0
-        assert_eq!(rows_of(Exchange::Push(1), 0, true, false), vec![CompRows::F(0)]);
-        assert_eq!(rows_of(Exchange::Reflux(2), 1, true, false), vec![CompRows::F(0), CompRows::Flux]);
-        assert_eq!(rows_of(Exchange::Macro(0), 1, true, false), vec![CompRows::M]);
+        assert_eq!(rows_of(Exchange::Push(1), 0, true, false, false), vec![CompRows::F(0)]);
+        assert_eq!(rows_of(Exchange::Reflux(2), 1, true, false, false), vec![CompRows::F(0), CompRows::Flux]);
+        assert_eq!(rows_of(Exchange::Macro(0), 1, true, false, false), vec![CompRows::M]);
         // the Spalart-Allmaras model: only the children bring a row more
-        for x in [Exchange::Macro(1), Exchange::Push(1), Exchange::Post(1), Exchange::Faces(1), Exchange::Reflux(1)] {
-            assert_eq!(rows_of(x, 1, false, true), rows_of(x, 1, false, false));
+        let passes = [Exchange::Macro(1), Exchange::Push(1), Exchange::Post(1), Exchange::Faces(1), Exchange::Reflux(1)];
+        for x in passes {
+            assert_eq!(rows_of(x, 1, false, true, false), rows_of(x, 1, false, false, false));
         }
-        assert_eq!(rows_of(Exchange::Children(1), 1, true, true), vec![CompRows::F(0), CompRows::State, CompRows::Nt]);
-        assert_eq!(move_rows(false), MOVE_ROWS.to_vec());
-        assert_eq!(move_rows(true).last(), Some(&CompRows::Nt));
-        assert_eq!(recut_rows_of(true)[4..], [CompRows::Nt, CompRows::Dist]);
+        let children = vec![CompRows::F(0), CompRows::State, CompRows::Nt];
+        assert_eq!(rows_of(Exchange::Children(1), 1, true, true, false), children);
+        assert_eq!(move_rows(false, false), MOVE_ROWS.to_vec());
+        assert_eq!(move_rows(true, false).last(), Some(&CompRows::Nt));
+        assert_eq!(recut_rows_of(true, false)[4..], [CompRows::Nt, CompRows::Dist]);
+        // the k-omega SST model: the copies, omega and S F2 with M; omega and S F2 with the
+        // children
+        for x in passes {
+            let more = if x == Exchange::Macro(1) { vec![CompRows::Mt, CompRows::Sst] } else { Vec::new() };
+            assert_eq!(rows_of(x, 1, false, true, true), [rows_of(x, 1, false, false, false), more].concat());
+        }
+        assert_eq!(rows_of(Exchange::Children(1), 1, true, true, true), [children, vec![CompRows::Sst]].concat());
+        assert_eq!(move_rows(true, true)[4..], [CompRows::Sst, CompRows::Mt]);
+        assert_eq!(recut_rows_of(true, true)[4..], [CompRows::Nt, CompRows::Dist, CompRows::Sst, CompRows::Mt]);
         assert_eq!(Exchange::Faces(0).mask(), NEED_HALO);
     }
 }

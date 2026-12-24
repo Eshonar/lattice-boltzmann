@@ -40,6 +40,12 @@ int check_origin(const lbm_pool_comp_fields* f, const lbm_comp_params* p, const 
                               "%s: the Spalart-Allmaras model and no nu~ or wall distance field",
                               who);
     }
+    // the k-omega SST model: omega, S F2 and the copies of the step too (turbulence.md 14.8)
+    if (lbm::comp::sst_model(p->sa) && (!f->sst || !f->mt)) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG,
+                              "%s: the k-omega SST model and no field of omega or of its copies",
+                              who);
+    }
     return LBM_OK;
 }
 
@@ -68,7 +74,8 @@ int check_levels(const lbm_comp_params* a, const lbm_comp_params* b, const char*
 int check_cover(const lbm_pool_cover_place* places, const lbm_pool_cover_rows* rows,
                 const lbm_comp_params* coarse, const char* who) {
     if (!places || !rows || !rows->f || !rows->e || !rows->a || !rows->r ||
-        (coarse->sa != LBM_COMP_SA_OFF && !rows->nt)) {
+        (coarse->sa != LBM_COMP_SA_OFF && !rows->nt) ||
+        (lbm::comp::sst_model(coarse->sa) && !rows->sst)) {
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the places or a buffer of rows is null",
                               who);
     }

@@ -235,6 +235,9 @@ pub struct CompKernelTable {
     /// The stepper has the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4): the four
     /// arrays below are filled.
     pub sa: bool,
+    /// The arrays are those of the k-omega SST model (14.5), with `sa` set too: no node holds
+    /// a wall curve, and every node that sees a wall holds given values.
+    pub sst: bool,
     /// Class of every table node in the step of `nu~`: [`SA_K_GIVEN`], [`SA_K_CURVE`], or
     /// the class of [`WallSim::sa_node_classes`] of a node that solves the model (2 cubic,
     /// 3 quadratic, 4 upwind, 5 quadratic with the wall curve).
@@ -255,6 +258,12 @@ pub const SA_K_GIVEN: u8 = 0;
 pub const SA_K_CURVE: u8 = 1;
 
 impl CompKernelTable {
+    /// `lbm_wall_comp_table::sa` of the kernels: 0 without a turbulence model, 1 with the arrays
+    /// of the Spalart-Allmaras model, 2 with those of the k-omega SST model.
+    pub fn model_kind(&self) -> i64 {
+        i64::from(self.sa) + i64::from(self.sa && self.sst)
+    }
+
     /// Gives back the spare capacity of every array (a table kept for long).
     pub fn shrink_to_fit(&mut self) {
         self.ring_node.shrink_to_fit();
@@ -943,11 +952,16 @@ impl CompWallSim {
     /// ghost nodes of the box are regular cells of the level.
     fn kernel_table_sa(&self, t: &KernelTable, ct: &mut CompKernelTable) -> Result<(), String> {
         let sim = &self.sim;
-        let Some(model) = sim.spalart_allmaras() else {
+        // the k-omega SST model (14.5) has the same arrays: its classes are the given node (every
+        // node that sees a wall), cubic, quadratic and upwind
+        let sst = sim.sst().is_some();
+        let model = sim.spalart_allmaras();
+        if model.is_none() && !sst {
             return Ok(());
-        };
-        if !matches!(model.outer, super::SaOuter::Rans | super::SaOuter::DdesAligned)
-            || model.wall_nodes != (super::SaWallNodes::Solved { model_eddy: false })
+        }
+        if let Some(model) = model
+            && (!matches!(model.outer, super::SaOuter::Rans | super::SaOuter::DdesAligned)
+                || model.wall_nodes != (super::SaWallNodes::Solved { model_eddy: false }))
         {
             return Err("the compressible kernels take the Spalart-Allmaras model without shielding or with \
                         the aligned one, and with the solved wall condition (SaOuter::Rans or \
@@ -977,6 +991,7 @@ impl CompWallSim {
             (sim.sa_class[b], full)
         };
         ct.sa = true;
+        ct.sst = sst;
         for &node in &t.node {
             let b = node as usize;
             let w = &sim.wall[b];
@@ -1037,8 +1052,12 @@ impl CompWallSim {
         // cut cells before the collision, the step of nu~ from the state of the collision
         let sa_local = self.sim.sa.is_some().then(|| self.sa_local());
         self.sim.sa_boundary_with(sa_local.as_deref());
+        // the k-omega SST model (`docs/spec/turbulence.md` 14.4): the same places
+        let sst_local = self.sim.sst.is_some().then(|| self.sst_local());
+        self.sim.sst_boundary_with(sst_local.as_deref());
         self.collide_pass(&fs);
         self.sim.sa_step_with(sa_local.as_deref());
+        self.sim.sst_step_with(sst_local.as_deref());
         let moves = if matches!(self.sim.rule, WallRule::WallModel { .. }) && self.sim.variant.surfel {
             self.reflect_surfel_pass()
         } else {
@@ -1330,6 +1349,28 @@ impl CompWallSim {
         }
     }
 
+    /// `[nu, u_tau^2]` of every node for the k-omega SST model (`docs/spec/turbulence.md`
+    /// 14.5): the molecular viscosity of the node and, where the node has a wall function, the
+    /// wall stress over the node's density.
+    fn sst_local(&self) -> Vec<[f64; 2]> {
+        let par = &self.par;
+        let one = |b: usize| {
+            let m = &self.m[b];
+            let rho = 1.0 + m[M_DRHO];
+            let nu = kinematic_viscosity(par, rho, m[M_THETA]);
+            if self.sim.wall[b].area <= 0.0 {
+                return [nu, 0.0];
+            }
+            [nu, self.node_wall[b].tau_w / rho]
+        };
+        let nn = self.sim.geo.nodes.len();
+        if nn < PARALLEL_MIN_NODES {
+            (0..nn).map(one).collect()
+        } else {
+            (0..nn).into_par_iter().map(one).collect()
+        }
+    }
+
     fn collide_node(&self, b: usize, fs: &ForceStep) -> ([f64; Q], f64, f64) {
         let par = &self.par;
         let m = &self.m[b];
@@ -1359,17 +1400,21 @@ impl CompWallSim {
         let x = self.node_centre(b, fs);
         let w = &self.sim.wall[b];
         let sa = self.sim.sa.as_ref();
+        let sst = self.sim.sst.is_some();
         // with the Spalart-Allmaras model the nodes that see the wall keep the wall law's
-        // eddy viscosity (`docs/spec/turbulence.md` 4.1), the others take the model's
+        // eddy viscosity (`docs/spec/turbulence.md` 4.1), the others take the model's; the
+        // same with the k-omega SST model (14.5)
         let wall_law = matches!(self.sim.rule, WallRule::WallModel { .. })
             && w.area > 0.0
             && match sa {
                 Some(sa) => self.sim.sa_keeps_wall_law(b, sa),
+                None if sst => self.sim.sst_keeps_wall_law(b),
                 None => par.base.c_wale != 0.0 && self.sim.wall_eddy == super::WallNodeEddy::WallLaw,
             };
-        if wall_law || sa.is_some() {
+        if wall_law || sa.is_some() || sst {
             let nu_t = match sa {
                 Some(sa) if !wall_law => self.sim.sa_model_eddy(b, &grad, sa, nu, par.base.c_wale).0,
+                None if sst && !wall_law => self.sim.sst_model_eddy(b),
                 _ => self.wall_law_eddy(b, rho, nu),
             };
             let mut pw = *par;
@@ -1963,7 +2008,7 @@ impl CompWallSim {
             }
         }
         let nu = kinematic_viscosity(par, rho_f, theta_f);
-        let nu_t = if self.sim.sa.is_some() {
+        let nu_t = if self.sim.sa.is_some() || self.sim.sst.is_some() {
             // the eddy viscosity of the collision of the two nodes (`turbulence.md` 8)
             (self.nu_t[l] + self.nu_t[r]) * 0.5
         } else if par.base.c_wale != 0.0 {

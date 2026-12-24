@@ -789,3 +789,207 @@ fn the_model_at_open_faces_agrees_on_cpu_and_gpu_and_follows_the_flow() {
     }
     assert!(failures.is_empty(), "failing cases: {failures:?}");
 }
+
+// ------------------------------------------------- the k-omega SST model at open faces
+
+/// The stream of the tests of the k-omega SST model: `k` and `omega` that the fixed-point
+/// advection of the integer path holds without rounding (eight times `k` and `omega` over 4096
+/// are powers of two), so that the free stream can be held to 1e-12 on both paths. `k / omega`
+/// is about the viscosity, and `omega` is so small that `k` hardly decays within a test.
+const SST_K: f64 = 1.0 / (1u64 << 27) as f64;
+const SST_OMEGA: f64 = 1.0 / (1u64 << 17) as f64;
+
+/// The largest `|omega / stream - 1|` over the box cells of `level`.
+fn omega_off(level: &CompLevel, bx: &PaddedBox) -> f64 {
+    let fields = level.sst_fields().expect("omega");
+    let n = SA_N;
+    let mut off = 0.0f64;
+    for x in 0..n[0] {
+        for y in 0..n[1] {
+            for z in 0..n[2] {
+                let (p, c) = bx.locate([x as i64, y as i64, z as i64]).expect("box cell");
+                let w = fields[(2 * p + lbm_kernels::comp::SST_OMEGA) * PATCH_CELLS + c];
+                off = off.max((w / SST_OMEGA - 1.0).abs());
+            }
+        }
+    }
+    off
+}
+
+fn same_sst_bits(a: &CompLevel, b: &CompLevel) -> bool {
+    let (x, y) = (a.sst_fields().expect("omega"), b.sst_fields().expect("omega"));
+    same_nt_bits(a, b) && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
+}
+
+/// `docs/spec/turbulence.md` 14.6: the k-omega SST model in boxes with open faces, checked as
+/// the Spalart-Allmaras model above. The kernels are checked against each other (one thread,
+/// four threads and the GPU give the same bits of `k`, `omega` and `S F2` after every step, in
+/// fp64 and on the integer path, on two F buffers and on one) and against what the model does
+/// in uniform flow, far from walls (no production; the sustaining terms hold the stream):
+///
+/// - the stream's `k` and `omega` stay;
+/// - a layer of larger `k` is carried out through the face the fluid leaves by, and the
+///   stream's value stays where the fluid enters;
+/// - with ten times the stream's `k` in the box, the stream's value enters behind a front that
+///   moves with the flow, and the cells before the front keep their value (but for the decay
+///   toward the stream's, which is small in the time of the test);
+/// - `omega` stays the stream's in all three.
+#[test]
+fn the_sst_model_at_open_faces_agrees_on_cpu_and_gpu_and_follows_the_flow() {
+    let gpu = gpu_available();
+    let par = CompParams::air(1e-3, 0.6);
+    let n = SA_N;
+    // name, k / stream value at the centre x of a cell, steps
+    type Start = (&'static str, fn(f64) -> f64, usize);
+    let starts: [Start; 3] = [
+        ("free stream", |_| 1.0, 60),
+        ("a layer leaves", |x| 1.0 + 5.0 * (-(x - 24.0) * (x - 24.0) / 18.0).exp(), 480),
+        ("the free stream enters", |_| 10.0, 200),
+    ];
+    let mut failures = Vec::new();
+    let mut report = String::new();
+    for (duct, faces) in sa_ducts() {
+        let case = Case {
+            name: duct,
+            par,
+            force: ForceStep::NONE,
+            n,
+            faces,
+            absorbing: Vec::new(),
+            absorb_target: (1.0, SA_FLOW, 1.0),
+            matched: Vec::new(),
+            match_target: (1.0, SA_FLOW, 1.0),
+            u0: SA_FLOW,
+            theta0: 1.0,
+            steps: 0,
+        };
+        let mut sim = CompSim::with_faces(n[0], n[1], n[2], par, faces);
+        sim.set_state(|_, _, _| (1.0, SA_FLOW, 1.0));
+        let (bx, tables, op) = case.kernel();
+        let open0 = CompOpen::new(tables);
+        for (storage, int) in [(Storage::Fp64, false), (Storage::Fx64 { frac: 60 }, true)] {
+            let mut kp = kernel_params_force(&par, ForceStep::NONE, true, storage);
+            if int {
+                kp = kp.with_int_arithmetic();
+            }
+            kp.sa = lbm_kernels::comp::SA_SST;
+            kp.sa_scale = 1.0;
+            kp.sst_k = SST_K;
+            kp.sst_omega = SST_OMEGA;
+            kp.sst_cd = 1.0e-20;
+            for layout in LAYOUTS {
+                for (what, start, steps) in starts {
+                    let mut one = level_from(&sim, &bx, storage, layout);
+                    let cells = one.n_patches() * PATCH_CELLS;
+                    let mut k = vec![SST_K; cells];
+                    for x in 0..n[0] {
+                        for y in 0..n[1] {
+                            for z in 0..n[2] {
+                                let (p, c) = bx.locate([x as i64, y as i64, z as i64]).expect("box cell");
+                                k[p * PATCH_CELLS + c] = SST_K * start(x as f64 + 0.5);
+                            }
+                        }
+                    }
+                    // omega of the stream and S F2 = 0 in every cell; no wall: at this distance
+                    // the wall terms of the model are zero
+                    let mut fields = vec![0.0; 2 * cells];
+                    for p in 0..one.n_patches() {
+                        let row = (2 * p + lbm_kernels::comp::SST_OMEGA) * PATCH_CELLS;
+                        fields[row..row + PATCH_CELLS].fill(SST_OMEGA);
+                    }
+                    one.set_sa(Some((k, vec![1.0e30f32; cells]))).expect("model fields");
+                    one.set_sst(Some(fields)).expect("fields of the SST model");
+                    let (first, _) = nt_profile(&one, &bx);
+                    let mut four = one.clone();
+                    let mut open1 = open0.clone();
+                    let mut open4 = open0.clone();
+                    let mut dev = if gpu {
+                        let mut d = GpuCompLevel::new(0, one.n_patches(), layout).expect("GPU level");
+                        d.upload_from(&one).expect("upload");
+                        let o = GpuCompOpen::new(&mut d, &open1).expect("GPU open");
+                        Some((d, o, one.clone()))
+                    } else {
+                        None
+                    };
+                    let (mut threads_ok, mut gpu_ok) = (true, true);
+                    for _ in 0..steps {
+                        open1.step(&mut one, &kp, &op, 1).expect("CPU step");
+                        open4.step(&mut four, &kp, &op, 4).expect("CPU step, 4 threads");
+                        threads_ok &= same_level_bits(&one, &four) && same_sst_bits(&one, &four);
+                        if let Some((d, o, host)) = dev.as_mut() {
+                            o.step(d, &kp, &op).expect("GPU step");
+                            d.download_into(host).expect("download");
+                            gpu_ok &= same_level_bits(&one, host) && same_sst_bits(&one, host);
+                        }
+                    }
+                    let range = one.range_record();
+                    let (last, spread) = nt_profile(&one, &bx);
+                    let w_off = omega_off(&one, &bx);
+                    let rel: Vec<f64> = last.iter().map(|v| v / SST_K).collect();
+                    let (lo, hi) = rel.iter().fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+                    // what the flow should have done with k
+                    let (flow_ok, note) = match what {
+                        "free stream" => {
+                            let off = rel.iter().fold(0.0f64, |m, v| m.max((v - 1.0).abs()));
+                            (off < 1e-12 && spread < 1e-12 * SST_K, format!("largest |k / stream - 1| {off:.2e}"))
+                        }
+                        "a layer leaves" => {
+                            // the layer's centre has gone 48 cells from x = 24: 24 cells past
+                            // the face it leaves by
+                            let left = hi - 1.0;
+                            let up = rel[..16].iter().fold(0.0f64, |m, v| m.max((v - 1.0).abs()));
+                            (
+                                left < 0.02 * 5.0 && lo > 1.0 - 1e-6 && up < 1e-6,
+                                format!(
+                                    "largest excess left {left:.3e} of 5, lowest {:.3e} below the stream, first 16 cells off by {up:.2e}",
+                                    1.0 - lo
+                                ),
+                            )
+                        }
+                        _ => {
+                            // the front has gone 20 cells
+                            let behind = rel[..6].iter().fold(0.0f64, |m, v| m.max((v - 1.0).abs()));
+                            let ahead = rel[36..].iter().fold(0.0f64, |m, v| m.max((v - 10.0).abs()));
+                            let half = rel.iter().position(|v| *v > 5.5).unwrap_or(n[0]);
+                            (
+                                behind < 0.05 && ahead < 0.1 && (16..=24).contains(&half) && lo > 1.0 - 1e-6 && hi < 10.0 + 1e-6,
+                                format!(
+                                    "first 6 cells off by {behind:.2e}, cells from 36 off by {ahead:.2e} of 10, half value at x = {half}"
+                                ),
+                            )
+                        }
+                    };
+                    let line = format!(
+                        "{duct}, {} [{layout:?}], {what} ({steps} steps): 4 threads {}, GPU {}, range record {range:#x}, \
+                         k / stream from {:.6} to {:.6} (start {:.6} to {:.6}), spread over y and z {:.1e}, \
+                         largest |omega / stream - 1| {w_off:.1e}; {note}",
+                        if int { "int64" } else { "fp64" },
+                        if threads_ok { "same bits" } else { "DIFFER" },
+                        if dev.is_none() { "skipped" } else if gpu_ok { "same bits" } else { "DIFFERS" },
+                        lo,
+                        hi,
+                        first.iter().fold(f64::MAX, |a, v| a.min(*v)) / SST_K,
+                        first.iter().fold(f64::MIN, |a, v| a.max(*v)) / SST_K,
+                        spread / SST_K,
+                    );
+                    println!("{line}");
+                    report.push_str(&line);
+                    report.push('\n');
+                    if what == "the free stream enters" && layout == CompLayout::TwoBuffers {
+                        let row: Vec<String> = rel.iter().step_by(4).map(|v| format!("{v:.3}")).collect();
+                        report.push_str(&format!("  k / stream at x = 0, 4, ...: {}\n", row.join(" ")));
+                    }
+                    let fields_ok = range == 0 && flow_ok && spread <= 1e-9 * SST_K && w_off < 1e-12;
+                    if !threads_ok || !gpu_ok || !fields_ok {
+                        failures.push(format!("{duct}, {storage:?} [{layout:?}], {what}"));
+                    }
+                }
+            }
+        }
+    }
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../runs/wall/s4_sst_open.txt");
+    if let Err(e) = std::fs::write(path, &report) {
+        println!("could not write {path}: {e}");
+    }
+    assert!(failures.is_empty(), "failing cases: {failures:?}");
+}

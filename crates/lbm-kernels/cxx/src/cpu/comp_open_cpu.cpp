@@ -162,10 +162,11 @@ template <class S>
 int run_layout(const lbm_comp_view* level, const S& st, const lbm_comp_params& prm,
                const lbm_comp_open_params& op, const lbm_comp_open_view& o, int32_t stage,
                int32_t arg, uint64_t begin, uint64_t end, const char* who) {
-    // the range record takes the R5 bits of the values the stages write (spec 17.10)
-    const lbm::comp::View v{level->f_src, level->f_dst, level->m,         level->a,
-                            level->e,     level->flux,  level->nbr,       level->wall_mask,
-                            level->range, level->origin};
+    // the range record takes the R5 bits of the values the stages write (spec 17.10); the
+    // boundary cells of the k-omega SST model get their copies in mt (turbulence.md 14.6)
+    const lbm::comp::View v{level->f_src, level->f_dst,  level->m,   level->a,    level->e,
+                            level->flux,  level->nbr,    level->wall_mask,        level->range,
+                            level->origin, level->nt,    level->dist, level->sst, level->mt};
     const uint64_t n = level->n_patches;
     switch (level->layout) {
     case LBM_COMP_LAYOUT_AA_EVEN:
@@ -188,6 +189,10 @@ extern "C" int32_t lbm_cpu_comp_open_stage(const lbm_comp_view* level,
     if (int rc = check_params(params, who)) return rc;
     if (!oparams) return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: oparams is null", who);
     if (int rc = check_open(level, open, stage, arg, begin, end, who)) return rc;
+    if (lbm::comp::sst_model(params->sa) && !level->mt) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG,
+                              "%s: the k-omega SST model and no copies of the step (mt)", who);
+    }
     if (stage == LBM_COMP_OPEN_FLUX && !lbm::comp::dual(*params)) return LBM_OK;
     if (params->storage == LBM_STORAGE_FP64) {
         return run_layout(level, lbm::StorageFp64{}, *params, *oparams, *open, stage, arg, begin,

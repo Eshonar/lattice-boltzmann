@@ -4,49 +4,66 @@
 //! whole table (the same references, senders, links, wall elements and energy items), and the
 //! wall exchange gives every part the cells it repeats. With the Spalart-Allmaras model
 //! (`docs/spec/turbulence.md` 9.4) the own cells have the classes of the whole table, and what
-//! their step of `nu~` reads is in the part.
+//! their step of `nu~` reads is in the part. With the k-omega SST model (14.8) the part also
+//! collides every node with given values within two cells of a cell it owns.
 
 use lbm_comp::CompParams as RefParams;
 use lbm_geom::{GridFrame, Surface, SurfaceOptions, shapes, vec3};
 use lbm_wall::sim::comp::{CompKernelTable, TablePart, wall_exchange};
 use lbm_wall::{
-    AxisKind, CompWallSim, Face, KernelTable, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallGeometry, WallRule,
+    AxisKind, CompWallSim, Face, KernelTable, MenterSst, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallGeometry,
+    WallRule,
     WallSim,
 };
 
 const Q: usize = 27;
 const N: i64 = 32;
 
-/// The stepper of the sphere with `rule`; `sa`: with the Spalart-Allmaras model (no shielding,
-/// the solved wall condition).
-fn sim(rule: WallRule, sa: bool) -> CompWallSim {
+/// The turbulence model of a case: none, the Spalart-Allmaras model (no shielding, the solved
+/// wall condition) or the k-omega SST model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Model {
+    None,
+    Sa,
+    Sst,
+}
+
+/// The stepper of the sphere with `rule` and `model`.
+fn sim(rule: WallRule, model: Model) -> CompWallSim {
     let mesh = shapes::icosphere(vec3(16.137, 15.927, 16.273), 4.3, 4);
     let surface = Surface::new(&mesh, SurfaceOptions::default());
     let frame = GridFrame::new(vec3(0.0, 0.0, 0.0), 1.0);
     let geo = WallGeometry::from_surface(&surface, &frame, 4, [N as usize; 3], [AxisKind::Periodic; 3], |_| [0.0; 3]);
     let par = RefParams::air(0.02, 0.6);
     let mut sim = WallSim::new(geo, par.base, [[Face::Periodic; 2]; 3], rule);
-    if sa {
-        let dist = move |x: [f64; 3]| surface.distance(vec3(x[0], x[1], x[2])).abs().max(0.25);
-        sim.set_spalart_allmaras(Some(SpalartAllmaras {
+    let dist = move |x: [f64; 3]| surface.distance(vec3(x[0], x[1], x[2])).abs().max(0.25);
+    match model {
+        Model::None => {}
+        Model::Sa => sim.set_spalart_allmaras(Some(SpalartAllmaras {
             distance: Box::new(dist),
             free_stream: 3.0,
             outer: SaOuter::Rans,
             wall_nodes: SaWallNodes::Solved { model_eddy: false },
-        }));
+        })),
+        Model::Sst => sim.set_sst(Some(MenterSst {
+            distance: Box::new(dist),
+            ambient: lbm_wall::sst::Ambient { k: 1.0e-7, omega: 1.0e-3, cd_min: 1.0e-20 },
+            shield: None,
+        })),
     }
     CompWallSim::new(sim, par)
 }
 
-fn rules() -> Vec<(&'static str, WallRule, bool)> {
+fn rules() -> Vec<(&'static str, WallRule, Model)> {
     let wall_model = || WallRule::WallModel {
         law: Spalding::default(),
         y_min: 0.75,
     };
     vec![
-        ("bounce-back", WallRule::BounceBack, false),
-        ("wall model", wall_model(), false),
-        ("wall model, Spalart-Allmaras", wall_model(), true),
+        ("bounce-back", WallRule::BounceBack, Model::None),
+        ("wall model", wall_model(), Model::None),
+        ("wall model, Spalart-Allmaras", wall_model(), Model::Sa),
+        ("wall model, k-omega SST", wall_model(), Model::Sst),
     ]
 }
 
@@ -117,15 +134,15 @@ fn comp_text(c: &CompKernelTable) -> Vec<(&'static str, String)> {
         ("ahead", dbg(&(&c.lk_ah_start, &c.lk_ah_ref, &c.lk_ah_w))),
         ("mixing", dbg(&(&c.mx_start, &c.mx_node, &c.sf_slot))),
         ("energy", dbg(&(&c.eg_start, &c.eg_item))),
-        ("model", dbg(&(c.sa, &c.sa_class, &c.sa_dist, &c.sa_full, &c.sa_ring))),
+        ("model", dbg(&(c.sa, c.sst, &c.sa_class, &c.sa_dist, &c.sa_full, &c.sa_ring))),
         ("mask", dbg(&mask)),
     ]
 }
 
 #[test]
 fn one_part_owning_every_cell_is_the_whole_table() {
-    for (name, rule, sa) in rules() {
-        let s = sim(rule, sa);
+    for (name, rule, model) in rules() {
+        let s = sim(rule, model);
         let (t, c) = s.kernel_table(slot).expect("whole table");
         let p = s.kernel_table_split(|x| Some(slot(x)), |_| true).expect("part");
         assert_eq!((p.n_own, p.n_col, p.ring_own, p.ring_col), (t.len(), t.len(), c.ring_slot.len(), c.ring_slot.len()), "{name}: tiers");
@@ -293,9 +310,40 @@ fn check_part(name: &str, d: u32, p: &TablePart, t: &KernelTable, c: &CompKernel
             };
             stencil(pc.ring_slot[r], reach, 0x7FF_FFFF, &format!("ring cell {g}"));
         }
+        // the k-omega SST model (turbulence.md 14.8): a node that sees the wall holds the values
+        // C2 of this step gives it, and the cells around read them, the regular cells among
+        // them: the part collides every such node within two cells of a cell it owns (the
+        // first nodes: a full cell has one node)
+        let mut near = [0usize; 2];
+        if c.sst {
+            assert!(pc.sst, "{name} d{d}: a part without the k-omega SST model");
+            for (i, &s) in t.node_slot.iter().enumerate() {
+                if s < 0 || c.sa_class[i] > 1 {
+                    continue;
+                }
+                let x = cell_of(s);
+                let around = |k: i64| [x[0] + k % 5 - 2, x[1] + (k / 5) % 5 - 2, x[2] + k / 25 - 2];
+                let by_own = (0..125i64).any(|k| owner(patch(around(k))) == d);
+                if !by_own {
+                    continue;
+                }
+                let j = *part_of
+                    .get(&i)
+                    .unwrap_or_else(|| panic!("{name} d{d}: the given node {i} near own cells is not in the part"));
+                assert!(j < p.n_col, "{name} d{d}: the given node {i} near own cells, which the part does not collide");
+                near[0] += 1;
+                near[1] += usize::from(j >= p.n_own);
+            }
+        }
         model = format!(
             "; model: own steps of nu~ read {read} masked cells and {given} given values, {raised} of them of nodes the part collides for that"
         );
+        if c.sst {
+            model += &format!(
+                "; k-omega SST: {} given nodes within two cells of own cells, {} of them of other devices",
+                near[0], near[1]
+            );
+        }
     }
     let line = format!(
         "{name} d{d}: table nodes {} own / {} collide / {} all, ring cells {} / {} / {}, {} links, {} surfels",
@@ -313,8 +361,8 @@ fn check_part(name: &str, d: u32, p: &TablePart, t: &KernelTable, c: &CompKernel
 
 #[test]
 fn parts_of_four_devices_own_every_cell_once_with_the_operations_of_the_table() {
-    for (name, rule, sa) in rules() {
-        let s = sim(rule, sa);
+    for (name, rule, model) in rules() {
+        let s = sim(rule, model);
         let (t, c) = s.kernel_table(slot).expect("whole table");
         let parts: Vec<TablePart> = (0..4u32)
             .map(|d| {

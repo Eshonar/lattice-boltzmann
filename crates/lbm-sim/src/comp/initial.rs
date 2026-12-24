@@ -356,6 +356,7 @@ impl InitialSource {
             force: lbm_comp::ForceStep::NONE,
             use_grad: true,
             sa: None,
+            sst: false,
         };
         let lattice = lbm_ref::Lattice::<f64>::new();
         let n = cells.len();

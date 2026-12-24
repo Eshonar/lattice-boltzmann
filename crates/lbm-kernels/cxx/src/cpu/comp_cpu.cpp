@@ -41,7 +41,8 @@ int check_view(const lbm_comp_view* v, uint64_t begin, uint64_t end, const char*
 
 lbm::comp::View view_of(const lbm_comp_view* v) {
     return lbm::comp::View{v->f_src, v->f_dst,     v->m,     v->a,      v->e,  v->flux,
-                           v->nbr,   v->wall_mask, v->range, v->origin, v->nt, v->dist};
+                           v->nbr,   v->wall_mask, v->range, v->origin, v->nt, v->dist,
+                           v->sst,   v->mt};
 }
 
 enum class Pass { Macro, MacroSync, Collide, Flux, Energy };
@@ -148,8 +149,14 @@ int pass_entry(const lbm_comp_view* level, const lbm_comp_params* params, uint64
     }
     if (params->sa != LBM_COMP_SA_OFF && (level->nt == nullptr || level->dist == nullptr)) {
         return lbm::set_error(LBM_ERR_INVALID_ARG,
-                              "%s: the Spalart-Allmaras model needs nt and dist of the level "
+                              "%s: a turbulence model needs nt and dist of the level "
                               "(docs/spec/turbulence.md 9.1)",
+                              who);
+    }
+    if (lbm::comp::sst_model(params->sa) && (level->sst == nullptr || level->mt == nullptr)) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG,
+                              "%s: the k-omega SST model needs sst and mt of the level "
+                              "(docs/spec/turbulence.md 14.8)",
                               who);
     }
     if ((pass == Pass::Flux || pass == Pass::Energy) && !lbm::comp::dual(*params)) return LBM_OK;

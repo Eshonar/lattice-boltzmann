@@ -672,6 +672,16 @@ pub enum TurbulenceModel {
     /// subgrid model in wakes and separated flow.
     #[serde(rename = "sa-ddes")]
     SaDdes,
+    /// Menter's k-omega SST model (`docs/spec/turbulence.md` 14): two transport equations, for
+    /// the turbulent kinetic energy `k` and its specific dissipation rate `omega`, whose eddy
+    /// viscosity takes the place of the subgrid model's. Without shielding. It needs what
+    /// `"sa"` needs.
+    Sst,
+    /// The same model as a DDES (`docs/spec/turbulence.md` 14.7): the destruction of `k` has
+    /// the model's own length in attached boundary layers and the cell edge elsewhere, so that
+    /// it is a subgrid model in wakes and separated flow.
+    #[serde(rename = "sst-ddes")]
+    SstDdes,
 }
 
 impl TurbulenceModel {
@@ -680,12 +690,20 @@ impl TurbulenceModel {
         matches!(self, TurbulenceModel::Sa | TurbulenceModel::SaDdes)
     }
 
+    /// True for the models with transport equations (every one but the subgrid model): they
+    /// need the compressible run, refinement and wall elements on the bodies.
+    pub fn transported(self) -> bool {
+        self != TurbulenceModel::Subgrid
+    }
+
     /// The value of `turbulence.model` in a case file.
     pub fn name(self) -> &'static str {
         match self {
             TurbulenceModel::Subgrid => "subgrid",
             TurbulenceModel::Sa => "sa",
             TurbulenceModel::SaDdes => "sa-ddes",
+            TurbulenceModel::Sst => "sst",
+            TurbulenceModel::SstDdes => "sst-ddes",
         }
     }
 }
@@ -699,7 +717,8 @@ pub struct TurbulenceConfig {
     // ==================== wall columns: begin (docs/spec/wall_column.md)
     /// Columns of fine rows on the walls solve the boundary layer between the wall and the
     /// height of a few cells, where the cells alone mix too much, and give the wall stress and
-    /// the velocity of the cells there. Needs the Spalart-Allmaras model.
+    /// the velocity of the cells there. Needs a model with transport equations (`"sa"`,
+    /// `"sa-ddes"`, `"sst"` or `"sst-ddes"`), whose values the columns carry.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wall_columns: bool,
     // ==================== wall columns: end
@@ -997,11 +1016,18 @@ pub enum Field {
     /// viscosity of the reference state. A run with `turbulence.model = "sa"` computes it;
     /// there `eddy_viscosity` is the eddy viscosity of the model.
     NuTilde,
+    /// Turbulent kinetic energy `k` of the k-omega SST model in m^2/s^2. A run with
+    /// `turbulence.model = "sst"` or `"sst-ddes"` computes it; there `eddy_viscosity` is the
+    /// eddy viscosity of the model.
+    TurbulentKineticEnergy,
+    /// Specific dissipation rate `omega` of the k-omega SST model in 1/s. A run with
+    /// `turbulence.model = "sst"` or `"sst-ddes"` computes it.
+    SpecificDissipation,
 }
 
 impl Field {
     /// Every field, in declaration order.
-    pub const ALL: [Field; 21] = [
+    pub const ALL: [Field; 23] = [
         Field::Density,
         Field::Pressure,
         Field::Velocity,
@@ -1023,6 +1049,8 @@ impl Field {
         Field::FluidFraction,
         Field::Schlieren,
         Field::NuTilde,
+        Field::TurbulentKineticEnergy,
+        Field::SpecificDissipation,
     ];
 
     /// Name used in configuration files and as the array name in VTK files.
@@ -1049,6 +1077,8 @@ impl Field {
             Field::FluidFraction => "fluid_fraction",
             Field::Schlieren => "schlieren",
             Field::NuTilde => "nu_tilde",
+            Field::TurbulentKineticEnergy => "turbulent_kinetic_energy",
+            Field::SpecificDissipation => "specific_dissipation",
         }
     }
 

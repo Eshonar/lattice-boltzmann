@@ -61,7 +61,8 @@ namespace wall_comp {
 // ==================== wall level bytes: begin (amr_pool.md 14.49, C-D79)
 // Bytes of the arrays of a wall level made from the two tables; the counts alone are read. The
 // copies of the tables' arrays, and the level's own buffers, all of 8-byte values: F twice, M,
-// A, E and nu~ of the secondary nodes; with one F buffer F of every node twice; post and refl; four
+// A, E, nu~ and the four values of the k-omega SST model of the secondary nodes; with one F
+// buffer F of every node twice; post and refl; four
 // vectors and ten scalars per node, and the given stress (4); nu_t of the ring; refl, phi, pu
 // and t of the surfels; the mixing slots and their flux; the flux of the links. The GPU level
 // checks what it allocated
@@ -82,7 +83,7 @@ inline uint64_t level_bytes(const lbm_wall_table& t, const lbm_wall_comp_table& 
 #undef LBM_WALL_COMP_BYTES
     const uint64_t n = (uint64_t)t.n_nodes, sec = (uint64_t)t.n_secondary,
                    surf = (uint64_t)t.n_surfels, slots = (uint64_t)ct.n_slots;
-    const uint64_t values = sec * (2 * Q + MC + 3) + (aa ? 2 * n * Q : 0) +
+    const uint64_t values = sec * (2 * Q + MC + 7) + (aa ? 2 * n * Q : 0) +
                             n * (2 * Q + 4 * 3 + 10 + 4) + (uint64_t)ct.n_ring +
                             surf * (Q + 3 + 3 + 1) + slots * (MIX + 2) + (uint64_t)ct.n_links;
     return b + values * 8;
@@ -112,7 +113,9 @@ inline int buf_width(int32_t buf) {
     case LBM_WALL_COMP_BUF_U_S:
     case LBM_WALL_COMP_BUF_RING_NU_T:
     case LBM_WALL_COMP_BUF_LINK_FLUX:
-    case LBM_WALL_COMP_BUF_NT: return 1;
+    case LBM_WALL_COMP_BUF_NT:
+    case LBM_WALL_COMP_BUF_OMEGA:
+    case LBM_WALL_COMP_BUF_SF: return 1;
     case LBM_WALL_COMP_BUF_MIX_FLUX: return 2;
     case LBM_WALL_COMP_BUF_STRESS: return 4;
     default: return 0;
@@ -124,13 +127,14 @@ inline bool buf_int(int32_t buf) {
            buf == LBM_WALL_COMP_BUF_MIX_FLUX;
 }
 
-// Whether a buffer lives in the slots of the nodes (F, F_DST, M, A, E, NT: the level's for
-// first nodes, the wall level's for secondary ones) rather than in a plain array of the wall
-// level.
+// Whether a buffer lives in the slots of the nodes (F, F_DST, M, A, E, NT, OMEGA, SF: the
+// level's for first nodes, the wall level's for secondary ones) rather than in a plain array of
+// the wall level.
 inline bool stored_by_slot(int32_t buf) {
     return buf == LBM_WALL_COMP_BUF_F || buf == LBM_WALL_COMP_BUF_F_DST ||
            buf == LBM_WALL_COMP_BUF_M || buf == LBM_WALL_COMP_BUF_A ||
-           buf == LBM_WALL_COMP_BUF_E || buf == LBM_WALL_COMP_BUF_NT;
+           buf == LBM_WALL_COMP_BUF_E || buf == LBM_WALL_COMP_BUF_NT ||
+           buf == LBM_WALL_COMP_BUF_OMEGA || buf == LBM_WALL_COMP_BUF_SF;
 }
 
 // Entries of a buffer: table nodes, ring cells, links or mixing slots.
@@ -214,22 +218,27 @@ inline int check_comp_table(const lbm_wall_table& t, const lbm_wall_comp_table* 
         }
     }
     // the Spalart-Allmaras model (turbulence.md 9.4): a given value needs the wall function,
-    // a full-cell stencil a patch slot
+    // a full-cell stencil a patch slot. The k-omega SST model (14.5, sa = 2): no curves, and a
+    // given node may be one without a wall function
+    if (ct.sa < 0 || ct.sa > 2) {
+        return set_error(LBM_ERR_INVALID_ARG, "%s: sa %lld", who, (long long)ct.sa);
+    }
+    const bool two = ct.sa == 2;
     for (int64_t i = 0; i < sa * n; ++i) {
         const uint8_t c = ct.sa_class[i];
         const bool law = (t.kind[i] & wall::KIND_WALL_LAW) != 0;
         const bool cell = c == SA_CUBIC || c == SA_QUADRATIC || c == SA_NEAR;
-        if (c > SA_NEAR || (c <= SA_CURVE && !law) || (cell && t.node_slot[i] < 0) ||
-            !(ct.sa_dist[i] >= 0.0)) {
+        const bool given = two ? c != SA_CURVE && c != SA_NEAR : c > SA_CURVE || law;
+        if (c > SA_NEAR || !given || (cell && t.node_slot[i] < 0) || !(ct.sa_dist[i] >= 0.0)) {
             return set_error(LBM_ERR_INVALID_ARG, "%s: node %lld: bad class %d or distance of "
-                             "the Spalart-Allmaras model", who, (long long)i, (int)c);
+                             "the turbulence model", who, (long long)i, (int)c);
         }
     }
     for (int64_t r = 0; r < sa * ring; ++r) {
         const uint8_t c = ct.sa_ring[r];
         if (c != SA_CUBIC && c != SA_QUADRATIC && c != SA_UPWIND) {
             return set_error(LBM_ERR_INVALID_ARG, "%s: ring cell %lld: bad class %d of the "
-                             "Spalart-Allmaras model", who, (long long)r, (int)c);
+                             "turbulence model", who, (long long)r, (int)c);
         }
     }
     for (int64_t k = 0; k < items; ++k) {
@@ -260,14 +269,17 @@ inline int check_tiers(const lbm_wall_table& t, const lbm_wall_comp_table& ct, i
     return LBM_OK;
 }
 
-// The rows of a row transfer (8.11): buffer F (27 raw slots per table node), A, E or nu~ (one
-// value per masked cell: table node i below n_nodes, ring cell i - n_nodes), values = rows * width.
+// The rows of a row transfer (8.11): buffer F (27 raw slots per table node), A, E, nu~, or omega
+// or S F2 of the k-omega SST model (one value per masked cell: table node i below n_nodes, ring
+// cell i - n_nodes), values = rows * width.
 inline int check_rows(const lbm_wall_table& t, const lbm_wall_comp_table& ct, int32_t buf,
                       const int64_t* rows, uint64_t n_rows, const void* data, uint64_t values,
                       const char* who) {
     if (buf != LBM_WALL_COMP_BUF_F && buf != LBM_WALL_COMP_BUF_A && buf != LBM_WALL_COMP_BUF_E &&
-        buf != LBM_WALL_COMP_BUF_NT) {
-        return set_error(LBM_ERR_INVALID_ARG, "%s: buffer %d (rows of F, A, E or nt)", who, buf);
+        buf != LBM_WALL_COMP_BUF_NT && buf != LBM_WALL_COMP_BUF_OMEGA &&
+        buf != LBM_WALL_COMP_BUF_SF) {
+        return set_error(LBM_ERR_INVALID_ARG, "%s: buffer %d (rows of F, A, E, nt, omega or sf)",
+                         who, buf);
     }
     const uint64_t width = buf == LBM_WALL_COMP_BUF_F ? (uint64_t)Q : 1;
     if ((n_rows > 0 && (!rows || !data)) || values != n_rows * width) {
@@ -301,14 +313,18 @@ inline int check_comp_params(const lbm_wall_comp_params* p, const char* who) {
 
 // What a stage with the Spalart-Allmaras model needs besides its parameters: the model's
 // arrays in the table and the level's nu~ and wall distance.
-inline int check_sa(const lbm_comp_params& c, const lbm_wall_comp_table& ct, bool level_has,
-                    const char* who) {
+inline int check_sa(const lbm_comp_params& c, const lbm_wall_comp_table& ct,
+                    const lbm_comp_view& on, const char* who) {
     if (c.sa == LBM_COMP_SA_OFF) return LBM_OK;
-    if (ct.sa == 0 || !level_has) {
+    // the classes of the model in the wall table (sa = 1: Spalart-Allmaras, 2: k-omega SST) and
+    // the level's arrays
+    const bool two = comp::sst_model(c.sa);
+    if (ct.sa != (two ? 2 : 1) || !on.nt || !on.dist || (two && (!on.sst || !on.mt))) {
         return set_error(LBM_ERR_INVALID_ARG,
-                         "%s: the Spalart-Allmaras model needs its arrays in the wall table and "
-                         "nt and dist of the level (turbulence.md 9)",
-                         who);
+                         "%s: the turbulence model needs its arrays in the wall table (sa %lld) "
+                         "and nt and dist of the level, with the k-omega SST model sst and mt "
+                         "too (turbulence.md 9, 14.8)",
+                         who, (long long)ct.sa);
     }
     return LBM_OK;
 }

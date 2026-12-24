@@ -24,8 +24,8 @@ use lbm_kernels::wall_comp::*;
 use lbm_kernels::wall_ffi::LbmWallTable;
 use lbm_wall::sim::comp::CompKernelTable;
 use lbm_wall::{
-    AxisKind, ColumnFluid, ColumnOptions, ColumnSplit, CompWallSim, Face, Held, KernelTable, SaOuter, SaWallNodes, SpalartAllmaras, Spalding,
-    WallColumns, WallGeometry, WallModelVariant, WallRule, WallSim,
+    AxisKind, ColumnFluid, ColumnOptions, ColumnSplit, CompWallSim, Face, Held, KernelTable, MenterSst, SaOuter, SaWallNodes,
+    SpalartAllmaras, Spalding, WallColumns, WallGeometry, WallModelVariant, WallRule, WallSim,
 };
 use std::io::Write;
 
@@ -268,7 +268,7 @@ fn ffi_comp_table(t: &KernelTable, ct: &CompKernelTable) -> LbmWallCompTable {
         sf_slot: ct.sf_slot.as_ptr(),
         eg_start: ct.eg_start.as_ptr(),
         eg_item: ct.eg_item.as_ptr(),
-        sa: i64::from(ct.sa),
+        sa: ct.model_kind(),
         sa_class: ct.sa_class.as_ptr(),
         sa_ring: ct.sa_ring.as_ptr(),
         sa_dist: ct.sa_dist.as_ptr(),
@@ -346,6 +346,9 @@ fn kernel_params(par: &RefParams) -> comp::CompParams {
         sa_scale: 1.0,
         sa_far: 0.0,
         sigma_dist: 0.0,
+        sst_k: 0.0,
+        sst_omega: 0.0,
+        sst_cd: 0.0,
         sa: 0,
         reserved: 0,
     }
@@ -450,6 +453,43 @@ fn run_of_in(case: &Case, layout: CompLayout, int: bool) -> Result<Run, String> 
         base.sa_scale = 1.0;
         base.sa_far = free * base.nu;
     }
+    // the k-omega SST model (turbulence.md 14.8): k in the field of nu~, omega and S F2 in their
+    // own, and the wall distance of every cell; a cell without a node holds the stream
+    let stream = sim.wall_sim().sst().map(|m| m.ambient);
+    if let Some(amb) = stream {
+        let cells = level.n_patches() * PATCH_CELLS;
+        let (mut k, mut dist, mut rest) = (vec![amb.k; cells], vec![0.0f32; cells], vec![0.0f64; 2 * cells]);
+        for p in 0..level.n_patches() {
+            rest[(2 * p + comp::SST_OMEGA) * PATCH_CELLS..][..PATCH_CELLS].fill(amb.omega);
+        }
+        for i in 0..n.iter().product::<usize>() {
+            let c = [i % n[0], (i / n[0]) % n[1], i / (n[0] * n[1])].map(|v| v as i64);
+            dist[slot(c) as usize] = sim.wall_sim().sa_cell_distance(c).expect("the model is on");
+        }
+        let ws = sim.wall_sim();
+        let (rk, rw, rs, rd) = (ws.turbulent_energy(), ws.specific_dissipation(), ws.sst_limit(), ws.sa_distances());
+        for (b, &s) in table.storage.iter().enumerate() {
+            if s >= 0 {
+                let (p, c) = ((s as usize) / PATCH_CELLS, (s as usize) % PATCH_CELLS);
+                k[s as usize] = rk[b];
+                rest[(2 * p + comp::SST_OMEGA) * PATCH_CELLS + c] = rw[b];
+                rest[(2 * p + comp::SST_SF) * PATCH_CELLS + c] = rs[b];
+                if table.table_of[b] < 0 {
+                    assert_eq!(f64::from(dist[s as usize]), rd[b], "{}: the distance of node {b}", case.name);
+                }
+            }
+        }
+        level.set_sa(Some((k, dist))).map_err(|e| e.to_string())?;
+        level.set_sst(Some(rest)).map_err(|e| e.to_string())?;
+        // (the strength of the shielding is a constant of the kernels)
+        base.sa = match sim.wall_sim().sst().and_then(|m| m.shield) {
+            None => comp::SA_SST,
+            Some(c) if c == lbm_wall::sst::C_SHIELD_ALIGNED => comp::SA_SST_DDES,
+            Some(c) => return Err(format!("the kernels have no shielding of the strength {c}")),
+        };
+        base.sa_scale = 1.0;
+        (base.sst_k, base.sst_omega, base.sst_cd) = (amb.k, amb.omega, amb.cd_min);
+    }
     let prm = LbmWallCompParams {
         comp: if int { base.with_int_arithmetic() } else { base },
         kappa: table.law.kappa,
@@ -482,6 +522,17 @@ fn run_of_in(case: &Case, layout: CompLayout, int: bool) -> Result<Run, String> 
         let rnt = sim.wall_sim().nu_tilde();
         let ntt: Vec<f64> = table.node.iter().map(|&b| rnt[b as usize]).collect();
         wall.set(&mut level, &prm, LBM_WALL_COMP_BUF_NT, &ntt).map_err(err)?;
+    }
+    if stream.is_some() {
+        let ws = sim.wall_sim();
+        for (buf, of) in [
+            (LBM_WALL_COMP_BUF_NT, ws.turbulent_energy()),
+            (LBM_WALL_COMP_BUF_OMEGA, ws.specific_dissipation()),
+            (LBM_WALL_COMP_BUF_SF, ws.sst_limit()),
+        ] {
+            let v: Vec<f64> = table.node.iter().map(|&b| of[b as usize]).collect();
+            wall.set(&mut level, &prm, buf, &v).map_err(err)?;
+        }
     }
     let force = sim.wall_sim().force();
     let force_prev = sim.wall_sim().force_prev();
@@ -533,7 +584,12 @@ fn compare(run: &mut Run, sim: &CompWallSim) -> Diff {
     let wtau = get(run, LBM_WALL_COMP_BUF_TAU_W);
     let we = run.wall.get_i64(&mut run.level, &run.prm, LBM_WALL_COMP_BUF_E).expect("get E");
     let wnt = (run.prm.comp.sa != comp::SA_OFF).then(|| get(run, LBM_WALL_COMP_BUF_NT));
-    let rnt = sim.wall_sim().nu_tilde();
+    // the k-omega SST model: k in the place of nu~, and omega and S F2
+    let sst = comp::is_sst(run.prm.comp.sa);
+    let wsst = sst.then(|| [get(run, LBM_WALL_COMP_BUF_OMEGA), get(run, LBM_WALL_COMP_BUF_SF)]);
+    let ws = sim.wall_sim();
+    let rnt = if sst { ws.turbulent_energy() } else { ws.nu_tilde() };
+    let rsst = [ws.specific_dissipation(), ws.sst_limit()];
     let t = &run.table;
     let nn = t.storage.len();
     let mut kind = vec![0usize; nn];
@@ -592,6 +648,20 @@ fn compare(run: &mut Run, sim: &CompWallSim) -> Diff {
             if x.to_bits() != rnt[b].to_bits() {
                 d.nt[k] += 1;
                 note(&mut d, b, k, "nu~");
+            }
+        }
+        if let Some(wsst) = &wsst {
+            for (row, what) in [(comp::SST_OMEGA, "omega"), (comp::SST_SF, "S F2")] {
+                let x = if k == 2 {
+                    wsst[row][t.table_of[b] as usize]
+                } else {
+                    let s = t.storage[b] as usize;
+                    run.level.sst_fields().expect("the fields of the level")[(2 * (s / PATCH_CELLS) + row) * PATCH_CELLS + s % PATCH_CELLS]
+                };
+                if x.to_bits() != rsst[row][b].to_bits() {
+                    d.nt[k] += 1;
+                    note(&mut d, b, k, what);
+                }
             }
         }
         if k == 2 {
@@ -734,6 +804,16 @@ fn gpu_differences(run: &mut Run, glevel: &mut GpuCompLevel, gwall: &mut GpuComp
         let g = gwall.get(glevel, LBM_WALL_COMP_BUF_NT).expect("gpu get");
         out.push(("nu~", bits_differ(&c, &g)));
     }
+    if let (Some(c), Some(g)) = (run.level.sst_fields(), host.sst_fields()) {
+        out.push(("level omega and S F2", bits_differ(c, g)));
+        let n = bits_differ(run.level.sst_copies().expect("copies"), host.sst_copies().expect("copies"));
+        out.push(("level copies of omega and nu_t", n));
+        for (name, buf) in [("omega", LBM_WALL_COMP_BUF_OMEGA), ("S F2", LBM_WALL_COMP_BUF_SF)] {
+            let c = run.wall.get(&mut run.level, &run.prm, buf).expect("cpu get");
+            let g = gwall.get(glevel, buf).expect("gpu get");
+            out.push((name, bits_differ(&c, &g)));
+        }
+    }
     for (name, buf) in [
         ("F", LBM_WALL_COMP_BUF_F),
         ("M", LBM_WALL_COMP_BUF_M),
@@ -775,8 +855,12 @@ fn gpu_of(run: &mut Run, layout: CompLayout) -> (GpuCompLevel, GpuCompWall) {
         let v = run.wall.get_slots(&mut run.level, &run.prm, buf).expect("get slots");
         gwall.set_slots(&mut glevel, buf, &v).expect("set slots");
     }
-    let model = (run.prm.comp.sa != comp::SA_OFF).then_some(LBM_WALL_COMP_BUF_NT);
-    for buf in [LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_M].into_iter().chain(model) {
+    let model: &[i32] = match run.prm.comp.sa {
+        comp::SA_OFF => &[],
+        comp::SA_SST | comp::SA_SST_DDES => &[LBM_WALL_COMP_BUF_NT, LBM_WALL_COMP_BUF_OMEGA, LBM_WALL_COMP_BUF_SF],
+        _ => &[LBM_WALL_COMP_BUF_NT],
+    };
+    for buf in [LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_M].into_iter().chain(model.iter().copied()) {
         let v = run.wall.get(&mut run.level, &run.prm, buf).expect("get");
         gwall.set(&mut glevel, buf, &v).expect("set");
     }
@@ -1489,11 +1573,16 @@ struct Columns {
 }
 
 fn columns_of(sim: &CompWallSim) -> WallColumns {
+    columns_with(sim, sim.wall_sim().sst().map(|m| m.ambient))
+}
+
+/// With the k-omega SST model in the rows where `sst` has its stream.
+fn columns_with(sim: &CompWallSim, sst: Option<lbm_wall::sst::Ambient>) -> WallColumns {
     let fluid = ColumnFluid::Compressible(*sim.params());
     let c = WallColumns::new(
         sim.wall_sim().geometry(),
         fluid,
-        ColumnOptions { height: COLUMN_HEIGHT, first: 0.05, grow: 1.3, free_stream: 3.0 },
+        ColumnOptions { height: COLUMN_HEIGHT, first: 0.05, grow: 1.3, free_stream: 3.0, sst },
     );
     assert!(c.n_under() > 0, "columns stand on the walls");
     c
@@ -1595,13 +1684,13 @@ fn column_step(
         gc.values(stream, &numbers(c.cells), &mut values).expect("values");
         gc.rows(stream, &numbers(c.sites), &mut rows).expect("rows");
         let (cells, walls) = (numbers(c.under), numbers(c.walls));
-        let mine = [cols.cpu.given(&cells).expect("given"), cols.cpu.friction(&walls).expect("friction")];
-        let other = [gc.given(stream, &cells).expect("given"), gc.friction(stream, &walls).expect("friction")];
+        let mine = (cols.cpu.given(&cells).expect("given"), cols.cpu.friction(&walls).expect("friction"));
+        let other = (gc.given(stream, &cells).expect("given"), gc.friction(stream, &walls).expect("friction"));
         for (what, n) in [
             ("values of the cells", bits_differ(&values, &cols.values())),
             ("rows", bits_differ(&rows, &cols.rows())),
-            ("what the cells get", if first { 0 } else { bits_differ(mine[0].as_flattened(), other[0].as_flattened()) }),
-            ("wall stress", bits_differ(mine[1].as_flattened(), other[1].as_flattened())),
+            ("what the cells get", if first { 0 } else { bits_differ(mine.0.as_flattened(), other.0.as_flattened()) }),
+            ("wall stress", bits_differ(mine.1.as_flattened(), other.1.as_flattened())),
         ] {
             if n > 0 {
                 differ.push((what, n));
@@ -1633,9 +1722,20 @@ fn column_step(
     differ
 }
 
-/// The cases with columns: the walls of the model's cases with room for them.
+/// Edge of the box and radius, in cells, of the sphere of the cases with columns. Over the reach
+/// of a column of [`COLUMN_HEIGHT`] cells its wall turns by about a third of a radian, so that
+/// the rule of the turning wall (`docs/spec/wall_column.md` 3.8) takes a part of the columns
+/// away and the others have wall ends beside them on a bent wall (3.6). On the sphere of 4.3
+/// cells of the model's cases no column stands.
+const COLUMN_SPHERE: (usize, f64) = (40, 12.3);
+
+/// The cases with columns: the walls of the model's cases with room for them, and the sphere
+/// of [`COLUMN_SPHERE`].
 fn column_cases() -> Vec<Case> {
-    sa_cases().into_iter().filter(|c| !c.name.contains("narrow")).collect()
+    let (n, r) = COLUMN_SPHERE;
+    let mut v: Vec<Case> = sa_cases().into_iter().filter(|c| !c.name.contains("narrow") && !c.name.contains("sphere")).collect();
+    v.push(Case { name: "sphere of 12.3 cells, SA", sim: started_sa(&sphere_mesh(n, r), [n; 3], 2, [1e-5, 0.0, 0.0], 4) });
+    v
 }
 
 /// The wall columns in the kernels (`docs/spec/wall_column.md`): the cells read, the changes put
@@ -1647,9 +1747,13 @@ fn the_wall_columns_give_the_bits_of_the_reference() {
     tee(&mut out, "wall columns: kernels (CPU) against CompWallSim, 12 steps");
     let mut failed = Vec::new();
     for layout in [CompLayout::TwoBuffers, CompLayout::Aa] {
-        for case in column_cases() {
+        for case in column_cases().into_iter().chain(sst_column_cases()) {
             let mut run = run_of(&case, layout).expect("level");
             let mut cols = Columns::new(&mut run, &case.sim);
+            if case.name.starts_with("sphere") {
+                let (with, without) = (cols.reference.sites.len(), cols.reference.skipped);
+                assert!(4 * with > without && 8 * without > with, "{}: {with} columns, {without} walls without one", case.name);
+            }
             let mut sim = case.sim;
             let own = columns_of(&sim);
             sim.set_columns(Some(own));
@@ -1683,7 +1787,8 @@ fn the_wall_columns_give_the_bits_of_the_reference() {
 /// The columns cut to three devices, with cells and wall nodes spread among them without order
 /// and in slabs: with the values of the cells and the rows of the columns that a device takes from others at
 /// the start of a step, every device has the bits of one that solves all, on the CPU and on the
-/// GPU.
+/// GPU; and that one has the bits of the reference. With the Spalart-Allmaras model in the rows,
+/// and with the k-omega SST model (`docs/spec/turbulence.md` 14.5).
 #[test]
 fn the_columns_of_several_devices_are_those_of_one() {
     const DEVICES: usize = 3;
@@ -1692,8 +1797,10 @@ fn the_columns_of_several_devices_are_those_of_one() {
     tee(&mut out, &format!("wall columns of {DEVICES} devices against one, GPU {}", if gpu { "on" } else { "missing" }));
     let all = |n: u64, range: &(dyn Fn(u64, u64) -> Result<(), KernelError> + Sync)| range(0, n);
     let mut read = 0;
-    for (case, slabs) in column_cases().into_iter().map(|c| (c, false)).chain(column_cases().into_iter().map(|c| (c, true))) {
-        let whole = columns_of(&case.sim);
+    let cases = || column_cases().into_iter().map(|c| (c, false)).chain(column_cases().into_iter().map(|c| (c, true)));
+    for (sst, (case, slabs)) in [false, true].into_iter().flat_map(|sst| cases().map(move |c| (sst, c))) {
+        let stream = sst.then_some(lbm_wall::sst::Ambient { k: 1.0e-4, omega: 0.02, cd_min: 1.0e-12 });
+        let mut whole = columns_with(&case.sim, stream);
         let n = whole.cells().len();
         let long = whole.cells().iter().map(|c| c.cell[0]).max().unwrap_or(0) + 1;
         // blocks of four cells, as patches, and loose ones
@@ -1741,7 +1848,9 @@ fn the_columns_of_several_devices_are_those_of_one() {
                     let c = whole.cells()[i].cell.map(f64::from);
                     let w = |a: f64, b: f64| (a * c[0] + b * c[1] + 0.3 * c[2] + 0.2 * f64::from(step)).sin();
                     let v = [0.01 * w(0.2, 0.4), 0.05 + 0.02 * w(0.3, 0.1), 0.02 * w(0.1, 0.5), 0.01 * w(0.4, 0.2)];
-                    [v[0], v[1], v[2], v[3], 1.0 + 0.02 * w(0.2, 0.2), 1e-4 * (2.0 + w(0.5, 0.3))]
+                    // nu~, or k and omega
+                    let omega = if sst { 0.02 * (2.0 + w(0.3, 0.6)) } else { 0.0 };
+                    [v[0], v[1], v[2], v[3], 1.0 + 0.02 * w(0.2, 0.2), 1e-4 * (2.0 + w(0.5, 0.3)), omega]
                 })
                 .collect();
             let sites = numbers(one.sites.len());
@@ -1751,6 +1860,15 @@ fn the_columns_of_several_devices_are_those_of_one() {
             one_dev.step(first, all).expect("step");
             let mut after = before.clone();
             one_dev.rows(&sites, &mut after).expect("rows");
+            // the reference from the same values
+            let name = format!("{}{}, step {step}", case.name, if sst { " with k-omega SST" } else { "" });
+            assert_eq!(whole.step(values.as_chunks().0), !first, "the first step gives nothing");
+            assert_eq!(bits_differ(&after, whole.state()), 0, "{name}: the rows of the kernels and of the reference");
+            if !first {
+                let given = one_dev.given(&numbers(one.with_f)).expect("given");
+                let differing = bits_differ(given.as_flattened(), whole.back().as_flattened());
+                assert_eq!(differing, 0, "{name}: what the cells get, kernels and reference");
+            }
             for (d, p) in parts.iter().enumerate() {
                 let local = numbers(p.cells.len());
                 let own: Vec<f64> = p.cells.iter().flat_map(|&c| values[c as usize * CELL_VALUES..][..CELL_VALUES].to_vec()).collect();
@@ -1760,7 +1878,7 @@ fn the_columns_of_several_devices_are_those_of_one() {
                 };
                 let solved: Vec<u32> = (0..p.sites.len() as u32).filter(|&s| p.table.ring[s as usize] <= 2).collect();
                 let gets = numbers(p.with_f + p.copies);
-                let want = [
+                let want = (
                     one_dev.given(&gets.iter().map(|&i| p.cells[i as usize]).collect::<Vec<_>>()).expect("given"),
                     {
                         // the nodes have their own numbers in the table of one device
@@ -1772,15 +1890,15 @@ fn the_columns_of_several_devices_are_those_of_one() {
                             .collect();
                         one_dev.friction(&at).expect("friction")
                     },
-                ];
+                );
                 let walls = numbers(p.table.wall_node.len());
-                let check = |who: &str, got: &[f64], given: &[[f64; 4]], friction: &[[f64; 4]]| {
-                    let name = format!("{} device {d} of {who}, step {step}", case.name);
+                let check = |who: &str, got: &[f64], given: &[[f64; CELL_BACK]], friction: &[[f64; 4]]| {
+                    let name = format!("{name}, device {d} of {who}");
                     assert_eq!(bits_differ(got, &rows(&after, &solved)), 0, "{name}: rows");
                     if !first {
-                        assert_eq!(bits_differ(given.as_flattened(), want[0].as_flattened()), 0, "{name}: what the cells get");
+                        assert_eq!(bits_differ(given.as_flattened(), want.0.as_flattened()), 0, "{name}: what the cells get");
                     }
-                    assert_eq!(bits_differ(friction.as_flattened(), want[1].as_flattened()), 0, "{name}: wall stress");
+                    assert_eq!(bits_differ(friction.as_flattened(), want.1.as_flattened()), 0, "{name}: wall stress");
                 };
                 let mut got = vec![0.0; solved.len() * len];
                 let c = &mut cpu[d];
@@ -1808,8 +1926,9 @@ fn the_columns_of_several_devices_are_those_of_one() {
         tee(
             &mut out,
             &format!(
-                "{}{}: {} columns, {} cells, {} under them; devices (columns, only read; cells, stepped, copies) {:?}",
+                "{}{}{}: {} columns, {} cells, {} under them; devices (columns, only read; cells, stepped, copies) {:?}",
                 case.name,
+                if sst { " with k-omega SST" } else { "" },
                 if slabs { " in slabs" } else { "" },
                 one.sites.len(),
                 n,
@@ -1823,6 +1942,8 @@ fn the_columns_of_several_devices_are_those_of_one() {
 
 /// The same on fp64 slots and on the integer path: the GPU gives the CPU's bits, the integers
 /// keep the mass of every node, leave the range record empty and stay within rounding of fp64.
+/// What rounding does is measured as in the tests of the models: a second fp64 run starts with
+/// its energies changed in the last place (`shake`).
 #[test]
 fn the_wall_columns_gpu_equals_cpu() {
     let gpu = lbm_kernels::gpu_count().unwrap_or(0) > 0;
@@ -1830,7 +1951,7 @@ fn the_wall_columns_gpu_equals_cpu() {
     tee(&mut out, &format!("wall columns: 12 steps, GPU {}", if gpu { "on" } else { "missing" }));
     let mut failed = Vec::new();
     for layout in [CompLayout::TwoBuffers, CompLayout::Aa] {
-        for case in column_cases() {
+        for case in column_cases().into_iter().chain(sst_column_cases()) {
             type Both = (Run, Columns, Option<(GpuCompLevel, GpuCompWall, GpuColumns)>);
             let mut runs: Vec<Both> = [false, true]
                 .map(|int| {
@@ -1845,8 +1966,13 @@ fn the_wall_columns_gpu_equals_cpu() {
                     (run, cols, g)
                 })
                 .into();
+            let mut shaken = run_of_in(&case, layout, false).expect("shaken fp64 level");
+            let mut shaken_cols = Columns::new(&mut shaken, &case.sim);
+            shake(&mut shaken);
             let mut first = None;
             for step in 1..=12 {
+                shaken.advance_force();
+                column_step(&mut shaken, &mut shaken_cols, None);
                 for (run, cols, g) in &mut runs {
                     run.advance_force();
                     let differ = column_step(run, cols, g.as_mut());
@@ -1865,15 +1991,481 @@ fn the_wall_columns_gpu_equals_cpu() {
             let range = ri.level.range_record();
             let (df, de, da) = int_against_fp64(&mut ri, &mut rf);
             let dn = nt_against_fp64(&mut ri, &mut rf);
+            let (sf, se, sa) = int_against_fp64(&mut shaken, &mut rf);
+            let sn = nt_against_fp64(&mut shaken, &mut rf);
             tee(
                 &mut out,
                 &format!(
                     "{} [{layout:?}]: GPU first difference {first:?}, range record {range:#x}, integers against fp64 \
-                     |df| {df:.2e}, |E| {de:.2e}, |A| {da:.2e}, |nu~| {dn:.2e}",
+                     |df| {df:.2e}, |E| {de:.2e}, |A| {da:.2e}, |nu~| {dn:.2e} \
+                     (a shaken fp64 level {sf:.0e}, {se:.0e}, {sa:.0e}, {sn:.0e})",
                     case.name
                 ),
             );
-            if first.is_some() || range != 0 || df > 1e-12 || de > 1e-11 || da > 1e-11 || dn > 1e-10 {
+            let near = df <= (10.0 * sf).max(1e-12)
+                && de <= (10.0 * se).max(1e-11)
+                && da <= (10.0 * sa).max(1e-11)
+                && dn <= (10.0 * sn).max(1e-10);
+            if first.is_some() || range != 0 || !near {
+                failed.push(case.name);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+// ---------------------------------------------------------------- k-omega SST model (turbulence.md 14)
+
+/// The stream of the SST cases: `k`, `omega` and the floor of the cross diffusion.
+const SST_STREAM: lbm_wall::sst::Ambient = lbm_wall::sst::Ambient { k: 1.0e-7, omega: 2.0e-3, cd_min: 1.0e-12 };
+
+/// The stepper of [`started_sa`] with the k-omega SST model in the place of the Spalart-Allmaras
+/// model: `[k, omega]` start from `start(nu, wall distance)` with a wave on them.
+fn started_sst(
+    mesh: &TriMesh,
+    n: [usize; 3],
+    s: u32,
+    accel: [f64; 3],
+    warm: usize,
+    start: impl Fn(f64, f64) -> [f64; 2] + 'static,
+) -> CompWallSim {
+    started_sst_with(mesh, n, s, accel, warm, None, start)
+}
+
+/// [`started_sst`], and with `ddes = Some(nu)` the model as a DDES with the kernels' strength
+/// of the shielding in a fluid of the viscosity `nu`.
+fn started_sst_with(
+    mesh: &TriMesh,
+    n: [usize; 3],
+    s: u32,
+    accel: [f64; 3],
+    warm: usize,
+    ddes: Option<f64>,
+    start: impl Fn(f64, f64) -> [f64; 2] + 'static,
+) -> CompWallSim {
+    let mut par = ref_params(0.0);
+    if let Some(nu) = ddes {
+        par.base.nu = nu;
+    }
+    let shield = ddes.map(|_| lbm_wall::sst::C_SHIELD_ALIGNED);
+    let size = n.map(|v| v as f64);
+    let mut sim = WallSim::new(geometry(mesh, n, s, [0.0; 3]), par.base, FP, wall_model());
+    sim.set_wall_model_variant(WallModelVariant::SURFEL);
+    let surface = std::sync::Arc::new(Surface::new(mesh, SurfaceOptions::default()));
+    let dist = move |x: [f64; 3]| surface.distance(vec3(x[0], x[1], x[2])).abs().max(0.25);
+    sim.set_sst(Some(MenterSst { distance: Box::new(dist.clone()), ambient: SST_STREAM, shield }));
+    let (tau, nu) = (std::f64::consts::TAU, par.base.nu);
+    sim.set_sst_values(move |x| {
+        let wave = (tau * x[0] / size[0]).sin() * (tau * x[1] / size[1]).cos();
+        let [k, w] = start(nu, dist(x));
+        [k * (1.0 + 0.3 * wave), w * (1.0 - 0.2 * wave)]
+    });
+    warmed(CompWallSim::new(sim, par), size, accel, warm)
+}
+
+/// `[k, omega]` of a log layer with the friction velocity 0.02 at the wall distance `d`.
+fn log_layer(nu: f64, d: f64) -> [f64; 2] {
+    lbm_wall::sst::wall_values(nu, 4.0e-4, d)
+}
+
+/// The walls of [`sa_cases`] with the k-omega SST model.
+fn sst_cases() -> Vec<Case> {
+    let mut v = Vec::new();
+    // 5.4 cells between the walls: every cell is a table node or a ring cell
+    let (mesh, n, t) = channel_mesh(1, 2, 8);
+    v.push(Case { name: "narrow channel tan 1/2, SST", sim: started_sst(&mesh, n, 1, t.map(|x| 2e-5 * x), 6, log_layer) });
+    // 10.7 cells: cells of the ordinary pass in the middle
+    let (mesh, n, t) = channel_mesh(1, 2, 16);
+    v.push(Case { name: "channel tan 1/2, SST", sim: started_sst(&mesh, n, 1, t.map(|x| 2e-5 * x), 6, log_layer) });
+    v.push(Case { name: "sphere s = 2, SST", sim: started_sst(&sphere_mesh(16, 4.3), [16; 3], 2, [1e-5, 0.0, 0.0], 4, log_layer) });
+    // an eddy viscosity whose diffusion numbers are above 1 / 12 away from the walls, so that
+    // conduction and the model's diffusion read the cells two away
+    let (mesh, n, t) = channel_mesh(1, 2, 16);
+    let sim = started_sst(&mesh, n, 1, t.map(|x| 2e-5 * x), 6, |_, d| [1.0e-3 * d.min(4.5), 0.05]);
+    let most = sim.wall_sim().sst_eddy_viscosity().iter().fold(0.0f64, |a, &v| a.max(v));
+    assert!(most > 0.07, "an eddy viscosity up to {most} only");
+    v.push(Case { name: "channel tan 1/2 with a high eddy viscosity, SST", sim });
+    let sim = started_sst(&wedge_mesh(), WEDGE_BOX, 4, [2e-5, 0.0, 0.0], 4, log_layer);
+    assert!(sim.wall_sim().geometry().split_cells > 0, "the wedge must have split cells");
+    v.push(Case { name: "wedge s = 4 (split cells), SST", sim });
+    v.extend(sst_ddes_cases());
+    v
+}
+
+/// Cases of the SST model as a DDES (`docs/spec/turbulence.md` 14.7), as [`ddes_cases`]: a small
+/// viscosity and an eddy viscosity `k / omega` of some 3 to 60 times it, so that the shielding
+/// is closed in a part of the cells away from the wall nodes and open or opening in others, and
+/// a rate `omega` that rises tenfold between 3 and 5 cells from the wall, so that the model's
+/// length `sqrt(k) / (beta* omega)` is above the cell edge near the walls and below it away
+/// from them.
+fn sst_ddes_cases() -> Vec<Case> {
+    const NU: f64 = 2e-5;
+    let start = |nu: f64, d: f64| [0.02 * nu * (3.0 + 10.0 * d.min(6.0)), 0.02 + 0.18 * (0.5 * (d - 3.0)).clamp(0.0, 1.0)];
+    let mut v = Vec::new();
+    let (mesh, n, t) = channel_mesh(1, 2, 16);
+    let sim = started_sst_with(&mesh, n, 1, t.map(|x| 2e-5 * x), 6, Some(NU), start);
+    v.push(Case { name: "channel tan 1/2, SST-DDES", sim });
+    let sim = started_sst_with(&sphere_mesh(16, 4.3), [16; 3], 2, [1e-5, 0.0, 0.0], 4, Some(NU), start);
+    v.push(Case { name: "sphere s = 2, SST-DDES", sim });
+    let sim = started_sst_with(&wedge_mesh(), WEDGE_BOX, 4, [2e-5, 0.0, 0.0], 4, Some(NU), start);
+    v.push(Case { name: "wedge s = 4 (split cells), SST-DDES", sim });
+    v
+}
+
+/// The SST cases with room for wall columns.
+fn sst_column_cases() -> Vec<Case> {
+    let (n, r) = COLUMN_SPHERE;
+    let mut v: Vec<Case> = sst_cases().into_iter().filter(|c| !c.name.contains("narrow") && !c.name.contains("sphere")).collect();
+    // (the log layer up to 8 cells from the wall: its eddy viscosity at the 22 cells of the
+    // box's corners is beyond what the integer path takes)
+    let sim = started_sst(&sphere_mesh(n, r), [n; 3], 2, [1e-5, 0.0, 0.0], 4, |nu, d| log_layer(nu, d.min(8.0)));
+    v.push(Case { name: "sphere of 12.3 cells, SST", sim });
+    v
+}
+
+/// The k-omega SST model in the kernels (`docs/spec/turbulence.md` 14.8, stage S4b): on two F
+/// buffers and on one (AA), after each of 25 steps from the reference's state, `k`, `omega` and
+/// `S F2` of every node have the reference's bits, beside every value of
+/// [`compressible_wall_stages_give_the_bits_of_the_reference`]. A table node holds given values
+/// (it sees a wall) or takes the upwind step, the ring cells take the cubic and the quadratic
+/// step, and the cells of the ordinary pass the cubic one. The cases of the DDES (14.7, stage
+/// S7) have nodes whose shielding function is 0, between and 1, and among the nodes where it is
+/// above 0 such whose destruction of `k` has the length of the grid and such where the model's
+/// length is the shorter one.
+#[test]
+fn the_sst_model_in_the_kernels_gives_the_bits_of_the_reference() {
+    let mut out = out_file("s4_sst_kernel.txt");
+    tee(&mut out, &format!("S4b: k-omega SST model in the kernels (CPU) against CompWallSim, {STEPS} steps"));
+    let mut failed = Vec::new();
+    let (mut seen, mut seen_ring, mut seen_ordinary) = ([0usize; 6], [0usize; 6], 0usize);
+    let (mut seen_fd, mut seen_length) = ([0usize; 3], [0usize; 2]);
+    for layout in [CompLayout::TwoBuffers, CompLayout::Aa] {
+        for case in sst_cases() {
+            let mut run = match run_of(&case, layout) {
+                Ok(r) => r,
+                Err(e) => {
+                    tee(&mut out, &format!("{} [{layout:?}]: no level: {e}", case.name));
+                    failed.push(case.name);
+                    continue;
+                }
+            };
+            assert!(run.comp.sa && run.comp.sst, "{}: a table without the model", case.name);
+            let (mut classes, mut ring) = ([0usize; 6], [0usize; 6]);
+            for &c in &run.comp.sa_class {
+                classes[c as usize] += 1;
+            }
+            for &c in &run.comp.sa_ring {
+                ring[c as usize] += 1;
+            }
+            let ordinary = run.table.storage.len() - run.table.len() - run.comp.ring_node.len();
+            for k in 0..6 {
+                seen[k] += classes[k];
+                seen_ring[k] += ring[k];
+            }
+            seen_ordinary += ordinary;
+            let mut worst = Diff::default();
+            let mut first: Option<(usize, Diff)> = None;
+            let mut sim = case.sim;
+            let start: Vec<f64> = sim.wall_sim().turbulent_energy().to_vec();
+            for step in 1..=STEPS {
+                sim.step();
+                run.step();
+                let d = compare(&mut run, &sim);
+                if d.total() > 0 && first.is_none() {
+                    first = Some((step, d));
+                }
+                if d.total() > worst.total() {
+                    worst = d;
+                }
+            }
+            // the comparison is not empty: the two values are finite and have moved, and every
+            // node has a total energy all along
+            let ws = sim.wall_sim();
+            let (k, w) = (ws.turbulent_energy(), ws.specific_dissipation());
+            assert!(k.iter().all(|v| v.is_finite() && *v >= 0.0), "{}: k not finite", case.name);
+            assert!(w.iter().all(|v| v.is_finite() && *v > 0.0), "{}: omega not finite", case.name);
+            let moved = start.iter().zip(k).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert!(2 * moved > k.len(), "{}: k moved in {moved} of {} nodes", case.name, k.len());
+            assert!(sim.totals().2.is_some() && sim.energy_failures() == 0, "{}: energy lost", case.name);
+            let most = ws.sst_eddy_viscosity().iter().fold(0.0f64, |a, &v| a.max(v));
+            tee(
+                &mut out,
+                &format!(
+                    "{} [{layout:?}]: table nodes by class (given, curve, cubic, quadratic, upwind, near) {classes:?}, \
+                     ring cells {:?}, ordinary cells {ordinary}; k moved in {moved} nodes, eddy viscosity up to {most:.3e}; \
+                     differing values {}",
+                    case.name,
+                    &ring[2..5],
+                    worst.total()
+                ),
+            );
+            if ws.sst().is_some_and(|m| m.shield.is_some()) {
+                // the shielding function of the last step, and where it is above 0 the model's
+                // length against the two lengths of the grid (C_DES between them by F1)
+                let (mut fd, mut length) = ([0usize; 3], [0usize; 2]);
+                for (b, &v) in ws.shielding().iter().enumerate() {
+                    fd[if v < 1e-6 { 0 } else if v > 1.0 - 1e-6 { 2 } else { 1 }] += 1;
+                    let lr = k[b].sqrt() / (lbm_wall::sst::BETA_STAR * w[b]);
+                    if v > 0.0 && lr > lbm_wall::sst::C_DES_1 {
+                        length[0] += 1;
+                    } else if v > 0.0 && lr < lbm_wall::sst::C_DES_2 {
+                        length[1] += 1;
+                    }
+                }
+                for i in 0..3 {
+                    seen_fd[i] += fd[i];
+                }
+                for i in 0..2 {
+                    seen_length[i] += length[i];
+                }
+                tee(
+                    &mut out,
+                    &format!(
+                        "    nodes with f_d = 0, between, 1 in the last step: {fd:?}; of those above 0, the model's length above and \
+                         below the grid's: {length:?}"
+                    ),
+                );
+            }
+            if let Some((step, d)) = first {
+                tee(&mut out, &format!("    first difference at step {step}: {d:?}"));
+                failed.push(case.name);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "cases with differences: {failed:?}");
+    tee(
+        &mut out,
+        &format!(
+            "all cases: table nodes by class {seen:?}, ring cells (cubic, quadratic, upwind) {:?}, ordinary cells {seen_ordinary}",
+            &seen_ring[2..5]
+        ),
+    );
+    assert!(seen[0] > 0 && seen[4] > 0, "table nodes by class {seen:?}");
+    assert!(seen[1] + seen[5] == 0, "table nodes by class {seen:?}: the SST model has no curve and no near node");
+    assert!(seen_ring[2] > 0 && seen_ring[3] > 0, "ring cells by class {seen_ring:?}");
+    assert!(seen_ring[0] + seen_ring[1] + seen_ring[5] == 0, "ring cells by class {seen_ring:?}");
+    assert!(seen_ordinary > 0, "no cell of the ordinary pass");
+    tee(&mut out, &format!("DDES: nodes with f_d = 0, between, 1: {seen_fd:?}; model's length above, below the grid's: {seen_length:?}"));
+    assert!(seen_fd.iter().all(|&c| c > 0), "the shielding function by value {seen_fd:?}");
+    assert!(seen_length.iter().all(|&c| c > 0), "the lengths of the open nodes {seen_length:?}");
+}
+
+/// With the k-omega SST model the GPU gives the CPU's bits: every buffer of the level and of
+/// the wall stages, the model's among them, after each of 15 steps, on two F buffers and on one
+/// (AA).
+#[test]
+fn the_sst_model_in_the_kernels_gpu_equals_cpu() {
+    if lbm_kernels::gpu_count().unwrap_or(0) == 0 {
+        println!("no CUDA device: skipped");
+        return;
+    }
+    let mut out = out_file("s4_sst_kernel_gpu.txt");
+    tee(&mut out, "S4b: k-omega SST model in the kernels, GPU against CPU, 15 steps");
+    let mut failed = Vec::new();
+    for layout in [CompLayout::TwoBuffers, CompLayout::Aa] {
+        for case in sst_cases() {
+            let mut run = run_of(&case, layout).expect("level");
+            let (mut glevel, mut gwall) = gpu_of(&mut run, layout);
+            let mut first = None;
+            for step in 1..=15 {
+                run.advance_force();
+                run.wall.step(&mut run.level, &run.prm, 8).expect("cpu step");
+                gwall.step(&mut glevel, &run.prm).expect("gpu step");
+                let d = gpu_differences(&mut run, &mut glevel, &mut gwall);
+                if !d.is_empty() && first.is_none() {
+                    first = Some((step, d));
+                }
+            }
+            match first {
+                None => tee(&mut out, &format!("{} [{layout:?}]: same bits", case.name)),
+                Some((step, d)) => {
+                    tee(&mut out, &format!("{} [{layout:?}]: first difference at step {step}: {d:?}", case.name));
+                    failed.push(case.name);
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "cases where the GPU differs: {failed:?}");
+}
+
+/// The rows of the level's SST fields: `omega` or `S F2` of every cell.
+fn sst_row(fields: &[f64], row: usize) -> Vec<f64> {
+    fields.chunks(2 * PATCH_CELLS).flat_map(|p| p[row * PATCH_CELLS..(row + 1) * PATCH_CELLS].iter().copied()).collect()
+}
+
+/// The wall stages and the cells on a level whose stored values of the SST model have a factor
+/// (`sa_scale`, `docs/spec/turbulence.md` 14.8: level `l` stores `2^l omega` and `2^l S F2`, and
+/// `k` as it is). A power of two scales without rounding, so the run with `sa_scale` 4 on four
+/// times the stored rates has the bits of the run with `sa_scale` 1 in every population,
+/// energy, entropy variable, macroscopic value and `k`, and four times its stored rates to the
+/// bit: on fp64 slots and on the integer path, on two F buffers and on one (AA).
+#[test]
+fn the_wall_stages_take_the_level_factor_of_the_sst_model() {
+    const SCALE: f64 = 4.0;
+    const N_STEPS: usize = 10;
+    let times = |v: &[f64]| v.iter().map(|x| x * SCALE).collect::<Vec<f64>>();
+    let get = |r: &mut Run, buf: i32| r.wall.get(&mut r.level, &r.prm, buf).expect("get");
+    let mut runs = 0;
+    for case in sst_cases() {
+        for layout in [CompLayout::TwoBuffers, CompLayout::Aa] {
+            for int in [false, true] {
+                let what = format!("{} [{layout:?}, {}]", case.name, if int { "integer path" } else { "fp64" });
+                let mut a = run_of_in(&case, layout, int).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let mut b = run_of_in(&case, layout, int).unwrap_or_else(|e| panic!("{what}: {e}"));
+                // the table nodes first: the first node of a cell lives in the level's fields
+                let rates = [LBM_WALL_COMP_BUF_OMEGA, LBM_WALL_COMP_BUF_SF].map(|buf| (buf, get(&mut b, buf)));
+                b.prm.comp.sa_scale = SCALE;
+                for v in b.level.sst_fields_mut().expect("the model's fields") {
+                    *v *= SCALE;
+                }
+                for (buf, nodes) in &rates {
+                    b.wall.set(&mut b.level, &b.prm, *buf, &times(nodes)).expect("set");
+                }
+                let start = a.level.nu_tilde().expect("the model's fields").to_vec();
+                let mut moved = 0;
+                for step in 1..=N_STEPS {
+                    a.step();
+                    b.step();
+                    let tag = format!("{what}, step {step}");
+                    assert!(a.level.f_src_bits() == b.level.f_src_bits(), "{tag}: F");
+                    assert!(a.level.e() == b.level.e(), "{tag}: E");
+                    assert_eq!(bits_differ(a.level.a(), b.level.a()), 0, "{tag}: A");
+                    assert_eq!(bits_differ(a.level.m(), b.level.m()), 0, "{tag}: M");
+                    let (ka, kb) = (a.level.nu_tilde().expect("k"), b.level.nu_tilde().expect("k"));
+                    assert_eq!(bits_differ(ka, kb), 0, "{tag}: k of the cells");
+                    moved = bits_differ(&start, ka);
+                    let (sa, sb) = (a.level.sst_fields().expect("fields"), b.level.sst_fields().expect("fields"));
+                    assert_eq!(bits_differ(&times(sa), sb), 0, "{tag}: omega and S F2 of the cells");
+                    let (ca, cb) = (a.level.sst_copies().expect("copies"), b.level.sst_copies().expect("copies"));
+                    let (wa, wb) = (sst_row(ca, comp::MT_OMEGA), sst_row(cb, comp::MT_OMEGA));
+                    assert_eq!(bits_differ(&times(&wa), &wb), 0, "{tag}: the copy of omega");
+                    let (na, nb) = (sst_row(ca, comp::MT_NUT), sst_row(cb, comp::MT_NUT));
+                    assert_eq!(bits_differ(&na, &times(&nb)), 0, "{tag}: the eddy viscosity");
+                    // the table nodes
+                    let (fa, fb) = (
+                        a.wall.get_slots(&mut a.level, &a.prm, LBM_WALL_COMP_BUF_F).expect("get F"),
+                        b.wall.get_slots(&mut b.level, &b.prm, LBM_WALL_COMP_BUF_F).expect("get F"),
+                    );
+                    assert!(fa == fb, "{tag}: F of the table nodes");
+                    let (ea, eb) = (
+                        a.wall.get_i64(&mut a.level, &a.prm, LBM_WALL_COMP_BUF_E).expect("get E"),
+                        b.wall.get_i64(&mut b.level, &b.prm, LBM_WALL_COMP_BUF_E).expect("get E"),
+                    );
+                    assert!(ea == eb, "{tag}: E of the table nodes");
+                    for (name, buf) in [("A", LBM_WALL_COMP_BUF_A), ("M", LBM_WALL_COMP_BUF_M), ("k", LBM_WALL_COMP_BUF_NT)] {
+                        assert_eq!(bits_differ(&get(&mut a, buf), &get(&mut b, buf)), 0, "{tag}: {name} of the table nodes");
+                    }
+                    for (name, buf) in [("omega", LBM_WALL_COMP_BUF_OMEGA), ("S F2", LBM_WALL_COMP_BUF_SF)] {
+                        assert_eq!(bits_differ(&times(&get(&mut a, buf)), &get(&mut b, buf)), 0, "{tag}: {name} of the table nodes");
+                    }
+                }
+                assert!(2 * moved > start.len(), "{what}: k moved in {moved} of {} cells", start.len());
+                runs += 1;
+            }
+        }
+    }
+    println!("{runs} runs of {N_STEPS} steps: sa_scale {SCALE} on four times the stored rates gives the bits of sa_scale 1");
+}
+
+/// Largest differences of the SST model between the integer path and the fp64 path: `k`, and
+/// `omega` over `1 + omega`, of every cell and table node.
+fn sst_against_fp64(ri: &mut Run, rf: &mut Run) -> (f64, f64) {
+    let (mut dk, mut dw) = (0.0f64, 0.0f64);
+    let mut both = |x: &[f64], y: &[f64], rate: bool| {
+        for (x, y) in x.iter().zip(y) {
+            assert!(x.is_finite() && y.is_finite(), "a value of the model is not finite");
+            if rate {
+                dw = dw.max((x - y).abs() / (1.0 + y.abs()));
+            } else {
+                dk = dk.max((x - y).abs());
+            }
+        }
+    };
+    both(ri.level.nu_tilde().expect("k"), rf.level.nu_tilde().expect("k"), false);
+    let (a, b) = (ri.level.sst_fields().expect("fields"), rf.level.sst_fields().expect("fields"));
+    both(&sst_row(a, comp::SST_OMEGA), &sst_row(b, comp::SST_OMEGA), true);
+    for (buf, rate) in [(LBM_WALL_COMP_BUF_NT, false), (LBM_WALL_COMP_BUF_OMEGA, true)] {
+        let x = ri.wall.get(&mut ri.level, &ri.prm, buf).expect("get");
+        let y = rf.wall.get(&mut rf.level, &rf.prm, buf).expect("get");
+        both(&x, &y, rate);
+    }
+    (dk, dw)
+}
+
+/// The k-omega SST model on the integer path (turbulence.md 14.8): `k` and `omega` stay fp64,
+/// their advection is in integers and the collision takes the model's eddy viscosity through
+/// `nu + nu_t`. On two F buffers and on one, the GPU gives the CPU's bits after each of 15 steps
+/// (the model's values among them), the range record stays empty, `k` has moved, and the result
+/// stays within rounding of the fp64 path from the same state, measured as in
+/// [`the_model_on_the_integer_path_gpu_equals_cpu_and_follows_fp64`].
+#[test]
+fn the_sst_model_on_the_integer_path_gpu_equals_cpu_and_follows_fp64() {
+    let gpu = lbm_kernels::gpu_count().unwrap_or(0) > 0;
+    let mut out = out_file("s4_sst_kernel_int.txt");
+    tee(
+        &mut out,
+        &format!(
+            "S4b: k-omega SST model on the integer path (Fx64(60) slots, k and omega in fp64), 15 steps; GPU {}",
+            if gpu { "on" } else { "missing" }
+        ),
+    );
+    let mut failed = Vec::new();
+    for layout in [CompLayout::TwoBuffers, CompLayout::Aa] {
+        for case in sst_cases() {
+            let mut ri = run_of_in(&case, layout, true).expect("integer level");
+            let mut rf = run_of_in(&case, layout, false).expect("fp64 level");
+            let mut rs = run_of_in(&case, layout, false).expect("shaken fp64 level");
+            shake(&mut rs);
+            let start: Vec<f64> = ri.level.nu_tilde().expect("k").to_vec();
+            let mut g = if gpu { Some(gpu_of(&mut ri, layout)) } else { None };
+            let mut first = None;
+            for step in 1..=15 {
+                ri.step();
+                rf.step();
+                rs.step();
+                if let Some((gl, gw)) = g.as_mut() {
+                    gw.step(gl, &ri.prm).expect("gpu step");
+                    let mut d = gpu_differences(&mut ri, gl, gw);
+                    let gr = gl.range_record().expect("gpu range");
+                    if gr != ri.level.range_record() {
+                        d.push(("range record", 1));
+                    }
+                    if !d.is_empty() && first.is_none() {
+                        first = Some((step, d));
+                    }
+                }
+            }
+            let range = ri.level.range_record();
+            let end = ri.level.nu_tilde().expect("k");
+            let moved = start.iter().zip(end).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let (df, de, da) = int_against_fp64(&mut ri, &mut rf);
+            let (dk, dw) = sst_against_fp64(&mut ri, &mut rf);
+            let (sf, se, sa) = int_against_fp64(&mut rs, &mut rf);
+            let (sk, sw) = sst_against_fp64(&mut rs, &mut rf);
+            let ok = first.is_none()
+                && range == 0
+                && df < (10.0 * sf).max(1e-12)
+                && de < (10.0 * se).max(1e-11)
+                && da < (10.0 * sa).max(1e-11)
+                && dk < (10.0 * sk).max(1e-10)
+                && dw < (10.0 * sw).max(1e-10)
+                && 2 * moved > start.len();
+            tee(
+                &mut out,
+                &format!(
+                    "{} [{layout:?}]: GPU {}, range record {range:#x}, k moved in {moved} of {} cells, against fp64 \
+                     |df| {df:.2e}, |E| {de:.2e}, |A| {da:.2e}, |k| {dk:.2e}, |omega| / (1 + omega) {dw:.2e} \
+                     (a shaken fp64 level {sf:.0e}, {se:.0e}, {sa:.0e}, {sk:.0e}, {sw:.0e})",
+                    case.name,
+                    match (&first, gpu) {
+                        (_, false) => "not run".to_string(),
+                        (None, true) => "same bits".to_string(),
+                        (Some((s, d)), true) => format!("first difference at step {s}: {d:?}"),
+                    },
+                    start.len()
+                ),
+            );
+            if !ok {
                 failed.push(case.name);
             }
         }

@@ -65,6 +65,11 @@ typedef struct lbm_pool_comp_fields {
                                // none (the model is then refused)
     const float* dist;         // [n_slots][64]: wall distance in cells of the slot's level, the
                                // caller's (also of the patches a regrid made); as nt
+    double* sst;               // [n_slots][2][64]: omega and S F2 of the k-omega SST model
+                               // (lbm_comp_view::sst, lattice units of level 0; its k is nt);
+                               // null for none (the model is then refused)
+    double* mt;                // [n_slots][2][64]: omega and the eddy viscosity of the step, the
+                               // copies of the macroscopic pass (lbm_comp_view::mt); as sst
 } lbm_pool_comp_fields;
 
 // ------------------------------------------------------------- CPU: one range per call
@@ -169,13 +174,15 @@ typedef struct lbm_pool_cover_place {
 // What lbm_pool_cpu_comp_restrict writes for these cells, entry i of the places in rows i. Cell k
 // of the eight: bit a of k is the cell's position along axis a in the octant. f[i][27][8] words of
 // the storage, e, a, r and nt [i][8]; r 0xffffffff: the cell has no fluid child, nothing is
-// written. nt is null without the Spalart-Allmaras model.
+// written. nt is null without a turbulence model. sst [i][2][8]: omega and S F2 of the k-omega
+// SST model, null without it.
 typedef struct lbm_pool_cover_rows {
     void* f;
     int64_t* e;
     double* a;
     uint32_t* r;
     double* nt;
+    double* sst;
 } lbm_pool_cover_rows;
 
 // The rows of places[i], i in [begin, end), from the patches places[i].from of the fields `f` of a

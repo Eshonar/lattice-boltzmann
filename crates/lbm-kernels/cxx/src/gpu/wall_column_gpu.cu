@@ -78,7 +78,8 @@ void free_columns(lbm_wall_columns_gpu* c) {
 // each piece gives something.
 int make_chunks(lbm_wall_columns_gpu& c, const lbm_wall_columns_table& t, const char* who) {
     const int64_t room =
-        (wcol::scratch_len(t) - wcol::GIVE_LINES * (int64_t)t.n_rows * c.site_chunk) / 4;
+        (wcol::scratch_len(t) - wcol::give_lines(t) * (int64_t)t.n_rows * c.site_chunk) /
+        wcol::GOT;
     std::vector<uint32_t> cells;
     std::vector<uint32_t> last((size_t)t.n_under, wcol::NONE);
     for (int64_t s = 0; s < t.n_sites;) {
@@ -123,8 +124,9 @@ int create(lbm_wall_columns_gpu& c, const lbm_wall_columns_table& t, const char*
     v.air_site = 1;
     v.line = t.n_sites;
     if (int rc = dev_alloc(c, &v.values, wcol::VALUES * (size_t)t.n_cells)) return rc;
-    if (int rc = dev_alloc(c, &v.rows, 3 * k * s)) return rc;
-    if (int rc = dev_alloc(c, &v.change, 3 * k * s)) return rc;
+    const size_t lines = (size_t)wcol::state_lines(t);
+    if (int rc = dev_alloc(c, &v.rows, lines * k * s)) return rc;
+    if (int rc = dev_alloc(c, &v.change, lines * k * s)) return rc;
     if (int rc = dev_alloc(c, &v.air, 2 * k * s)) return rc;
     if (int rc = dev_alloc(c, &v.mu_w, s)) return rc;
     if (int rc = dev_alloc(c, &v.back, wcol::BACK * (size_t)t.n_under)) return rc;
@@ -160,7 +162,7 @@ __global__ void solve_kernel(wcol::View c, int64_t first, int64_t n, double* scr
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x, s = first + i;
     if (i >= n || !wcol::within(c, s, wcol::RING_SOLVE)) return;
     const int64_t k = c.t.n_rows;
-    double* part = scratch + wcol::L_PART * k * step + (k + wcol::EXTRA) * i;
+    double* part = scratch + wcol::part_line(c.t) * k * step + (k + wcol::EXTRA) * i;
     const wcol::Scratch x{scratch + i, k * step, step, part};
     if constexpr (P == EXCHANGE) wcol::exchange_rows(c, s, x);
     if constexpr (P == MOMENTUM) {
@@ -188,7 +190,8 @@ __global__ void stress_kernel(wcol::View c) {
     if (i < c.t.n_walls) wcol::stress_wall(c, i);
 }
 wcol::Scratch __device__ give_scratch(const wcol::View& c, double* scratch, int64_t i) {
-    return {scratch + i * wcol::GIVE_LINES * c.t.n_rows, 1, wcol::GIVE_LINES, nullptr};
+    const int lines = wcol::give_lines(c.t);
+    return {scratch + i * lines * c.t.n_rows, 1, lines, nullptr};
 }
 __global__ void lines_kernel(wcol::View c, int64_t first, int64_t n, double* scratch) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x, s = first + i;
@@ -293,7 +296,7 @@ int step(lbm_wall_columns_gpu& c, cudaStream_t stream, bool first) {
         cudaMemsetAsync(c.v.back, 0, wcol::BACK * (size_t)t.n_under * sizeof(double), stream));
     for (const Chunk& k : c.chunks) {
         wcol::View v = c.v;
-        v.got = c.scratch + wcol::GIVE_LINES * (int64_t)t.n_rows * c.site_chunk;
+        v.got = c.scratch + wcol::give_lines(t) * (int64_t)t.n_rows * c.site_chunk;
         v.got_first = k.share0;
         const int64_t n = k.site1 - k.site0, m = (int64_t)(k.cell1 - k.cell0);
         lines_kernel<<<blocks(n), BLOCK, 0, stream>>>(v, k.site0, n, c.scratch);

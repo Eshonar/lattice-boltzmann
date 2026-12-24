@@ -13,7 +13,7 @@ pub use lbm_core::column_table::{ColumnCounts, ColumnTable};
 
 use crate::comp::{CompView, GpuCompLevel, RawGpuComp};
 use crate::error::{KernelError, check};
-use crate::wall_comp::CELL_VALUES;
+use crate::wall_comp::{CELL_BACK, CELL_VALUES};
 
 /// `lbm_wall_columns_table` (host arrays; the create functions copy them).
 #[repr(C)]
@@ -21,6 +21,9 @@ use crate::wall_comp::CELL_VALUES;
 pub struct LbmWallColumnsTable {
     pub n_rows: i32,
     pub law: i32,
+    /// 0 the Spalart-Allmaras model, 1 the k-omega SST model.
+    pub model: i32,
+    pub reserved: i32,
     pub n_sites: i64,
     pub n_cells: i64,
     pub n_under: i64,
@@ -36,6 +39,9 @@ pub struct LbmWallColumnsTable {
     pub suth: f64,
     pub one_s: f64,
     pub stream: f64,
+    pub amb_k: f64,
+    pub amb_omega: f64,
+    pub cd_min: f64,
     pub grid: *const f64,
     pub frame: *const f64,
     pub ring: *const u8,
@@ -67,6 +73,8 @@ impl LbmWallColumnsTable {
         LbmWallColumnsTable {
             n_rows: c.rows as i32,
             law: 0,
+            model: i32::from(c.lines == 4),
+            reserved: 0,
             n_sites: c.sites as i64,
             n_cells: c.cells as i64,
             n_under: c.under as i64,
@@ -82,6 +90,9 @@ impl LbmWallColumnsTable {
             suth: 0.0,
             one_s: 0.0,
             stream: 0.0,
+            amb_k: 0.0,
+            amb_omega: 0.0,
+            cd_min: 0.0,
             grid: f,
             frame: f,
             ring: std::ptr::null(),
@@ -120,6 +131,9 @@ impl LbmWallColumnsTable {
             suth: t.suth,
             one_s: t.one_s,
             stream: t.stream,
+            amb_k: t.ambient[0],
+            amb_omega: t.ambient[1],
+            cd_min: t.ambient[2],
             grid: t.grid.as_ptr(),
             frame: t.frame.as_ptr(),
             ring: t.ring.as_ptr(),
@@ -175,8 +189,8 @@ pub struct LbmWallColumnsGpu {
     _private: [u8; 0],
 }
 
-/// What `get` and `set` move: `3 rows` numbers of a site, [`CELL_VALUES`] of a cell; `get`
-/// alone: four of a cell under the columns and of a wall node.
+/// What `get` and `set` move: `lines rows` numbers of a site, [`CELL_VALUES`] of a cell; `get`
+/// alone: [`CELL_BACK`] of a cell under the columns and four of a wall node.
 const ROWS: i32 = 0;
 const VALUES: i32 = 1;
 const GIVEN: i32 = 2;
@@ -305,14 +319,14 @@ impl CpuColumns {
         Ok(())
     }
 
-    /// The rows of the sites `which`, `3 rows` numbers each.
+    /// The rows of the sites `which`, `lines rows` numbers each ([`ColumnCounts::lines`]).
     pub fn rows(&self, which: &[u32], out: &mut [f64]) -> Result<(), KernelError> {
-        same_len(out.len(), which.len() * 3 * self.counts.rows, "CpuColumns::rows")?;
+        same_len(out.len(), which.len() * self.counts.lines * self.counts.rows, "CpuColumns::rows")?;
         self.get(ROWS, which, out.as_mut_ptr().cast())
     }
 
     pub fn set_rows(&mut self, which: &[u32], data: &[f64]) -> Result<(), KernelError> {
-        same_len(data.len(), which.len() * 3 * self.counts.rows, "CpuColumns::set_rows")?;
+        same_len(data.len(), which.len() * self.counts.lines * self.counts.rows, "CpuColumns::set_rows")?;
         self.set(ROWS, which, data.as_ptr().cast())
     }
 
@@ -328,9 +342,9 @@ impl CpuColumns {
     }
 
     /// What the last step gave the cells `which` under the columns: the change of their velocity
-    /// and their `nu~`.
-    pub fn given(&self, which: &[u32]) -> Result<Vec<[f64; 4]>, KernelError> {
-        let mut out = vec![[0.0f64; 4]; which.len()];
+    /// and their `nu~` (or `k` and `omega`).
+    pub fn given(&self, which: &[u32]) -> Result<Vec<[f64; CELL_BACK]>, KernelError> {
+        let mut out = vec![[0.0f64; CELL_BACK]; which.len()];
         self.get(GIVEN, which, out.as_mut_ptr().cast())?;
         Ok(out)
     }
@@ -420,12 +434,12 @@ impl GpuColumns {
 
     /// As [`CpuColumns::rows`] (waits for `stream`).
     pub fn rows(&mut self, stream: Stream, which: &[u32], out: &mut [f64]) -> Result<(), KernelError> {
-        same_len(out.len(), which.len() * 3 * self.counts.rows, "GpuColumns::rows")?;
+        same_len(out.len(), which.len() * self.counts.lines * self.counts.rows, "GpuColumns::rows")?;
         self.get(stream, ROWS, which, out.as_mut_ptr().cast())
     }
 
     pub fn set_rows(&mut self, stream: Stream, which: &[u32], data: &[f64]) -> Result<(), KernelError> {
-        same_len(data.len(), which.len() * 3 * self.counts.rows, "GpuColumns::set_rows")?;
+        same_len(data.len(), which.len() * self.counts.lines * self.counts.rows, "GpuColumns::set_rows")?;
         self.set(stream, ROWS, which, data.as_ptr().cast())
     }
 
@@ -441,8 +455,8 @@ impl GpuColumns {
     }
 
     /// As [`CpuColumns::given`] (waits for `stream`).
-    pub fn given(&mut self, stream: Stream, which: &[u32]) -> Result<Vec<[f64; 4]>, KernelError> {
-        let mut out = vec![[0.0f64; 4]; which.len()];
+    pub fn given(&mut self, stream: Stream, which: &[u32]) -> Result<Vec<[f64; CELL_BACK]>, KernelError> {
+        let mut out = vec![[0.0f64; CELL_BACK]; which.len()];
         self.get(stream, GIVEN, which, out.as_mut_ptr().cast())?;
         Ok(out)
     }

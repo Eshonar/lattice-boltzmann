@@ -47,6 +47,25 @@ pub const SA_OFF: i32 = 0;
 pub const SA_RANS: i32 = 1;
 /// [`SA_RANS`] with the length of DDES and the aligned shielding (`docs/spec/turbulence.md` 3.2).
 pub const SA_DDES: i32 = 2;
+/// The k-omega SST model (`docs/spec/turbulence.md` 14): `k` in the field of `nu~`, `omega` and
+/// `S F2` in the fields of [`CompLevel::set_sst`].
+pub const SA_SST: i32 = 3;
+/// [`SA_SST`] as a DDES (`docs/spec/turbulence.md` 14.7): the destruction of `k` has the length
+/// of the grid where the aligned shielding lets it. The fields are those of [`SA_SST`].
+pub const SA_SST_DDES: i32 = 4;
+
+/// True for the k-omega SST model, with or without the shielding of DDES: the value of
+/// [`CompParams::sa`].
+pub fn is_sst(sa: i32) -> bool {
+    sa == SA_SST || sa == SA_SST_DDES
+}
+/// Rows of the fields of the SST model, `[P][2][64]`: `omega` and `S F2`.
+pub const SST_OMEGA: usize = 0;
+pub const SST_SF: usize = 1;
+/// Rows of the copies the macroscopic pass writes with the SST model, `[P][2][64]`: `omega`
+/// and the eddy viscosity of the step.
+pub const MT_OMEGA: usize = 0;
+pub const MT_NUT: usize = 1;
 /// Face flux that could not be represented.
 pub const FLUX_NONE: i64 = i64::MIN;
 /// Marker of a cell without a valid total energy.
@@ -134,6 +153,12 @@ pub struct CompParams {
     /// Wall columns (`docs/spec/wall_column.md`): cells of the level nearer to a wall than this
     /// many of its cells take `sigma = 0`; 0 for none, above 0 only with the model.
     pub sigma_dist: f64,
+    /// The k-omega SST model, read only with [`SA_SST`]: `k`, `omega` and the floor of the cross
+    /// diffusion of the stream, in the lattice units of the level (`sa_scale` is the factor of
+    /// the level as above).
+    pub sst_k: f64,
+    pub sst_omega: f64,
+    pub sst_cd: f64,
     pub visc: i32,
     pub defect: i32,
     pub energy: i32,
@@ -143,7 +168,7 @@ pub struct CompParams {
     pub flags: i32,
     pub storage: i32,
     pub frac: i32,
-    /// [`SA_OFF`], [`SA_RANS`] or [`SA_DDES`].
+    /// [`SA_OFF`], [`SA_RANS`], [`SA_DDES`], [`SA_SST`] or [`SA_SST_DDES`].
     pub sa: i32,
     pub reserved: i32,
 }
@@ -223,7 +248,8 @@ pub struct CompCellState {
 
 /// `lbm_comp_cell_state` as the C side reads it: the state, the cell's centre and `nu~` of the
 /// Spalart-Allmaras model in the lattice units of the level (read only with the model,
-/// `docs/spec/turbulence.md` 9.5).
+/// `docs/spec/turbulence.md` 9.5); with the k-omega SST model the eddy viscosity of the cell in
+/// the same units (14.8).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RawCellState {
@@ -238,10 +264,12 @@ struct RawCellState {
 pub struct CompProlongIn {
     /// Coarse `drho, ux, uy, uz, A` of the 4 x 4 x 4 stencil, index `x + 4y + 16z`; the
     /// sixth, read only with the Spalart-Allmaras model of the fine level, the stored `nu~`
-    /// (lattice units of level 0, `docs/spec/turbulence.md` 9.5).
-    pub stencil: [[f64; 64]; 6],
+    /// (lattice units of level 0, `docs/spec/turbulence.md` 9.5); with the k-omega SST model of
+    /// the fine level the sixth to the eighth are the stored `k`, `omega` and eddy viscosity
+    /// (14.8).
+    pub stencil: [[f64; 64]; 8],
     /// The same of the coarse cell that holds the fine cell.
-    pub holder: [f64; 6],
+    pub holder: [f64; 8],
     /// Nonzero: the fine centre lies above the nearest coarse centre on that axis.
     pub high: [i32; 3],
     /// Nonzero: every stencil cell exists and is fluid.
@@ -259,8 +287,11 @@ pub struct CompProlongOut {
     pub a: f64,
     pub from_stencil: i32,
     pub reserved: i32,
-    /// Stored `nu~` of the ghost (lattice units of level 0); 0 without the model.
+    /// Stored `nu~` of the ghost (lattice units of level 0), with the k-omega SST model its
+    /// stored `k`; 0 without a model.
     pub nt: f64,
+    /// Stored `omega` and `S F2` of the ghost with the k-omega SST model; 0 otherwise.
+    pub sst: [f64; 2],
 }
 
 /// The eight children of a covered cell (`lbm_comp_restrict_in`, spec 15.4).
@@ -278,8 +309,11 @@ pub struct CompRestrictIn {
     /// `LBM_FORCE_FIELD`.
     pub x: [f64; 3],
     /// Stored `nu~` of the children, read only with the Spalart-Allmaras model of the coarse
-    /// level.
+    /// level; with the k-omega SST model their stored `k`.
     pub nt: [f64; 8],
+    /// Stored `omega` and `S F2` of the children, read only with the k-omega SST model of the
+    /// coarse level.
+    pub sst: [[f64; 8]; 2],
 }
 
 /// A covered cell (`lbm_comp_restrict_out`).
@@ -293,8 +327,11 @@ pub struct CompRestrictOut {
     pub r: u32,
     /// Zero when no child is fluid (nothing else written).
     pub ok: i32,
-    /// Stored `nu~`: the mass-weighted mean of the fluid children; 0 without the model.
+    /// Stored `nu~` (`k` with the k-omega SST model): the mass-weighted mean of the fluid
+    /// children; 0 without a model.
     pub nt: f64,
+    /// Stored `omega` and `S F2` with the k-omega SST model: the same mean; 0 otherwise.
+    pub sst: [f64; 2],
 }
 
 /// The flux correction of one coarse cell (`lbm_comp_reflux_in`, spec 15.5).
@@ -325,6 +362,8 @@ pub(crate) struct CompView {
     origin: *const i32,
     nt: *mut f64,
     dist: *const f32,
+    sst: *mut f64,
+    mt: *mut f64,
 }
 
 /// The view crosses threads: within one pass the ranges of different threads write disjoint
@@ -349,6 +388,8 @@ const BUF_NBR: i32 = 4;
 const BUF_FLUX: i32 = 5;
 const BUF_NT: i32 = 6;
 const BUF_DIST: i32 = 7;
+const BUF_SST: i32 = 8;
+const BUF_MT: i32 = 9;
 
 unsafe extern "C" {
     fn lbm_cpu_comp_check(level: *const CompView, params: *const CompParams) -> i32;
@@ -788,7 +829,8 @@ pub mod level {
     /// [`rebuild_cell_at`] of a cell whose `nu~` of the Spalart-Allmaras model is `nt` in the
     /// lattice units of the level (read only with `CompParams::sa`, whose eddy viscosity then
     /// takes the place of WALE in the rates of the first collision,
-    /// `docs/spec/turbulence.md` 9.5).
+    /// `docs/spec/turbulence.md` 9.5). With the k-omega SST model `nt` is the eddy viscosity
+    /// itself (14.8).
     pub fn rebuild_cell_sa(
         params: &CompParams,
         state: &CompCellState,
@@ -983,6 +1025,9 @@ pub struct CompLevel {
     /// `nu~` `[P][64]` and the wall distance `[P][64]` of the Spalart-Allmaras model
     /// (`lbm_comp_view::nt` and `dist`), if any.
     sa: Option<(Vec<f64>, Vec<f32>)>,
+    /// `omega` and `S F2` of the k-omega SST model and their copies of the step, `[P][2][64]`
+    /// each (`lbm_comp_view::sst` and `mt`), if any.
+    sst: Option<(Vec<f64>, Vec<f64>)>,
     m: Vec<f64>,
     a: Vec<f64>,
     e: Vec<i64>,
@@ -1023,6 +1068,7 @@ impl CompLevel {
             wall_mask: None,
             origin: None,
             sa: None,
+            sst: None,
             m: vec![0.0; cells * COMP_M],
             a: vec![1.0; cells],
             e: vec![ENERGY_NONE; cells],
@@ -1150,6 +1196,44 @@ impl CompLevel {
     /// The wall distances of the Spalart-Allmaras model, `[P][64]`, if any.
     pub fn wall_distance(&self) -> Option<&[f32]> {
         self.sa.as_ref().map(|(_, d)| d.as_slice())
+    }
+
+    /// Sets or removes the fields of the k-omega SST model (`docs/spec/turbulence.md` 14.8):
+    /// `omega` (row [`SST_OMEGA`]) and `S F2` (row [`SST_SF`]) of every cell, `[P][2][64]`, in
+    /// the lattice units of level 0 (a rate of the level is the stored one over
+    /// `CompParams::sa_scale`). `k` is the field `nu~` of [`CompLevel::set_sa`]: a step with
+    /// [`SA_SST`] needs both, and the wall distances.
+    pub fn set_sst(&mut self, fields: Option<Vec<f64>>) -> Result<(), KernelError> {
+        if let Some(f) = &fields
+            && f.len() != self.n_patches * 2 * PATCH_CELLS
+        {
+            return Err(KernelError::invalid(format!(
+                "CompLevel: {} values of omega and S F2 for {} patches",
+                f.len(),
+                self.n_patches
+            )));
+        }
+        self.sst = fields.map(|f| {
+            let copies = vec![0.0; f.len()];
+            (f, copies)
+        });
+        Ok(())
+    }
+
+    /// `omega` and `S F2` of the k-omega SST model, `[P][2][64]`, if any.
+    pub fn sst_fields(&self) -> Option<&[f64]> {
+        self.sst.as_ref().map(|(f, _)| f.as_slice())
+    }
+
+    pub fn sst_fields_mut(&mut self) -> Option<&mut [f64]> {
+        self.sst.as_mut().map(|(f, _)| f.as_mut_slice())
+    }
+
+    /// What the last macroscopic pass wrote with the SST model, `[P][2][64]`: `omega` (row
+    /// [`MT_OMEGA`]) and the eddy viscosity of the step (row [`MT_NUT`], the level's over
+    /// `CompParams::sa_scale`).
+    pub fn sst_copies(&self) -> Option<&[f64]> {
+        self.sst.as_ref().map(|(_, c)| c.as_slice())
     }
 
     /// The cell at offset `d` (each component in -4..=4) from `cell` of `patch`.
@@ -1330,6 +1414,8 @@ impl CompLevel {
             origin: self.origin.as_ref().map_or(std::ptr::null(), |o| o.as_ptr()),
             nt: self.sa.as_mut().map_or(std::ptr::null_mut(), |(nt, _)| nt.as_mut_ptr()),
             dist: self.sa.as_ref().map_or(std::ptr::null(), |(_, d)| d.as_ptr()),
+            sst: self.sst.as_mut().map_or(std::ptr::null_mut(), |(f, _)| f.as_mut_ptr()),
+            mt: self.sst.as_mut().map_or(std::ptr::null_mut(), |(_, c)| c.as_mut_ptr()),
         }
     }
 
@@ -1555,6 +1641,11 @@ impl GpuCompLevel {
             check(unsafe { lbm_gpu_comp_upload(self.raw.as_ptr(), BUF_NT, 0, n, nt.as_ptr().cast()) })?;
             check(unsafe { lbm_gpu_comp_upload(self.raw.as_ptr(), BUF_DIST, 0, n, dist.as_ptr().cast()) })?;
         }
+        if let Some((fields, copies)) = &level.sst {
+            // SAFETY: as above; the first upload of the fields makes both buffers.
+            check(unsafe { lbm_gpu_comp_upload(self.raw.as_ptr(), BUF_SST, 0, n, fields.as_ptr().cast()) })?;
+            check(unsafe { lbm_gpu_comp_upload(self.raw.as_ptr(), BUF_MT, 0, n, copies.as_ptr().cast()) })?;
+        }
         Ok(())
     }
 
@@ -1582,6 +1673,11 @@ impl GpuCompLevel {
         if let Some((nt, _)) = &mut level.sa {
             // SAFETY: as above (the level was uploaded from a host level with these fields).
             check(unsafe { lbm_gpu_comp_download(self.raw.as_ptr(), BUF_NT, 0, n, nt.as_mut_ptr().cast()) })?;
+        }
+        if let Some((fields, copies)) = &mut level.sst {
+            // SAFETY: as above.
+            check(unsafe { lbm_gpu_comp_download(self.raw.as_ptr(), BUF_SST, 0, n, fields.as_mut_ptr().cast()) })?;
+            check(unsafe { lbm_gpu_comp_download(self.raw.as_ptr(), BUF_MT, 0, n, copies.as_mut_ptr().cast()) })?;
         }
         Ok(())
     }

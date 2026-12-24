@@ -201,7 +201,7 @@ LBM_HD LBM_INLINE void ghost_macro(const View& v, const lbm_comp_params& prm,
     // (pressure, outflow).
     // Without the model 0, as the macroscopic pass writes it.
     double nt = 0.0;
-    if (sa_on(prm)) {
+    if (model_on(prm)) {
         const lbm_comp_face& f = op.face[g.owner];
         const int axis = g.owner >> 1;
         double un = 0.0;
@@ -212,7 +212,22 @@ LBM_HD LBM_INLINE void ghost_macro(const View& v, const lbm_comp_params& prm,
         }
         if (g.owner & 1u) un = -un; // into the box
         const CellRef j{g.image_patch, g.image_cell};
-        nt = un > 0.0 ? prm.sa_far : v.m[m_elem(j, MC_NT)];
+        if (sst_on(prm)) {
+            // ==================== k-omega SST: begin (turbulence.md 14.6)
+            // k, omega and the eddy viscosity the same way: the stream's values where the
+            // fluid enters (S F2 = 0, so its eddy viscosity is k / omega), the image's
+            // elsewhere. The copies are in the stored units.
+            const bool enters = un > 0.0;
+            const double w_far = prm.sst_omega * prm.sa_scale;
+            double* mt = v.mt + (size_t)b.p * MT_PER_PATCH + b.c;
+            nt = enters ? prm.sst_k : v.m[m_elem(j, MC_NT)];
+            mt[(size_t)MT_OMEGA * PATCH_CELLS] = enters ? w_far : mt_val(v, j, MT_OMEGA);
+            mt[(size_t)MT_NUT * PATCH_CELLS] =
+                enters ? sst::eddy_viscosity(prm.sst_k, w_far, 0.0) : mt_val(v, j, MT_NUT);
+            // ==================== k-omega SST: end
+        } else {
+            nt = un > 0.0 ? prm.sa_far : v.m[m_elem(j, MC_NT)];
+        }
     }
     v.m[m_elem(b, MC_NT)] = nt;
 }

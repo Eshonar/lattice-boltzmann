@@ -16,8 +16,9 @@ struct lbm_wall_comp_cpu {
 #define LBM_WALL_COMP_MEMBER(type, name, len) std::vector<type> c_##name;
     LBM_WALL_COMP_TABLE_ARRAYS(LBM_WALL_COMP_MEMBER)
 #undef LBM_WALL_COMP_MEMBER
-    // secondary nodes: F [S][27] ([cur] is the source), M [S][8], A, E, nu~
-    std::vector<double> s[2], sm, sa, snt;
+    // secondary nodes: F [S][27] ([cur] is the source), M [S][8], A, E, nu~, and omega and S F2
+    // of the k-omega SST model [S][2] with their copies of the step [S][2]
+    std::vector<double> s[2], sm, sa, snt, ssst, smt;
     std::vector<int64_t> se;
     // AA mode: F of every table node in node order, [n][27] each, [cur] is the source
     std::vector<double> nf[2];
@@ -63,7 +64,8 @@ wc::CTable ctable_view(const lbm_wall_comp_cpu& w) {
 
 lbm::comp::View level_view(const lbm_comp_view* v) {
     return lbm::comp::View{v->f_src, v->f_dst,     v->m,     v->a,      v->e,  v->flux,
-                           v->nbr,   v->wall_mask, v->range, v->origin, v->nt, v->dist};
+                           v->nbr,   v->wall_mask, v->range, v->origin, v->nt, v->dist,
+                           v->sst,   v->mt};
 }
 
 int32_t aa_of_layout(int32_t layout) {
@@ -108,6 +110,8 @@ wc::CBuffers buffers_view(lbm_wall_comp_cpu& w, const lbm_comp_view* on) {
     b.s_a = w.sa.data();
     b.s_e = w.se.data();
     b.s_nt = w.snt.data();
+    b.s_sst = w.ssst.data();
+    b.s_mt = w.smt.data();
     b.tau_w = w.tau_w.data();
     b.rho_w = w.rho_w.data();
     b.nu_w = w.nu_w.data();
@@ -176,6 +180,12 @@ struct Access {
     double* nt_node(int64_t i) const {
         const int64_t ref = w.node_slot[i];
         return ref < 0 ? w.snt.data() + (-1 - ref) : on->nt + ref;
+    }
+    // omega (k = 0) or S F2 (k = 1) of the k-omega SST model
+    double* sst_node(int64_t i, int k) const {
+        const int64_t ref = w.node_slot[i];
+        return ref < 0 ? w.ssst.data() + 2 * (size_t)(-1 - ref) + k
+                       : on->sst + wc::sst_index(ref, k);
     }
 };
 
@@ -261,6 +271,14 @@ void transfer(lbm_wall_comp_cpu& w, const lbm_comp_view* on, int32_t buf, void* 
                 d[i] = *acc.nt_node(i);
             }
             break;
+        case LBM_WALL_COMP_BUF_OMEGA:
+        case LBM_WALL_COMP_BUF_SF:
+            if (to_level) {
+                *acc.sst_node(i, wc::sst_buf(buf)) = d[i];
+            } else {
+                d[i] = *acc.sst_node(i, wc::sst_buf(buf));
+            }
+            break;
         default: // E
             if (to_level) {
                 *acc.e_node(i) = di[i];
@@ -282,10 +300,13 @@ int check_values(const lbm_wall_comp_cpu* level, int32_t buf, const void* data, 
     return LBM_OK;
 }
 
-// nu~ of the first nodes is the level's.
+// nu~ of the first nodes is the level's; so are omega and S F2 of the k-omega SST model.
 int check_nt(const lbm_comp_view* on, int32_t buf, const char* who) {
     if (buf == LBM_WALL_COMP_BUF_NT && !on->nt) {
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the level has no nt", who);
+    }
+    if (wc::sst_buf(buf) >= 0 && !on->sst) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the level has no sst", who);
     }
     return LBM_OK;
 }
@@ -312,16 +333,19 @@ void transfer_rows(lbm_wall_comp_cpu& w, const lbm_comp_view* on, int32_t buf, c
             }
             continue;
         }
-        // A and nu~ move as their bits
+        // A, nu~, omega and S F2 move as their bits
+        const int two = wc::sst_buf(buf);
         int64_t* s;
         if (i < n) {
             s = buf == LBM_WALL_COMP_BUF_A    ? (int64_t*)acc.a_node(i)
                 : buf == LBM_WALL_COMP_BUF_NT ? (int64_t*)acc.nt_node(i)
+                : two >= 0                    ? (int64_t*)acc.sst_node(i, two)
                                               : acc.e_node(i);
         } else {
             const int64_t slot = w.c_ring_slot[i - n];
             s = buf == LBM_WALL_COMP_BUF_A    ? (int64_t*)(on->a + slot)
                 : buf == LBM_WALL_COMP_BUF_NT ? (int64_t*)(on->nt + slot)
+                : two >= 0                    ? (int64_t*)(on->sst + wc::sst_index(slot, two))
                                               : on->e + slot;
         }
         if (to_level) {
@@ -444,6 +468,8 @@ extern "C" int32_t lbm_wall_comp_cpu_create(const lbm_wall_table* table,
     w->sm.assign(sec * wc::MC, 0.0);
     w->sa.assign(sec, 0.0);
     w->snt.assign(sec, 0.0);
+    w->ssst.assign(sec * 2, 0.0);
+    w->smt.assign(sec * 2, 0.0);
     w->se.assign(sec, lbm::comp::ENERGY_NONE);
     w->aa = aa != 0;
     if (w->aa) {
@@ -517,7 +543,7 @@ extern "C" int32_t lbm_wall_comp_cpu_stage(lbm_wall_comp_cpu* level, const lbm_c
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: stage %d", who, stage);
     }
     if (int rc = wc::check_comp_params(params, who)) return rc;
-    if (int rc = wc::check_sa(params->comp, level->ccounts, on->nt && on->dist, who)) return rc;
+    if (int rc = wc::check_sa(params->comp, level->ccounts, *on, who)) return rc;
     const lbm::wall::Table t = table_view(*level);
     const wc::CTable ct = ctable_view(*level);
     const wc::CBuffers b = buffers_view(*level, on);
@@ -583,20 +609,21 @@ extern "C" int32_t lbm_wall_comp_cpu_set_rows(lbm_wall_comp_cpu* level, const lb
 namespace {
 
 template <class S>
-void put_cells(int32_t layout, const lbm::wall::Table& t, const wc::CBuffers& b,
-               const lbm_comp_params& prm, const S& st, const int64_t* refs, uint64_t begin,
-               uint64_t end, bool with_f, const double* back) {
+void put_cells(int32_t layout, const lbm::wall::Table& t, const wc::CTable& ct,
+               const wc::CBuffers& b, const lbm_comp_params& prm, const S& st,
+               const int64_t* refs, uint64_t begin, uint64_t end, bool with_f,
+               const double* back) {
     for (uint64_t k = begin; k < end; ++k) {
         const double* d = back + wc::CELL_BACK * k;
         switch (layout) {
         case LBM_COMP_LAYOUT_AA_EVEN:
-            wc::put_cell<lbm::comp::LAYOUT_AA_EVEN>(t, b, prm, st, refs[k], with_f, d);
+            wc::put_cell<lbm::comp::LAYOUT_AA_EVEN>(t, ct, b, prm, st, refs[k], with_f, d);
             break;
         case LBM_COMP_LAYOUT_AA_ODD:
-            wc::put_cell<lbm::comp::LAYOUT_AA_ODD>(t, b, prm, st, refs[k], with_f, d);
+            wc::put_cell<lbm::comp::LAYOUT_AA_ODD>(t, ct, b, prm, st, refs[k], with_f, d);
             break;
         default:
-            wc::put_cell<lbm::comp::LAYOUT_TWO>(t, b, prm, st, refs[k], with_f, d);
+            wc::put_cell<lbm::comp::LAYOUT_TWO>(t, ct, b, prm, st, refs[k], with_f, d);
             break;
         }
     }
@@ -608,10 +635,10 @@ int check_cell_call(const lbm_wall_comp_cpu* level, const lbm_comp_view* on,
     if (int rc = check_on(level, on, who)) return rc;
     if (int rc = wc::check_comp_params(params, who)) return rc;
     if (params->comp.sa == LBM_COMP_SA_OFF) {
-        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the wall columns need the Spalart-Allmaras "
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the wall columns need a turbulence "
                               "model", who);
     }
-    if (int rc = wc::check_sa(params->comp, level->ccounts, on->nt && on->dist, who)) return rc;
+    if (int rc = wc::check_sa(params->comp, level->ccounts, *on, who)) return rc;
     return wc::check_cell_range(level->cells.size(), begin, end, data, who);
 }
 
@@ -646,14 +673,16 @@ extern "C" int32_t lbm_wall_comp_cpu_put_cells(lbm_wall_comp_cpu* level, const l
     const char* who = "lbm_wall_comp_cpu_put_cells";
     if (int rc = check_cell_call(level, on, params, begin, end, back, who)) return rc;
     const lbm::wall::Table t = table_view(*level);
+    const wc::CTable ct = ctable_view(*level);
     const wc::CBuffers b = buffers_view(*level, on);
     const lbm_comp_params& prm = params->comp;
     const int64_t* refs = level->cells.data();
     if (!wc::fx_slots(prm)) {
-        put_cells(on->layout, t, b, prm, lbm::StorageFp64{}, refs, begin, end, with_f != 0, back);
+        put_cells(on->layout, t, ct, b, prm, lbm::StorageFp64{}, refs, begin, end, with_f != 0,
+                  back);
         return LBM_OK;
     }
-    put_cells(on->layout, t, b, prm, lbm::StorageFx64(wc::slot_frac(prm)), refs, begin, end,
+    put_cells(on->layout, t, ct, b, prm, lbm::StorageFx64(wc::slot_frac(prm)), refs, begin, end,
               with_f != 0, back);
     return LBM_OK;
 }
@@ -797,7 +826,7 @@ extern "C" int32_t lbm_wall_comp_cpu_stage_range(lbm_wall_comp_cpu* level,
     if (int rc = check_on(level, on, who)) return rc;
     if (int rc = check_stage_part(stage, part, who)) return rc;
     if (int rc = wc::check_comp_params(params, who)) return rc;
-    if (int rc = wc::check_sa(params->comp, level->ccounts, on->nt && on->dist, who)) return rc;
+    if (int rc = wc::check_sa(params->comp, level->ccounts, *on, who)) return rc;
     const lbm::wall::Table t = table_view(*level);
     const wc::CTable ct = ctable_view(*level);
     const int64_t n = part_count(stage, part, t, ct);

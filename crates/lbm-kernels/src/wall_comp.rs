@@ -47,8 +47,8 @@ pub struct LbmWallCompTable {
     pub sf_slot: *const i64,
     pub eg_start: *const i64,
     pub eg_item: *const i64,
-    /// 1 with the four arrays of the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4),
-    /// else 0 and the arrays are not read.
+    /// 1 with the four arrays of the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4), 2
+    /// with those of the k-omega SST model (14.5), else 0 and the arrays are not read.
     pub sa: i64,
     pub sa_class: *const u8,
     pub sa_ring: *const u8,
@@ -102,6 +102,11 @@ pub const LBM_WALL_COMP_BUF_MIX_FLUX: i32 = 19;
 /// `nu~` of the Spalart-Allmaras model as stored (lattice units of level 0); the level needs
 /// the model's fields.
 pub const LBM_WALL_COMP_BUF_NT: i32 = 20;
+/// `omega` of the k-omega SST model as stored (its `k` is buffer NT); the level needs the model's
+/// fields.
+pub const LBM_WALL_COMP_BUF_OMEGA: i32 = 22;
+/// `S F2` of that model as stored.
+pub const LBM_WALL_COMP_BUF_SF: i32 = 23;
 
 /// The stages of one step before the collision pass, in order.
 pub const BEFORE_COLLISION: [i32; 5] = [
@@ -214,6 +219,8 @@ fn buf_shape(buf: i32) -> Option<(usize, bool)> {
         | LBM_WALL_COMP_BUF_THETA_W
         | LBM_WALL_COMP_BUF_U_S
         | LBM_WALL_COMP_BUF_NT
+        | LBM_WALL_COMP_BUF_OMEGA
+        | LBM_WALL_COMP_BUF_SF
         | LBM_WALL_COMP_BUF_RING_NU_T => (1, false),
         _ => return None,
     })
@@ -800,13 +807,13 @@ unsafe extern "C" {
 }
 
 /// Words of a row transfer of `n_rows` rows: 27 for F (the raw slots), one for A (the bits of
-/// f64), E (int64) and `nu~` of the Spalart-Allmaras model (the bits of f64,
-/// `docs/spec/turbulence.md` 9.4).
+/// f64), E (int64), `nu~` of the Spalart-Allmaras model (the bits of f64,
+/// `docs/spec/turbulence.md` 9.4), and `omega` and `S F2` of the k-omega SST model (14.8).
 fn row_words(buf: i32, n_rows: usize, who: &str) -> Result<usize, KernelError> {
     match buf {
         LBM_WALL_COMP_BUF_F => Ok(lbm_core::Q * n_rows),
-        LBM_WALL_COMP_BUF_A | LBM_WALL_COMP_BUF_E | LBM_WALL_COMP_BUF_NT => Ok(n_rows),
-        _ => Err(KernelError::invalid(format!("{who}: buffer {buf} (rows of F, A, E or nu~)"))),
+        LBM_WALL_COMP_BUF_A | LBM_WALL_COMP_BUF_E | LBM_WALL_COMP_BUF_NT | LBM_WALL_COMP_BUF_OMEGA | LBM_WALL_COMP_BUF_SF => Ok(n_rows),
+        _ => Err(KernelError::invalid(format!("{who}: buffer {buf} (rows of F, A, E or the turbulence model)"))),
     }
 }
 
@@ -1046,9 +1053,10 @@ impl CpuCompWall {
 // ==================== wall columns: begin (docs/spec/wall_column.md)
 /// What the columns read of a cell: `drho`, `u`, `theta` and `nu~` in lattice units of the
 /// level (`LBM_WALL_COMP_CELL_VALUES`).
-pub const CELL_VALUES: usize = 6;
-/// What they give back: the change of `u` and the new `nu~` (`LBM_WALL_COMP_CELL_BACK`).
-pub const CELL_BACK: usize = 4;
+pub const CELL_VALUES: usize = 7;
+/// What they give back: the change of `u`, the new `nu~` and how much of the cell is of the
+/// layer (`LBM_WALL_COMP_CELL_BACK`).
+pub const CELL_BACK: usize = 6;
 /// Four per table node: the wall stress given to it (`tau`, direction) in lattice units;
 /// `tau < 0`, as a level is made, leaves the node to the wall law.
 pub const LBM_WALL_COMP_BUF_STRESS: i32 = 21;

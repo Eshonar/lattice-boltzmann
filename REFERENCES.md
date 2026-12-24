@@ -65,6 +65,48 @@ Published papers, reports and books this program is based on, or is compared wit
 - P. S. Iyer, M. R. Malik, "Analysis of the equilibrium wall model for high-speed turbulent flows",
   *Physical Review Fluids* 4(7), 074604, 2019.
   [doi:10.1103/PhysRevFluids.4.074604](https://doi.org/10.1103/PhysRevFluids.4.074604)
+- F. R. Menter, "Two-equation eddy-viscosity turbulence models for engineering applications",
+  *AIAA Journal* 32(8), 1598–1605, 1994. [doi:10.2514/3.12149](https://doi.org/10.2514/3.12149)
+- F. R. Menter, M. Kuntz, R. Langtry, "Ten years of industrial experience with the SST turbulence
+  model", in *Turbulence, Heat and Mass Transfer 4*, Begell House, 625–632, 2003.
+- P. R. Spalart, C. L. Rumsey, "Effective inflow conditions for turbulence models in aerodynamic
+  calculations", *AIAA Journal* 45(10), 2544–2553, 2007.
+  [doi:10.2514/1.29373](https://doi.org/10.2514/1.29373)
+- M. S. Gritskevich, A. V. Garbaruk, J. Schütze, F. R. Menter, "Development of DDES and IDDES
+  formulations for the k-ω shear stress transport model", *Flow, Turbulence and Combustion* 88(3),
+  431–449, 2012. [doi:10.1007/s10494-011-9378-4](https://doi.org/10.1007/s10494-011-9378-4)
+- Wall models that solve thin-layer equations on a fine line between the wall and the cells
+  (`docs/spec/wall_column.md` 9: the wall columns are of this family, but hand their profile back
+  to the cells, which these do not):
+  - E. Balaras, C. Benocci, U. Piomelli, "Two-layer approximate boundary conditions for large-eddy
+    simulations", *AIAA Journal* 34(6), 1111–1119, 1996.
+    [doi:10.2514/3.13200](https://doi.org/10.2514/3.13200)
+  - M. Wang, P. Moin, "Dynamic wall modeling for large-eddy simulation of complex turbulent flows",
+    *Physics of Fluids* 14(7), 2043–2051, 2002.
+    [doi:10.1063/1.1476668](https://doi.org/10.1063/1.1476668)
+  - S. Kawai, J. Larsson, "Wall-modeling in large eddy simulation: Length scales, grid resolution,
+    and accuracy", *Physics of Fluids* 24(1), 015105, 2012.
+    [doi:10.1063/1.3678331](https://doi.org/10.1063/1.3678331)
+  - G. I. Park, P. Moin, "An improved dynamic non-equilibrium wall-model for large eddy
+    simulation", *Physics of Fluids* 26(1), 015108, 2014.
+    [doi:10.1063/1.4861069](https://doi.org/10.1063/1.4861069)
+  - S. T. Bose, G. I. Park, "Wall-modeled large-eddy simulation for complex turbulent flows",
+    *Annual Review of Fluid Mechanics* 50, 535–561, 2018.
+    [doi:10.1146/annurev-fluid-122316-045241](https://doi.org/10.1146/annurev-fluid-122316-045241)
+  - M. J. Berger, M. J. Aftosmis, "An ODE-based wall model for turbulent flow simulations", 55th AIAA
+    Aerospace Sciences Meeting, 2017. [NTRS 20180000808](https://ntrs.nasa.gov/citations/20180000808)
+  - A. Kleb, K. J. Fidkowski, J. R. R. A. Martins, "Solving high Reynolds number flows on Cartesian
+    cut-cell meshes using an ODE wall function with momentum balance", *Computers & Fluids* 304,
+    106882, 2026.
+    [doi:10.1016/j.compfluid.2025.106882](https://doi.org/10.1016/j.compfluid.2025.106882)
+  - F. Capizzano, "Turbulent wall model for immersed boundary methods", *AIAA Journal* 49(11),
+    2367–2381, 2011. (Known to us through papers that cite it.)
+  - O. Malaspinas, P. Sagaut, "Wall model for large-eddy simulation based on the lattice Boltzmann
+    method", *Journal of Computational Physics* 275, 25–40, 2014. (Known to us through papers that
+    cite it.)
+  - S. Mozaffari, J. Jacob, P. Sagaut, "Assessment of wall modeling with adverse pressure gradient
+    for high Reynolds number separated flows", *Flow, Turbulence and Combustion* 113(4), 923–945,
+    2024. [doi:10.1007/s10494-024-00562-2](https://doi.org/10.1007/s10494-024-00562-2)
 - NASA Turbulence Modeling Resource, pages on the Spalart–Allmaras model and the validation cases.
   [tmbwg.github.io/turbmodels](https://tmbwg.github.io/turbmodels/)
 

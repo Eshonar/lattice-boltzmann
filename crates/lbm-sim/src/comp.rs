@@ -205,6 +205,9 @@ pub fn kernel_params(par: &RefParams, storage: Storage) -> Result<comp::CompPara
         sa_scale: 1.0,
         sa_far: 0.0,
         sigma_dist: 0.0,
+        sst_k: 0.0,
+        sst_omega: 0.0,
+        sst_cd: 0.0,
         sa: 0,
         reserved: 0,
     }
@@ -940,9 +943,12 @@ impl CompRun {
                 mach[i] = s2.sqrt() / (u.gamma * theta / 3.0).sqrt();
             }
         }
-        // (the single-level run has no Spalart-Allmaras model, turbulence.md 9.8: no nu~)
+        // (the single-level run has no Spalart-Allmaras model, turbulence.md 9.8: no nu~; and
+        // no k-omega SST model)
         let wanted = Wanted {
             nu_tilde: false,
+            turbulent_energy: false,
+            specific_dissipation: false,
             ..wanted_of(fields)
         };
         let derived = match &config.compressible {
@@ -1314,6 +1320,8 @@ impl Outputs {
             Field::Sensor => scalar(&d.sensor),
             Field::Schlieren => scalar(&d.schlieren),
             Field::NuTilde => scalar(&d.nu_tilde),
+            Field::TurbulentKineticEnergy => scalar(&d.turbulent_energy),
+            Field::SpecificDissipation => scalar(&d.specific_dissipation),
             _ => None,
         }
     }
@@ -1430,6 +1438,8 @@ fn wanted_of(fields: &[Field]) -> Wanted {
         sensor: fields.contains(&Field::Sensor),
         schlieren: fields.contains(&Field::Schlieren),
         nu_tilde: fields.contains(&Field::NuTilde),
+        turbulent_energy: fields.contains(&Field::TurbulentKineticEnergy),
+        specific_dissipation: fields.contains(&Field::SpecificDissipation),
     }
 }
 

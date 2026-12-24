@@ -11,7 +11,9 @@
 //! GPU and AA still agree and the total energy follows the open boundaries' counters exactly.
 //! With the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.4, 9.9 K6) one level is still the
 //! level kernels bit for bit, `nu~` among the values, and on two levels with the body in a box
-//! that is a part of level 1 the CPU, the GPU and AA agree.
+//! that is a part of level 1 the CPU, the GPU and AA agree. The same two tests run with the
+//! k-omega SST model (`docs/spec/turbulence.md` 14.8), whose `k`, `omega`, `S F2` and copies of
+//! the step are among the values.
 //!
 //! Bodies: a sphere of radius 4.3 with bounce-back (s = 1) and with wall elements and WALE
 //! (s = 2), as in `lbm-kernels`' `tests/wall_comp.rs`.
@@ -23,7 +25,7 @@ use lbm_geom::{GridFrame, Surface, SurfaceOptions, TriMesh, shapes, vec3};
 use lbm_kernels::comp::{self, CompCellState, CompLayout, CompLevel, CompParams, ENERGY_NONE, flag, level};
 use lbm_kernels::wall_comp::{
     CpuCompWall, LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_E, LBM_WALL_COMP_BUF_F, LBM_WALL_COMP_BUF_M,
-    LBM_WALL_COMP_BUF_NT, LbmWallCompParams, LbmWallCompTable,
+    LBM_WALL_COMP_BUF_NT, LBM_WALL_COMP_BUF_OMEGA, LBM_WALL_COMP_BUF_SF, LbmWallCompParams, LbmWallCompTable,
 };
 use lbm_kernels::wall_ffi::LbmWallTable;
 use lbm_kernels::{KernelError, Storage, cell};
@@ -42,7 +44,7 @@ use lbm_pool::tree::{
 use lbm_pool::{CpuTree, GpuTree, Split};
 use lbm_wall::sim::comp::CompKernelTable;
 use lbm_wall::{
-    AxisKind, CompWallSim, Face, KernelTable, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallGeometry,
+    AxisKind, CompWallSim, Face, KernelTable, MenterSst, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallGeometry,
     WallModelVariant, WallRule, WallSim,
 };
 
@@ -159,6 +161,52 @@ fn with_model(mut prm: CompParams) -> CompParams {
     prm
 }
 
+// ==================== k-omega SST: begin (docs/spec/turbulence.md 14.8)
+/// The stream of the k-omega SST model of the tests, in the lattice units of the walls' level.
+const SST_STREAM: lbm_wall::sst::Ambient = lbm_wall::sst::Ambient { k: 1.0e-7, omega: 2.0e-3, cd_min: 1.0e-12 };
+
+/// `[k, omega]` of the tests' start at the wall distance `d` (cells of the walls' level): a log
+/// layer with the friction velocity 0.02, up to eight cells from the wall (its eddy viscosity
+/// grows with the distance, and with the viscosity must stay below 3/16, R4).
+fn sst_start(nu: f64, d: f64) -> [f64; 2] {
+    lbm_wall::sst::wall_values(nu, 4.0e-4, d.min(8.0))
+}
+
+/// The stepper of [`sa_sim`] with the k-omega SST model in the place of the Spalart-Allmaras
+/// model: `k` and `omega` start from [`sst_start`] with a wave on them.
+fn sst_sim(n: usize, axes: [AxisKind; 3]) -> CompWallSim {
+    let c = 0.5 * n as f64 + 0.137;
+    let centre = [c, c - 0.21, c + 0.09];
+    let mesh = shapes::icosphere(vec3(centre[0], centre[1], centre[2]), 4.3, 4);
+    let par = ref_params(0.0);
+    let faces = axes.map(|k| if k == AxisKind::Periodic { [Face::Periodic; 2] } else { [Face::Outflow; 2] });
+    let mut sim = WallSim::new(geometry(&mesh, [n; 3], 2, axes), par.base, faces, wall_model());
+    sim.set_wall_model_variant(WallModelVariant::SURFEL);
+    let dist = move |x: [f64; 3]| sphere_distance(x, centre);
+    sim.set_sst(Some(MenterSst { distance: Box::new(dist), ambient: SST_STREAM, shield: None }));
+    let (tau, nf, nu) = (std::f64::consts::TAU, n as f64, par.base.nu);
+    sim.set_sst_values(move |x| {
+        let wave = (tau * x[0] / nf).sin() * (tau * x[1] / nf).cos();
+        let [k, w] = sst_start(nu, dist(x));
+        [k * (1.0 + 0.3 * wave), w * (1.0 - 0.2 * wave)]
+    });
+    CompWallSim::new(sim, par)
+}
+
+/// [`started`] for the sphere with the k-omega SST model ([`sst_sim`]).
+fn started_sst(accel: [f64; 3]) -> CompWallSim {
+    warmed(sst_sim(16, [AxisKind::Periodic; 3]), accel)
+}
+
+/// `prm` with the k-omega SST model of a one-level run.
+fn with_sst_model(mut prm: CompParams) -> CompParams {
+    prm.sa = comp::SA_SST;
+    prm.sa_scale = 1.0;
+    (prm.sst_k, prm.sst_omega, prm.sst_cd) = (SST_STREAM.k, SST_STREAM.omega, SST_STREAM.cd_min);
+    prm
+}
+// ==================== k-omega SST: end
+
 /// `comp` (periodic 16^3) with a smooth non-uniform start and four steps behind it.
 fn warmed(mut comp: CompWallSim, accel: [f64; 3]) -> CompWallSim {
     comp.set_force(lbm_kernels::force::Force::uniform(accel));
@@ -261,7 +309,7 @@ fn ffi_comp_table(t: &KernelTable, ct: &CompKernelTable) -> LbmWallCompTable {
         sf_slot: ct.sf_slot.as_ptr(),
         eg_start: ct.eg_start.as_ptr(),
         eg_item: ct.eg_item.as_ptr(),
-        sa: i64::from(ct.sa),
+        sa: ct.model_kind(),
         sa_class: ct.sa_class.as_ptr(),
         sa_ring: ct.sa_ring.as_ptr(),
         sa_dist: ct.sa_dist.as_ptr(),
@@ -367,6 +415,9 @@ fn kernel_params(par: &RefParams, accel: [f64; 3]) -> CompParams {
         sa_scale: 1.0,
         sa_far: 0.0,
         sigma_dist: 0.0,
+        sst_k: 0.0,
+        sst_omega: 0.0,
+        sst_cd: 0.0,
         sa: 0,
         reserved: 0,
     }
@@ -637,9 +688,14 @@ struct NodeVals {
     m: Vec<f64>,
     a: Vec<f64>,
     e: Vec<i64>,
-    /// `nu~` of the Spalart-Allmaras model (empty without the model).
+    /// `nu~` of the Spalart-Allmaras model, `k` of the k-omega SST model (empty without a model).
     nt: Vec<f64>,
+    /// `omega` and `S F2` of the k-omega SST model (empty without the model).
+    sst: [Vec<f64>; 2],
 }
+
+/// The wall buffers of `omega` and `S F2`.
+const SST_BUFS: [i32; 2] = [LBM_WALL_COMP_BUF_OMEGA, LBM_WALL_COMP_BUF_SF];
 
 struct Run<E: Dev> {
     ex: E,
@@ -682,6 +738,7 @@ impl<E: Dev> Run<E> {
             a: w.get(ex, f, ms, LBM_WALL_COMP_BUF_A).unwrap(),
             e: w.get_i64(ex, f, ms, LBM_WALL_COMP_BUF_E).unwrap(),
             nt: if ms.sa() { w.get(ex, f, ms, LBM_WALL_COMP_BUF_NT).unwrap() } else { Vec::new() },
+            sst: if ms.sst() { SST_BUFS.map(|b| w.get(ex, f, ms, b).unwrap()) } else { [Vec::new(), Vec::new()] },
         }
     }
 
@@ -689,6 +746,15 @@ impl<E: Dev> Run<E> {
     fn set_node_nt(&mut self, nt: &[f64]) {
         if !nt.is_empty() {
             self.walls.set(&mut self.ex, &mut self.f, &self.ms, LBM_WALL_COMP_BUF_NT, nt).unwrap();
+        }
+    }
+
+    /// `omega` and `S F2` of the table nodes (table order); nothing without the SST model.
+    fn set_node_sst(&mut self, two: &[Vec<f64>; 2]) {
+        for (buf, v) in SST_BUFS.into_iter().zip(two) {
+            if !v.is_empty() {
+                self.walls.set(&mut self.ex, &mut self.f, &self.ms, buf, v).unwrap();
+            }
         }
     }
 }
@@ -712,6 +778,8 @@ fn same_nodes(a: &NodeVals, b: &NodeVals, what: &str) {
     same_f64(&a.m, &b.m, &format!("{what}: table node M"));
     same_f64(&a.a, &b.a, &format!("{what}: table node A"));
     same_f64(&a.nt, &b.nt, &format!("{what}: table node nu~"));
+    same_f64(&a.sst[0], &b.sst[0], &format!("{what}: table node omega"));
+    same_f64(&a.sst[1], &b.sst[1], &format!("{what}: table node S F2"));
     if let Some(i) = first_diff(&a.e, &b.e) {
         panic!("{what}: table node {i} E: {} vs {}", a.e[i], b.e[i]);
     }
@@ -727,6 +795,8 @@ fn same_all(a: &CompStepFields, b: &CompStepFields, what: &str) {
     same_f64(&a.comp.m, &b.comp.m, &format!("{what}: M"));
     same_f64(&a.comp.a, &b.comp.a, &format!("{what}: A"));
     same_f64(&a.comp.nt, &b.comp.nt, &format!("{what}: nu~"));
+    same_f64(&a.comp.sst, &b.comp.sst, &format!("{what}: omega and S F2"));
+    same_f64(&a.comp.mt, &b.comp.mt, &format!("{what}: the copies of omega and of the eddy viscosity"));
     for (name, x, y) in [("E", &a.comp.e, &b.comp.e), ("flux", &a.flux, &b.flux)] {
         if let Some(i) = first_diff(x, y) {
             panic!("{what}: {name} entry {i}: {} vs {}", x[i], y[i]);
@@ -782,6 +852,14 @@ fn same_real_aa(s: &Snapshot, a: &CompStepFields, pa: &[u8], b: &CompStepFields,
                 assert!(a.comp.r[i] == b.comp.r[i], "{what}: level {l} slot {slot} cell {c} r");
                 if !a.comp.nt.is_empty() {
                     assert!(a.comp.nt[i].to_bits() == b.comp.nt[i].to_bits(), "{what}: level {l} slot {slot} cell {c} nu~");
+                }
+                if !a.comp.sst.is_empty() {
+                    // the k-omega SST model: omega, S F2 and the copies of the step
+                    for k in 0..2 {
+                        let j = (slot * 2 + k) * CELLS + c;
+                        assert!(a.comp.sst[j].to_bits() == b.comp.sst[j].to_bits(), "{what}: level {l} slot {slot} cell {c} sst[{k}]");
+                        assert!(a.comp.mt[j].to_bits() == b.comp.mt[j].to_bits(), "{what}: level {l} slot {slot} cell {c} mt[{k}]");
+                    }
                 }
                 for k in 0..3 {
                     let j = (slot * 3 + k) * CELLS + c;
@@ -898,6 +976,14 @@ fn reference(s: &Snapshot, host: &CompStepFields, sim: &CompWallSim, prm: &CompP
         }
         lv.set_sa(Some((nt, dist))).unwrap();
     }
+    if prm.sa == comp::SA_SST {
+        // the k-omega SST model: omega and S F2 of the pool's rows too
+        let mut two = vec![0.0f64; 2 * np * CELLS];
+        for (p, &slot) in slots.iter().enumerate() {
+            two[2 * p * CELLS..(2 * p + 2) * CELLS].copy_from_slice(&host.comp.sst[2 * slot * CELLS..(2 * slot + 2) * CELLS]);
+        }
+        lv.set_sst(Some(two)).unwrap();
+    }
     let map = real_slot_map(s);
     let at = |c: [i64; 3]| pool_cell(&map, 0, c).map(|x| of_slot[&(x / CELLS)] * CELLS + x % CELLS);
     let (mut t, mut ct) = sim.kernel_table(|c| at(c).map_or(-1, |x| x as i64)).expect("kernel table");
@@ -913,6 +999,11 @@ fn reference(s: &Snapshot, host: &CompStepFields, sim: &CompWallSim, prm: &CompP
     wall.set(&mut lv, &wp, LBM_WALL_COMP_BUF_A, &nodes.2).unwrap();
     if prm.sa != 0 {
         wall.set(&mut lv, &wp, LBM_WALL_COMP_BUF_NT, &node_nt_of_sim(&t, sim)).unwrap();
+    }
+    for (buf, v) in SST_BUFS.into_iter().zip(node_sst_of_sim(&t, sim)) {
+        if !v.is_empty() {
+            wall.set(&mut lv, &wp, buf, &v).unwrap();
+        }
     }
     Reference { lv, wall, prm: wp, slots }
 }
@@ -932,6 +1023,11 @@ fn same_as_reference(r: &mut Reference, host: &CompStepFields, parity: u8, nodes
         if let Some(nt) = r.lv.nu_tilde() {
             same_f64(&nt[p * CELLS..(p + 1) * CELLS], &host.comp.nt[slot * CELLS..(slot + 1) * CELLS], &format!("{what}: patch {p} nu~"));
         }
+        if let (Some(two), Some(copies)) = (r.lv.sst_fields(), r.lv.sst_copies()) {
+            let (of_level, of_pool) = (2 * p * CELLS..(2 * p + 2) * CELLS, 2 * slot * CELLS..(2 * slot + 2) * CELLS);
+            same_f64(&two[of_level.clone()], &host.comp.sst[of_pool.clone()], &format!("{what}: patch {p} omega and S F2"));
+            same_f64(&copies[of_level], &host.comp.mt[of_pool], &format!("{what}: patch {p} copies of omega and nu_t"));
+        }
     }
     let wl = NodeVals {
         f: r.wall.get(&mut r.lv, &r.prm, LBM_WALL_COMP_BUF_F).unwrap(),
@@ -939,6 +1035,11 @@ fn same_as_reference(r: &mut Reference, host: &CompStepFields, parity: u8, nodes
         a: r.wall.get(&mut r.lv, &r.prm, LBM_WALL_COMP_BUF_A).unwrap(),
         e: r.wall.get_i64(&mut r.lv, &r.prm, LBM_WALL_COMP_BUF_E).unwrap(),
         nt: if r.prm.comp.sa != 0 { r.wall.get(&mut r.lv, &r.prm, LBM_WALL_COMP_BUF_NT).unwrap() } else { Vec::new() },
+        sst: if r.prm.comp.sa == comp::SA_SST {
+            SST_BUFS.map(|b| r.wall.get(&mut r.lv, &r.prm, b).unwrap())
+        } else {
+            [Vec::new(), Vec::new()]
+        },
     };
     same_nodes(&wl, nodes, what);
 }
@@ -951,8 +1052,10 @@ fn w4a_run<E: Dev>(ex: E, sim: &CompWallSim, prm: &CompParams, aa: bool) -> Run<
     let pre = prepare(ex, &topo, &[*prm], 0, aa, sim, 0, [0; 3], |_, t, host| fill_from_sim(sim, t, host, st));
     let nodes = node_state_of_sim(&pre.table, sim, st);
     let nt = node_nt_of_sim(&pre.table, sim);
+    let two = node_sst_of_sim(&pre.table, sim);
     let mut run = attach(pre, nodes);
     run.set_node_nt(&nt);
+    run.set_node_sst(&two);
     run
 }
 
@@ -983,15 +1086,45 @@ fn fill_from_sim(sim: &CompWallSim, t: &KernelTable, host: &mut CompStepFields, 
             }
         }
     }
+    // the k-omega SST model: k, omega, S F2 and the wall distance of the first node of every cell
+    if sim.wall_sim().sst().is_some() {
+        host.comp.enable_sst();
+        let ws = sim.wall_sim();
+        let (k, w, sf, d) = (ws.turbulent_energy(), ws.specific_dissipation(), ws.sst_limit(), ws.sa_distances());
+        for (b, &x) in t.storage.iter().enumerate() {
+            if x >= 0 {
+                let (slot, c) = (x as usize / CELLS, x as usize % CELLS);
+                host.comp.nt[x as usize] = k[b];
+                host.comp.dist[x as usize] = d[b] as f32;
+                host.comp.sst[(2 * slot + comp::SST_OMEGA) * CELLS + c] = w[b];
+                host.comp.sst[(2 * slot + comp::SST_SF) * CELLS + c] = sf[b];
+            }
+        }
+    }
 }
 
-/// `nu~` of every table node at the state of `sim` (table order); empty without the model.
+/// `nu~` of every table node at the state of `sim` (table order), with the k-omega SST model
+/// `k`; empty without a model.
 fn node_nt_of_sim(t: &KernelTable, sim: &CompWallSim) -> Vec<f64> {
-    if sim.wall_sim().spalart_allmaras().is_none() {
+    let ws = sim.wall_sim();
+    let nt = if ws.sst().is_some() {
+        ws.turbulent_energy()
+    } else if ws.spalart_allmaras().is_some() {
+        ws.nu_tilde()
+    } else {
         return Vec::new();
-    }
-    let nt = sim.wall_sim().nu_tilde();
+    };
     t.node.iter().map(|&b| nt[b as usize]).collect()
+}
+
+/// `omega` and `S F2` of every table node at the state of `sim` (table order); empty without
+/// the k-omega SST model.
+fn node_sst_of_sim(t: &KernelTable, sim: &CompWallSim) -> [Vec<f64>; 2] {
+    let ws = sim.wall_sim();
+    if ws.sst().is_none() {
+        return [Vec::new(), Vec::new()];
+    }
+    [ws.specific_dissipation(), ws.sst_limit()].map(|v| t.node.iter().map(|&b| v[b as usize]).collect())
 }
 
 /// Every table node at the state of `sim`: F (raw slots of format `st` in f64 containers, as
@@ -1087,6 +1220,33 @@ fn one_level_with_the_model_is_the_level_kernels_with_walls() {
         for aa in [false, true] {
             let layout = if aa { "AA" } else { "two buffers" };
             let name = format!("sphere s = 2, Spalart-Allmaras, {}, {layout}", arith_name(int));
+            for threads in [1usize, 5] {
+                let split = if threads == 1 { Split::serial() } else { Split { threads, grain: 1 } };
+                let what = format!("{name}, CPU {threads} threads");
+                w4a_case(CpuTree::new(1, 1, split).unwrap(), &sim, &prm, aa, STEPS, &what);
+            }
+            if gpu {
+                w4a_case(GpuTree::new(0, 1, 1).unwrap(), &sim, &prm, aa, STEPS, &format!("{name}, GPU"));
+            }
+        }
+    }
+}
+
+/// W4a with the k-omega SST model (`docs/spec/turbulence.md` 14.8): one level with the sphere is
+/// the single-level kernels and their wall stages bit for bit, `k`, `omega`, `S F2` and the
+/// copies of the step among the values, on the integer path and in fp64, two buffers and AA,
+/// CPU with 1 and 5 threads and GPU.
+#[test]
+fn one_level_with_the_sst_model_is_the_level_kernels_with_walls() {
+    const STEPS: usize = 4;
+    let accel = [1e-5, 0.0, 0.0];
+    let gpu = gpu_ok();
+    let sim = started_sst(accel);
+    for int in [true, false] {
+        let prm = arith(with_sst_model(kernel_params(sim.params(), accel)), int);
+        for aa in [false, true] {
+            let layout = if aa { "AA" } else { "two buffers" };
+            let name = format!("sphere s = 2, k-omega SST, {}, {layout}", arith_name(int));
             for threads in [1usize, 5] {
                 let split = if threads == 1 { Split::serial() } else { Split { threads, grain: 1 } };
                 let what = format!("{name}, CPU {threads} threads");
@@ -1239,15 +1399,24 @@ fn two_levels_agree_and_conserve() {
 /// The two-level pool of W4b with the sphere of [`sa_sim`] on level 1 and the Spalart-Allmaras
 /// model on both levels (`sa_scale` 1 and 2): every cell from the pulse, `nu~` a smooth field
 /// in the stored units, the wall distance that to the sphere in cells of the level (the table's
-/// in the cells of the box), every table node at its cell's values.
-fn w4b_run_sa<E: Dev>(ex: E, aa: bool, int: bool) -> Run<E> {
-    let sim = sa_sim(W4B_BOX, [AxisKind::Open; 3]);
+/// in the cells of the box), every table node at its cell's values. With `sst` the k-omega SST
+/// model in its place ([`sst_sim`]): `k` and `omega` a log layer about the sphere with the same
+/// wave, `omega` in the stored units (those of level 0), `S F2` zero.
+fn w4b_run_sa<E: Dev>(ex: E, aa: bool, int: bool, sst: bool) -> Run<E> {
+    let sim = if sst { sst_sim(W4B_BOX, [AxisKind::Open; 3]) } else { sa_sim(W4B_BOX, [AxisKind::Open; 3]) };
     let mut params = w4b_params(&sim, 1, int);
     let far = 3.0 * params[0].nu;
+    let nu1 = params[1].nu;
     for (l, p) in params.iter_mut().enumerate() {
-        p.sa = comp::SA_RANS;
+        p.sa = if sst { comp::SA_SST } else { comp::SA_RANS };
         p.sa_scale = (1u64 << l) as f64;
         p.sa_far = far;
+        if sst {
+            // the stream of the walls' level (1) at the scale of the level: a rate of level 0 is
+            // twice that of level 1
+            let s = 0.5 * (1u64 << l) as f64;
+            (p.sst_k, p.sst_omega, p.sst_cd) = (SST_STREAM.k, SST_STREAM.omega / s, SST_STREAM.cd_min / (s * s));
+        }
     }
     let init = pulse([24.0; 3]);
     // the sphere in level-1 cells of the mesh
@@ -1257,6 +1426,9 @@ fn w4b_run_sa<E: Dev>(ex: E, aa: bool, int: bool) -> Run<E> {
     let pre = prepare(ex, &w4b_topo(), &params, 1, aa, &sim, 1, W4B_LO, |s, t, host| {
         fill(s, &params, &init, host);
         host.comp.enable_sa();
+        if sst {
+            host.comp.enable_sst();
+        }
         for (l, slot, key) in patches_of(s) {
             let h = (1u64 << l) as f64;
             for c in 0..CELLS {
@@ -1265,7 +1437,14 @@ fn w4b_run_sa<E: Dev>(ex: E, aa: bool, int: bool) -> Run<E> {
                 let wave = (tau * x[0] / 24.0).sin() * (tau * x[1] / 24.0).cos();
                 let i = slot * CELLS + c;
                 host.comp.dist[i] = (0.5 * h * d1) as f32;
-                host.comp.nt[i] = far * (0.2 + 0.15 * d1.min(8.0)) * (1.0 + 0.3 * wave);
+                if sst {
+                    let [k, w] = sst_start(nu1, d1);
+                    host.comp.nt[i] = k * (1.0 + 0.3 * wave);
+                    host.comp.sst[(2 * slot + comp::SST_OMEGA) * CELLS + c] = 2.0 * w * (1.0 - 0.2 * wave);
+                    host.comp.sst[(2 * slot + comp::SST_SF) * CELLS + c] = 0.0;
+                } else {
+                    host.comp.nt[i] = far * (0.2 + 0.15 * d1.min(8.0)) * (1.0 + 0.3 * wave);
+                }
             }
         }
         let d = sim.wall_sim().sa_distances();
@@ -1277,26 +1456,33 @@ fn w4b_run_sa<E: Dev>(ex: E, aa: bool, int: bool) -> Run<E> {
     });
     let host = E::host(&pre.f);
     let (mut nf, mut na, mut nn) = (Vec::new(), Vec::new(), Vec::new());
+    let mut two = [Vec::new(), Vec::new()];
     for &x in &pre.node_cell {
         let (slot, c) = (x / CELLS, x % CELLS);
         nf.extend((0..Q).map(|q| f64::from_bits(host.f[0][(slot * Q + q) * CELLS + c])));
         na.push(host.comp.a[x]);
         nn.push(host.comp.nt[x]);
+        if sst {
+            for (j, v) in two.iter_mut().enumerate() {
+                v.push(host.comp.sst[(2 * slot + j) * CELLS + c]);
+            }
+        }
     }
     let ne = vec![ENERGY_NONE; pre.node_cell.len()];
     let mut run = attach(pre, (nf, ne, na));
     run.set_node_nt(&nn);
+    run.set_node_sst(&two);
     run
 }
 
-fn w4b_steps_sa<E: Dev>(ex: E, aa: bool, int: bool, steps: usize) -> (Run<E>, Vec<Record>) {
-    let mut run = w4b_run_sa(ex, aa, int);
+fn w4b_steps_sa<E: Dev>(ex: E, aa: bool, int: bool, sst: bool, steps: usize) -> (Run<E>, Vec<Record>) {
+    let mut run = w4b_run_sa(ex, aa, int, sst);
     let mut out = Vec::new();
     for _ in 0..steps {
         run.step();
         out.push(record(&mut run));
     }
-    assert_eq!(run.ms.range_record(&mut run.ex, &mut run.f).unwrap(), 0, "Spalart-Allmaras: range record");
+    assert_eq!(run.ms.range_record(&mut run.ex, &mut run.f).unwrap(), 0, "the model on two levels: range record");
     (run, out)
 }
 
@@ -1304,15 +1490,23 @@ fn w4b_steps_sa<E: Dev>(ex: E, aa: bool, int: bool, steps: usize) -> (Run<E>, Ve
 /// walls on level 1 (`sa_scale` 2) in a box that is a part of the level, whose table counts the
 /// level's cells outside the box as full cells: CPU with 1 and 5 threads and the GPU give the
 /// same bits in every slot and table node, `nu~` among them, and AA those of two buffers in
-/// the real cells and table nodes.
+/// the real cells and table nodes. The same with the k-omega SST model (14.8), whose `omega`,
+/// `S F2` and copies of the step are among the values.
 #[test]
 fn two_levels_with_the_model_agree() {
+    for sst in [false, true] {
+        two_levels_with_a_model(sst);
+    }
+}
+
+fn two_levels_with_a_model(sst: bool) {
     const STEPS: usize = 4;
     let gpu = gpu_ok();
+    let model = if sst { "k-omega SST" } else { "Spalart-Allmaras" };
     for int in [true, false] {
-        let name = format!("sphere s = 2, Spalart-Allmaras, {}", arith_name(int));
-        let (run, serial) = w4b_steps_sa(CpuTree::new(1, 1, Split::serial()).unwrap(), false, int, STEPS);
-        let (_, r) = w4b_steps_sa(CpuTree::new(1, 1, Split { threads: 5, grain: 1 }).unwrap(), false, int, STEPS);
+        let name = format!("sphere s = 2, {model}, {}", arith_name(int));
+        let (run, serial) = w4b_steps_sa(CpuTree::new(1, 1, Split::serial()).unwrap(), false, int, sst, STEPS);
+        let (_, r) = w4b_steps_sa(CpuTree::new(1, 1, Split { threads: 5, grain: 1 }).unwrap(), false, int, sst, STEPS);
         for (k, (x, y)) in serial.iter().zip(&r).enumerate() {
             let what = format!("{name}: CPU 5 threads, step {}", k + 1);
             assert_eq!(x.parity, y.parity);
@@ -1320,16 +1514,16 @@ fn two_levels_with_the_model_agree() {
             same_nodes(&x.nodes, &y.nodes, &what);
         }
         if gpu {
-            let (_, r) = w4b_steps_sa(GpuTree::new(0, 1, 1).unwrap(), false, int, STEPS);
+            let (_, r) = w4b_steps_sa(GpuTree::new(0, 1, 1).unwrap(), false, int, sst, STEPS);
             for (k, (x, y)) in serial.iter().zip(&r).enumerate() {
                 let what = format!("{name}: GPU, step {}", k + 1);
                 same_all(&x.host, &y.host, &what);
                 same_nodes(&x.nodes, &y.nodes, &what);
             }
         }
-        let mut aa_runs = vec![("CPU", w4b_steps_sa(CpuTree::new(1, 1, Split::serial()).unwrap(), true, int, STEPS).1)];
+        let mut aa_runs = vec![("CPU", w4b_steps_sa(CpuTree::new(1, 1, Split::serial()).unwrap(), true, int, sst, STEPS).1)];
         if gpu {
-            aa_runs.push(("GPU", w4b_steps_sa(GpuTree::new(0, 1, 1).unwrap(), true, int, STEPS).1));
+            aa_runs.push(("GPU", w4b_steps_sa(GpuTree::new(0, 1, 1).unwrap(), true, int, sst, STEPS).1));
         }
         for (dev, r) in &aa_runs {
             for (k, (x, y)) in serial.iter().zip(r).enumerate() {

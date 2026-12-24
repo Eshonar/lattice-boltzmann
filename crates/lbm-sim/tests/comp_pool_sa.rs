@@ -15,10 +15,17 @@
 //! (turbulence.md 3.2): the shielding reads the wall distance of the cell's own patch only, so
 //! the bits must not depend on the device a patch is on or on its moves (S1, S3, S8).
 //!
+//! `LBM_SA_MODEL=sst` runs every test with the k-omega SST model (turbulence.md 14): what the
+//! tests call `nu~` is then its `k`, and `omega` and `S F2` of the cells and of the table nodes
+//! are compared beside it. `LBM_SA_MODEL=sst-ddes` runs them with that model as a DDES (14.7):
+//! as with `sa-ddes` the shielding reads the cell's own patch only.
+//!
 //! `LBM_SA_COLUMNS=1` runs every test with the wall columns (`turbulence.wall_columns`,
 //! `docs/spec/wall_column.md`): one solver for all devices, so the bits must not depend on the
 //! devices either. Without it the tests that end in `with_wall_columns` run S1, S3, S4 and S8
-//! with them.
+//! with them; with it those are the tests above them, in the same folders, and return at once.
+//! The body of the cases with the columns is a plate ([`PLATE`]): no column stands on the small
+//! sphere, whose wall turns within their reach (`docs/spec/wall_column.md` 3.8).
 
 mod common;
 
@@ -48,16 +55,43 @@ const CENTRE: [f64; 3] = [1.4, 0.35, 0.5];
 /// Periods of the periodic axes y and z, m.
 const PERIOD: f64 = 1.0;
 
-/// The model's name in the case files: `sa`, or `LBM_SA_MODEL` (`sa` or `sa-ddes`).
+/// The body of the cases with the wall columns: a plate through the periodic z axis, this long
+/// and this thick (m), turned by [`PLATE_TURN`] degrees about z, its middle at [`PLATE_AT`]. No
+/// column stands where the wall turns by a third of a radian within nine cells
+/// (`docs/spec/wall_column.md` 3.8: the sphere of 3 or 6 cells), nor nearer to a sharp end than
+/// eight cells (3.7): on the two long faces of the plate, 24 cells of level 1 and 48 of level
+/// 2, the columns stand on the 8 and 32 cells in the middle.
+const PLATE: [f64; 2] = [0.75, 0.125];
+const PLATE_TURN: f64 = 6.0;
+const PLATE_AT: [f64; 2] = [1.4, 0.5];
+/// Period along z of the cases with the plate, m.
+const PLATE_SPAN: f64 = 0.25;
+
+/// The model's name in the case files: `sa`, or `LBM_SA_MODEL` (`sa`, `sa-ddes`, `sst` or
+/// `sst-ddes`).
 fn model() -> String {
     let m = std::env::var("LBM_SA_MODEL").unwrap_or_else(|_| "sa".into());
-    assert!(m == "sa" || m == "sa-ddes", "LBM_SA_MODEL=sa|sa-ddes, not {m}");
+    assert!(["sa", "sa-ddes", "sst", "sst-ddes"].contains(&m.as_str()), "LBM_SA_MODEL=sa|sa-ddes|sst|sst-ddes, not {m}");
     m
+}
+
+/// Whether the model of the tests is the k-omega SST model, with or without the shielding.
+fn sst() -> bool {
+    model().starts_with("sst")
 }
 
 /// Whether the cases have the wall columns: `LBM_SA_COLUMNS=1`.
 fn columns() -> bool {
     std::env::var("LBM_SA_COLUMNS").is_ok_and(|v| v == "1")
+}
+
+/// Whether a test that ends in `with_wall_columns` has a run of its own: with
+/// `LBM_SA_COLUMNS=1` the test above it is the same run in the same folder.
+fn columns_apart() -> bool {
+    if columns() {
+        println!("  (LBM_SA_COLUMNS=1: the test above this one is the same run)");
+    }
+    !columns()
 }
 
 fn gpu_present() -> bool {
@@ -71,8 +105,28 @@ fn gpu_present() -> bool {
 /// A box of 3 x 1 x 1 m with cells of 1/16 m at level 0, free stream 60 m/s along x, far fields
 /// at both x faces, y and z periodic; a sphere of radius [`RADIUS`] at [`CENTRE`] with the wall
 /// model; refinement down to `max_level` (a regrid every 4 steps); the integer path. With `sa`
-/// the Spalart-Allmaras model. `extra` goes before `[compressible]`.
+/// the Spalart-Allmaras model. `extra` goes before `[compressible]`. With the wall columns the
+/// body is the plate ([`case_text_on`]).
 fn case_text(out: &Path, max_level: u8, sa: bool, wall_columns: bool, extra: &str) -> String {
+    case_text_on(out, max_level, sa, wall_columns, wall_columns, extra)
+}
+
+/// [`case_text`] with the sphere, or with the plate ([`PLATE`]) in a box of [`PLATE_SPAN`] along
+/// z (`plate`).
+fn case_text_on(out: &Path, max_level: u8, sa: bool, wall_columns: bool, plate: bool, extra: &str) -> String {
+    let body = if plate {
+        format!(
+            "file = \"plate.stl\"\nscale = 1.0\nrotate = [0.0, 0.0, {PLATE_TURN:e}]\ntranslate = [{:e}, {:e}, {:e}]",
+            PLATE_AT[0],
+            PLATE_AT[1],
+            0.5 * PLATE_SPAN
+        )
+    } else {
+        format!(
+            "file = \"sphere.stl\"\nscale = {RADIUS:e}\nrotate = [10.0, 20.0, 30.0]\ntranslate = [{:e}, {:e}, {:e}]",
+            CENTRE[0], CENTRE[1], CENTRE[2]
+        )
+    };
     format!(
         r#"
 [case]
@@ -86,7 +140,7 @@ sound_speed = 340.0
 viscosity = 0.02
 [domain]
 min = [0.0, 0.0, 0.0]
-max = [3.0, 1.0, 1.0]
+max = [3.0, 1.0, {span:e}]
 dx0 = 0.0625
 periodic = [false, true, true]
 [frame]
@@ -109,22 +163,17 @@ max_steps = 1000
 theta = 0.55
 arithmetic = "int64"
 [[geometry]]
-file = "sphere.stl"
-scale = {RADIUS:e}
-rotate = [10.0, 20.0, 30.0]
-translate = [{x:e}, {y:e}, {z:e}]
+{body}
 surface = "wall_model"
 "#,
         out = out.display().to_string().replace('\\', "/"),
+        span = if plate { PLATE_SPAN } else { PERIOD },
         turbulence = if sa {
             let columns = if wall_columns { "wall_columns = true\n" } else { "" };
             format!("[turbulence]\nmodel = \"{}\"\n{columns}", model())
         } else {
             String::new()
         },
-        x = CENTRE[0],
-        y = CENTRE[1],
-        z = CENTRE[2],
     )
 }
 
@@ -145,10 +194,19 @@ fn case(dir: &Path, max_level: u8, sa: bool, extra: &str, int: bool) -> (PathBuf
 
 /// [`case`] with or without the wall columns.
 fn case_with(dir: &Path, max_level: u8, sa: bool, wall_columns: bool, extra: &str, int: bool) -> (PathBuf, Config) {
+    case_on(dir, max_level, sa, wall_columns, wall_columns, extra, int)
+}
+
+/// [`case_with`] with the sphere or with the plate ([`case_text_on`]); the surface files of both.
+fn case_on(dir: &Path, max_level: u8, sa: bool, wall_columns: bool, plate: bool, extra: &str, int: bool) -> (PathBuf, Config) {
     let mesh = shapes::icosphere(vec3(0.0, 0.0, 0.0), 1.0, 4);
     write_stl_binary(&dir.join("sphere.stl"), &mesh).expect("sphere is written");
+    // (the plate goes on beyond both periodic z faces)
+    let half = [0.5 * PLATE[0], 0.5 * PLATE[1], 4.0 * PLATE_SPAN];
+    let mesh = shapes::cuboid(vec3(-half[0], -half[1], -half[2]), vec3(half[0], half[1], half[2]));
+    write_stl_binary(&dir.join("plate.stl"), &mesh).expect("plate is written");
     let path = dir.join("case.toml");
-    let text = case_text(&dir.join("out"), max_level, sa, wall_columns, extra);
+    let text = case_text_on(&dir.join("out"), max_level, sa, wall_columns, plate, extra);
     let text = if int { text } else { fp64(&text) };
     std::fs::write(&path, &text).expect("case is written");
     (path, Config::from_toml_str(&text).expect("valid case"))
@@ -261,7 +319,7 @@ fn same(a: &Record, b: &Record, what: &str) {
             .zip(y)
             .filter(|(p, q)| (&p.f, &p.a, &p.e, &p.r) != (&q.f, &q.a, &q.e, &q.r))
             .count();
-        let model = x.iter().zip(y).filter(|(p, q)| p.nt != q.nt).count();
+        let model = x.iter().zip(y).filter(|(p, q)| (&p.nt, &p.sst) != (&q.nt, &q.sst)).count();
         assert_eq!(
             (flow, model),
             (0, 0),
@@ -290,6 +348,10 @@ fn same(a: &Record, b: &Record, what: &str) {
     assert!(
         a.walls.nt.len() == b.walls.nt.len() && differ == 0,
         "{what}: nu~ of {differ} table nodes differs"
+    );
+    assert!(
+        (0..2).all(|k| bits(&a.walls.sst[k]) == bits(&b.walls.sst[k])),
+        "{what}: omega or S F2 of the table nodes differs"
     );
     let (p, q) = (&a.walls.columns, &b.walls.columns);
     assert!(
@@ -341,7 +403,32 @@ fn free_stream(pool: &mut CompPoolRun, what: &str) -> f64 {
             s.key
         );
     }
+    // with the k-omega SST model omega of every cell is one value above zero and S F2 is zero
+    let omega = states[0].sst.first().copied();
+    assert_eq!(omega.is_some(), sst(), "{what}: omega with the k-omega SST model only");
+    for s in &states {
+        assert_eq!(s.sst.len(), if sst() { 2 * PATCH_CELLS } else { 0 }, "{what}: omega and S F2 in every cell");
+        if let Some(w) = omega {
+            assert!(f64::from_bits(w) > 0.0, "{what}: omega of the free stream");
+            assert!(
+                s.sst[..PATCH_CELLS].iter().all(|&b| b == w) && s.sst[PATCH_CELLS..].iter().all(|&b| b == 0),
+                "{what}: level {} patch {}: omega and S F2 are not at the free stream at the start",
+                s.level,
+                s.key
+            );
+        }
+    }
     let walls = pool.wall_state().expect("wall state").expect("bodies");
+    match omega {
+        Some(w) => assert!(
+            walls.sst[0].len() == walls.a.len()
+                && walls.sst[0].iter().all(|x| x.to_bits() == w)
+                && walls.sst[1].len() == walls.a.len()
+                && walls.sst[1].iter().all(|x| x.to_bits() == 0),
+            "{what}: omega and S F2 of the table nodes at the start"
+        ),
+        None => assert!(walls.sst.iter().all(|v| v.is_empty()), "{what}: no omega of the table nodes"),
+    }
     assert_eq!(
         walls.nt.len(),
         walls.a.len(),
@@ -383,7 +470,9 @@ fn s1_the_model_gives_the_same_bits_on_every_device_and_balances() {
 /// S1 with the wall columns.
 #[test]
 fn s1_with_wall_columns() {
-    every_device_the_same_bits(true);
+    if columns_apart() {
+        every_device_the_same_bits(true);
+    }
 }
 
 fn every_device_the_same_bits(wall_columns: bool) {
@@ -457,6 +546,9 @@ fn every_device_the_same_bits(wall_columns: bool) {
         assert!(moved > 0 && nodes > 0, "the model moved nu~");
         assert!(lo >= 0.0, "nu~ stays non-negative: {lo:e}");
         assert!(worst < 1e-10, "mass balance {worst:e}");
+        // (a body on which no column stands would leave the columns untested)
+        let rows = last.walls.columns.rows.len();
+        assert_eq!(rows > 0, wall_columns, "{rows} numbers in the rows of the wall columns");
         if int {
             assert_eq!(last.range, 0, "inside the working range");
         }
@@ -530,11 +622,15 @@ fn boundary_patches(pool: &mut CompPoolRun) -> u64 {
 /// S2: the wall distance of the model is that of the cell centres from the sphere and its
 /// copies beyond the periodic faces, in cells of each patch's level: at the start and after
 /// each of three regrids (a slot may hold another patch after a regrid, and the data move of a
-/// regrid does not carry the distance), on one device and on two.
+/// regrid does not carry the distance), on one device and on two. Every patch a device holds,
+/// its copies and ghosts too, has it to the bit, whether a regrid writes the distance only where
+/// a patch came to another slot (C-D97, amr_pool.md 14.65) or everywhere, and the first writes
+/// fewer.
 #[test]
 fn s2_the_wall_distance_is_that_of_the_cell_centres_after_every_regrid() {
     let dir = fresh_dir("comp_pool_sa_s2");
-    let (_, config) = case(&dir, 2, true, "", true);
+    // (the sphere and no columns: the distance does not know of them)
+    let (_, config) = case_with(&dir, 2, true, false, "", true);
     let two = [PoolDevice::Cpu, PoolDevice::Cpu];
     let shares = [0.55, 0.45];
     let runs: Vec<(&str, MakeRun)> = vec![
@@ -546,9 +642,25 @@ fn s2_the_wall_distance_is_that_of_the_cell_centres_after_every_regrid() {
                     .expect("two devices")
             }),
         ),
+        (
+            "two devices, every distance anew",
+            Box::new(|| {
+                let mut pool = CompPoolRun::new_on(&config, &two, Some(&shares), Some(2), &dir)
+                    .expect("two devices");
+                pool.set_keep_distances(false);
+                pool
+            }),
+        ),
     ];
+    let mut written: Vec<Vec<u64>> = Vec::new();
     for (name, make) in &runs {
         let mut pool = make();
+        let mut wrote = Vec::new();
+        assert_eq!(
+            pool.wall_distance_faults().expect("the held distances"),
+            0,
+            "{name}, start: every held patch has the distance of its cell centres"
+        );
         let (cells, copies, worst) = check_distances(&mut pool, &format!("{name}, start"));
         println!(
             "{name}, start: {cells} cells, {copies} nearest to a copy beyond a periodic face, largest difference {worst:e} m"
@@ -562,6 +674,12 @@ fn s2_the_wall_distance_is_that_of_the_cell_centres_after_every_regrid() {
             let line = pool.regrid(&config, None).expect("regrid");
             println!("    {line}");
             let what = format!("{name}, step {}", pool.step_count());
+            wrote.push(pool.distance_patches());
+            assert_eq!(
+                pool.wall_distance_faults().expect("the held distances"),
+                0,
+                "{what}: every held patch has the distance of its cell centres"
+            );
             let (cells, copies, worst) = check_distances(&mut pool, &what);
             println!(
                 "{name}, step {}: {cells} cells, {copies} nearest to a copy, largest difference {worst:e} m",
@@ -576,7 +694,15 @@ fn s2_the_wall_distance_is_that_of_the_cell_centres_after_every_regrid() {
                 .any(|(stage, _)| *stage == "wall distance"),
             "{name}: the regrid has its wall distance stage"
         );
+        println!("{name}: patches whose distance the regrids wrote {wrote:?}");
+        written.push(wrote);
     }
+    // (the two runs on two devices have the same patches in the same slots)
+    let (kept, anew) = (&written[1], &written[2]);
+    assert!(
+        kept.iter().zip(anew).all(|(a, b)| a <= b) && kept.iter().sum::<u64>() < anew.iter().sum::<u64>(),
+        "the regrids that keep the distances write fewer: {kept:?} against {anew:?}"
+    );
 }
 
 /// The device sets of S3 and S4 besides one device.
@@ -608,7 +734,9 @@ fn s3_several_devices_give_the_bits_of_one_with_the_model() {
 /// S3 with the wall columns.
 #[test]
 fn s3_with_wall_columns() {
-    several_devices_the_bits_of_one(true);
+    if columns_apart() {
+        several_devices_the_bits_of_one(true);
+    }
 }
 
 fn several_devices_the_bits_of_one(wall_columns: bool) {
@@ -639,6 +767,13 @@ fn several_devices_the_bits_of_one(wall_columns: bool) {
                 "  {name} (shares {shares:?}): 8 steps, {} regrids, the bits of one device",
                 run.regrids()
             );
+            if wall_columns {
+                // (what every device solves of the columns at the end: amr_pool.md 14.65)
+                println!("    {}", run.bodies_summary().expect("bodies"));
+                // (and what of the hooks the columns took: the end of the line)
+                let times = run.step_times().unwrap_or_default();
+                println!("    {}", times.split("; by level").nth(1).unwrap_or(&times));
+            }
         }
     }
 }
@@ -655,7 +790,9 @@ fn s8_load_movement_carries_the_model() {
 /// S8 with the wall columns.
 #[test]
 fn s8_with_wall_columns() {
-    load_movement(true);
+    if columns_apart() {
+        load_movement(true);
+    }
 }
 
 fn load_movement(wall_columns: bool) {
@@ -711,7 +848,9 @@ fn s4_a_checkpoint_continues_with_the_model() {
 /// S4 with the wall columns.
 #[test]
 fn s4_with_wall_columns() {
-    checkpoint_continues(true);
+    if columns_apart() {
+        checkpoint_continues(true);
+    }
 }
 
 fn checkpoint_continues(wall_columns: bool) {
@@ -787,33 +926,46 @@ fn checkpoint_continues(wall_columns: bool) {
 
 /// Checkpoints between runs with and without the wall columns (docs/spec/wall_column.md 5). A
 /// file with them continues without. A file without them continues with columns that start anew
-/// if its grid has the patches they read; the grid of the run without columns lacks some, and
-/// the file is refused with the reason.
+/// if its grid has the patches they read: after the first regrid the patches around the plate
+/// reach beyond the tops of the columns. Before it the grid of the run without columns is the
+/// band of its walls and lacks some, and the file is refused with the reason.
 #[test]
 fn s4_checkpoints_between_runs_with_and_without_wall_columns() {
     let dir = fresh_dir("comp_pool_sa_s4_between");
-    let config = |on: bool| case_with(&dir, 2, true, on, "", true).1;
-    let write = |on: bool| {
+    // (the plate in both, for the same walls in the two files)
+    let config = |on: bool| case_on(&dir, 2, true, on, true, "", true).1;
+    let write = |on: bool, steps: u64| {
         let c = config(on);
         let mut run = built(&c, &dir, Owner::Cpu, 2);
-        advance(&mut run, &c, 5, &mut Vec::new());
-        let store = CheckpointStore::new(dir.join(if on { "chk_on" } else { "chk_off" }));
+        advance(&mut run, &c, steps, &mut Vec::new());
+        let store = CheckpointStore::new(dir.join(format!("chk_{}_{steps}", if on { "on" } else { "off" })));
         run.write_checkpoint(&store, &c, false).expect("checkpoint").path
     };
-    let (with, without) = (write(true), write(false));
+    // (the first regrid is after step 4)
+    let (with, narrow, wide) = (write(true, 5), write(false, 3), write(false, 5));
     let mut off = built(&config(false), &dir, Owner::Cpu, 2);
     off.restore(&with).expect("a file with the columns continues without them");
     advance(&mut off, &config(false), 3, &mut Vec::new());
     let mut on = built(&config(true), &dir, Owner::Cpu, 2);
-    let e = on.restore(&without).expect_err("the grid lacks patches of the columns").to_string();
+    let e = on.restore(&narrow).expect_err("the grid lacks patches of the columns").to_string();
     println!("{e}");
     assert!(e.contains("turbulence.wall_columns"), "{e}");
+    let mut on = built(&config(true), &dir, Owner::Cpu, 2);
+    on.restore(&wide).expect("a file without the columns whose grid has the patches they read");
+    let mut rs = Vec::new();
+    advance(&mut on, &config(true), 3, &mut rs);
+    let rows = rs.last().expect("steps").walls.columns.rows.len();
+    assert!(rows > 0, "the columns start anew");
+    println!("a file without the columns continues with {rows} numbers in the rows of columns that start anew");
 }
 
 /// S5: checkpoints across the models. A file written without the model read by a run with
 /// it: the flow of the file bit for bit, `nu~` at its free stream in every cell and table
 /// node, and the run goes on with the model. A file written with the model read by a run
-/// without it: the flow of the file, and the run goes on.
+/// without it: the flow of the file, and the run goes on. With the wall columns the file
+/// without the model is one of step 4, after the first regrid: its grid has the patches the
+/// columns read (`s4_checkpoints_between_runs_with_and_without_wall_columns` has the file from
+/// before it, which is refused), and the columns start anew.
 #[test]
 fn s5_checkpoints_move_between_runs_with_and_without_the_model() {
     let dir = fresh_dir("comp_pool_sa_s5");
@@ -878,6 +1030,11 @@ fn s5_checkpoints_move_between_runs_with_and_without_the_model() {
             "{}: nu~ at its free stream",
             model.device_name()
         );
+        assert!(
+            got.iter().all(|s| s.sst.len() == if sst() { 2 * PATCH_CELLS } else { 0 }),
+            "{}: omega and S F2 of the k-omega SST model",
+            model.device_name()
+        );
         let walls = model.wall_state().unwrap().expect("bodies");
         assert!(
             bits(&walls.f) == bits(&want_walls.f)
@@ -890,7 +1047,10 @@ fn s5_checkpoints_move_between_runs_with_and_without_the_model() {
                 && walls.nt.iter().all(|x| x.to_bits() == far.to_bits()),
             "the table nodes at the free stream"
         );
-        check_distances(&mut model, "after the restore");
+        // (the distances are checked against the sphere's: not with the plate of the columns)
+        if !columns() {
+            check_distances(&mut model, "after the restore");
+        }
         let mut rs = Vec::new();
         advance(&mut model, &on, 4, &mut rs);
         let (lo, hi, moved) = spread(&rs.last().unwrap().states.as_ref().unwrap().0, far);
@@ -935,14 +1095,21 @@ fn s5_checkpoints_move_between_runs_with_and_without_the_model() {
 #[test]
 fn s6_lbm_run_turns_the_model_on_from_a_checkpoint_without_it() {
     let dir = fresh_dir("comp_pool_sa_s6");
-    let files = "[output.vtk]\ninterval = 4\nfields = [\"density\", \"nu_tilde\", \"eddy_viscosity\", \"level\"]\ncompress = false\n[checkpoint]\ninterval = 4\n";
+    // the model's own field and what the log says of a file without it: nu~, or k and omega
+    let (field, none) = if sst() { ("turbulent_kinetic_energy", "holds no k and omega") } else { ("nu_tilde", "holds no nu~") };
+    let files = format!(
+        "[output.vtk]\ninterval = 4\nfields = [\"density\", \"{field}\", \"eddy_viscosity\", \"level\"]\ncompress = false\n\
+         [checkpoint]\ninterval = 4\n"
+    );
     // (a slice of a field the run does not compute is an error: only the runs with the model
     // draw nu~)
-    let slice = "[[output.slice]]\nname = \"nt\"\nplane = \"z\"\nposition = 0.5\nfield = \"nu_tilde\"\ninterval = 4\n";
+    // (in the middle of the period along z: that of the plate with the wall columns)
+    let middle = 0.5 * if columns() { PLATE_SPAN } else { PERIOD };
+    let slice = format!("[[output.slice]]\nname = \"nt\"\nplane = \"z\"\nposition = {middle:e}\nfield = \"{field}\"\ninterval = 4\n");
     let (path, _) = case(&dir, 1, false, "", true);
     let out = dir.join("out");
     let text = |sa: bool, steps: u64| {
-        let extra = format!("{files}{}", if sa { slice } else { "" });
+        let extra = format!("{files}{}", if sa { slice.as_str() } else { "" });
         case_text(&out, 1, sa, columns(), &extra).replace("max_steps = 1000", &format!("max_steps = {steps}"))
     };
     let run = |text: String| {
@@ -976,22 +1143,22 @@ fn s6_lbm_run_turns_the_model_on_from_a_checkpoint_without_it() {
     assert!(
         lines
             .iter()
-            .any(|l| l.contains("nu_tilde") && l.contains("left out")),
+            .any(|l| l.contains(field) && l.contains("left out")),
         "the log says nu_tilde is left out without the model"
     );
     assert!(
-        !array(4, "nu_tilde") && array(4, "eddy_viscosity"),
+        !array(4, field) && array(4, "eddy_viscosity"),
         "step 4: the subgrid eddy viscosity and no nu~"
     );
 
     let (steps, lines) = run(text(true, 8));
     assert_eq!(steps, (4, 8));
     assert!(
-        lines.iter().any(|l| l.contains("holds no nu~")),
+        lines.iter().any(|l| l.contains(none)),
         "the log says the model starts at its free stream"
     );
     assert!(
-        array(8, "nu_tilde") && array(8, "eddy_viscosity"),
+        array(8, field) && array(8, "eddy_viscosity"),
         "step 8: nu~ and the model's eddy viscosity"
     );
     assert!(
@@ -1006,10 +1173,10 @@ fn s6_lbm_run_turns_the_model_on_from_a_checkpoint_without_it() {
     let (steps, lines) = run(text(true, 12));
     assert_eq!(steps, (8, 12));
     assert!(
-        !lines.iter().any(|l| l.contains("holds no nu~")),
+        !lines.iter().any(|l| l.contains(none)),
         "the checkpoint of step 8 holds nu~"
     );
-    assert!(array(12, "nu_tilde"), "step 12: nu~");
+    assert!(array(12, field), "step 12: nu~");
 }
 
 /// S7: what the model cannot take is refused when the case is read: no compressible model, a
@@ -1041,8 +1208,237 @@ fn s7_refusals() {
     let subgrid = good.replace(&named, "model = \"subgrid\"");
     let config = Config::from_toml_str(&subgrid).expect("the subgrid model by name");
     assert_eq!(
-        config.pool_bytes_per_cell() + 12,
+        config.pool_bytes_per_cell() + if sst() { 44 } else { 12 },
         Config::from_toml_str(&good).unwrap().pool_bytes_per_cell(),
-        "the model's fields: 12 B per cell"
+        "the model's fields: 12 B per cell, 44 B with the k-omega SST model"
     );
 }
+
+// ==================== k-omega SST: begin (docs/spec/turbulence.md 14.6)
+/// S9: a checkpoint of the Spalart-Allmaras model continues with the k-omega SST model
+/// (turbulence.md 14.6), with and without the wall columns. The flow is that of the file;
+/// every cell holds `k` and `omega` at or above the free stream's and no `S F2`; where `k` is
+/// above the free stream's the eddy viscosity `k / omega` is `nu~ f_v1` of the file, so not
+/// above its `nu~`; `omega` is above the free stream's in the sheared cells; the table nodes
+/// hold the free stream; the CPU with 1 and 3 threads and the GPU start from the same bits and
+/// stay on them through 4 steps and a regrid. The other way a run with the Spalart-Allmaras
+/// model starts its `nu~` at the free stream on a file of the k-omega SST model. With
+/// `LBM_SA_MODEL=sst-ddes` the model that continues is the DDES.
+#[test]
+fn s9_a_checkpoint_of_the_spalart_allmaras_model_continues_with_sst() {
+    for wall_columns in [false, true] {
+        let dir = fresh_dir(&format!("comp_pool_sa_s9{}", if wall_columns { "_columns" } else { "" }));
+        // (the surface file of the cases)
+        let _ = case_with(&dir, 2, true, wall_columns, "", true);
+        let text = case_text(&dir.join("out"), 2, true, wall_columns, "");
+        let named = format!("model = \"{}\"", model());
+        let of = |m: &str| Config::from_toml_str(&text.replace(&named, &format!("model = \"{m}\""))).expect("valid case");
+        let (sa, two) = (of("sa"), of(if sst() { model() } else { "sst".into() }.as_str()));
+
+        let mut first = built(&sa, &dir, Owner::Cpu, 2);
+        advance(&mut first, &sa, 8, &mut Vec::new());
+        let want = first.patch_states().expect("states");
+        let info = first
+            .write_checkpoint(&CheckpointStore::new(dir.join("chk_sa")), &sa, false)
+            .expect("checkpoint of the Spalart-Allmaras model");
+        let mut owners = vec![(Owner::Cpu, 1usize), (Owner::Cpu, 3)];
+        if gpu_present() {
+            owners.push((Owner::Gpu, 1));
+        }
+        let mut runs: Vec<(String, Vec<Record>)> = Vec::new();
+        for (owner, threads) in owners {
+            let mut pool = built(&two, &dir, owner, threads);
+            let stream = pool.patch_states().expect("states of a new run");
+            let (k_amb, w_amb) = (f64::from_bits(stream[0].nt[0]), f64::from_bits(stream[0].sst[0]));
+            pool.restore(&info.path).expect("a file of the Spalart-Allmaras model");
+            assert_eq!(pool.step_count(), 8);
+            let name = pool.device_name();
+            let got = pool.patch_states().expect("states");
+            assert_eq!(got.len(), want.len(), "{name}: patches");
+            let (mut above, mut turbulent, mut worst) = (0usize, 0usize, 0f64);
+            for (g, w) in got.iter().zip(&want) {
+                assert!(
+                    (g.level, g.key, &g.f, &g.a, &g.e, &g.r) == (w.level, w.key, &w.f, &w.a, &w.e, &w.r),
+                    "{name}: the flow of the file"
+                );
+                assert_eq!(g.sst.len(), 2 * PATCH_CELLS, "{name}: omega and S F2 in every cell");
+                for c in 0..PATCH_CELLS {
+                    let (k, om, sf) = (f64::from_bits(g.nt[c]), f64::from_bits(g.sst[c]), g.sst[PATCH_CELLS + c]);
+                    assert!(
+                        k >= k_amb && om >= w_amb && k.is_finite() && om.is_finite() && sf == 0,
+                        "{name}: level {} patch {} cell {c}: k {k:e}, omega {om:e}",
+                        g.level,
+                        g.key
+                    );
+                    above += usize::from(om > w_amb);
+                    if k > k_amb {
+                        turbulent += 1;
+                        worst = worst.max(k / om / f64::from_bits(w.nt[c]));
+                    }
+                }
+            }
+            assert!(above > 0 && turbulent > 0, "{name}: {above} cells with omega and {turbulent} with k above the free stream");
+            assert!(worst <= 1.0 + 1e-12, "{name}: k / omega is nu~ f_v1 of the file, {worst} of its nu~");
+            let walls = pool.wall_state().unwrap().expect("bodies");
+            assert!(
+                walls.nt.len() == walls.a.len()
+                    && walls.nt.iter().all(|x| *x == k_amb)
+                    && walls.sst[0].iter().all(|x| *x == w_amb)
+                    && walls.sst[1].iter().all(|x| *x == 0.0),
+                "{name}: the table nodes at the free stream"
+            );
+            let mut rs = Vec::new();
+            advance(&mut pool, &two, 4, &mut rs);
+            if runs.is_empty() {
+                println!(
+                    "{}: a checkpoint of the Spalart-Allmaras model at step 8 continues with the k-omega SST model: \
+                     omega above the free stream in {above} cells, k in {turbulent}; largest k / omega {worst:.4} of nu~",
+                    if wall_columns { "with wall columns" } else { "without wall columns" }
+                );
+            }
+            runs.push((name, rs));
+        }
+        let (name0, r0) = &runs[0];
+        for (name, rs) in &runs[1..] {
+            for (k, (a, b)) in r0.iter().zip(rs).enumerate() {
+                same(a, b, &format!("{name} and {name0} after step {}", 9 + k));
+            }
+        }
+        println!(
+            "  {} runs ({}) give the same bits through 4 more steps and a regrid",
+            runs.len(),
+            runs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        );
+
+        // the other way: nu~ starts at its free stream
+        let mut model = built(&two, &dir, Owner::Cpu, 2);
+        advance(&mut model, &two, 4, &mut Vec::new());
+        let info = model
+            .write_checkpoint(&CheckpointStore::new(dir.join("chk_sst")), &two, false)
+            .expect("checkpoint of the k-omega SST model");
+        let mut back = built(&sa, &dir, Owner::Cpu, 2);
+        let far = back.patch_states().expect("states of a new run")[0].nt[0];
+        back.restore(&info.path).expect("a file of the k-omega SST model");
+        assert!(
+            back.patch_states().unwrap().iter().all(|s| s.sst.is_empty() && s.nt.iter().all(|&b| b == far)),
+            "nu~ at its free stream on a file of the k-omega SST model"
+        );
+        advance(&mut back, &sa, 4, &mut Vec::new());
+        println!("  a checkpoint of the k-omega SST model at step 4 continued with the Spalart-Allmaras model to step 8");
+    }
+}
+// ==================== k-omega SST: end
+
+// ==================== SST as a DDES: begin (docs/spec/turbulence.md 14.7)
+/// S11: `"sst"` and `"sst-ddes"` hold the same values (turbulence.md 14.7), so a checkpoint of
+/// either continues with the other, with and without the wall columns: the run that reads the
+/// file holds its flow, `k`, `omega`, `S F2`, table nodes and columns bit for bit, and goes on
+/// through 4 steps and a regrid. The cells whose `k` then differs from the run that went on
+/// with the file's own model are counted, beside the cells whose length of the model
+/// `sqrt(k) / (beta* omega)` is above the shorter length of the grid (0.61 cell edges): the
+/// shielding changes the destruction of `k` only there.
+#[test]
+fn s11_checkpoints_move_between_sst_and_its_ddes() {
+    for wall_columns in [false, true] {
+        let dir = fresh_dir(&format!("comp_pool_sa_s11{}", if wall_columns { "_columns" } else { "" }));
+        // (the surface file of the cases)
+        let _ = case_with(&dir, 2, true, wall_columns, "", true);
+        let text = case_text(&dir.join("out"), 2, true, wall_columns, "");
+        let named = format!("model = \"{}\"", model());
+        let of = |m: &str| Config::from_toml_str(&text.replace(&named, &format!("model = \"{m}\""))).expect("valid case");
+        let forms = [("sst", of("sst")), ("sst-ddes", of("sst-ddes"))];
+        for (from, to) in [(0usize, 1usize), (1, 0)] {
+            let ((name_a, a), (name_b, b)) = (&forms[from], &forms[to]);
+            let mut first = built(a, &dir, Owner::Cpu, 2);
+            advance(&mut first, a, 6, &mut Vec::new());
+            let want = record(&mut first);
+            let info = first
+                .write_checkpoint(&CheckpointStore::new(dir.join(format!("chk_{name_a}"))), a, false)
+                .expect("checkpoint of one form of the model");
+            let mut next = built(b, &dir, Owner::Cpu, 2);
+            next.restore(&info.path).expect("a file of the other form of the model");
+            assert_eq!(next.step_count(), 6);
+            let got = record(&mut next);
+            let what = format!("{name_b} from a file of {name_a}");
+            let (x, y) = (&want.states.as_ref().expect("an even step").0, &got.states.as_ref().expect("an even step").0);
+            assert_eq!(x.len(), y.len(), "{what}: patches");
+            assert!(
+                x.iter().zip(y).all(|(p, q)| (p.level, p.key, &p.f, &p.a, &p.e, &p.r) == (q.level, q.key, &q.f, &q.a, &q.e, &q.r)),
+                "{what}: the flow of the file"
+            );
+            assert!(
+                x.iter().zip(y).all(|(p, q)| p.sst.len() == 2 * PATCH_CELLS && (&p.nt, &p.sst) == (&q.nt, &q.sst)),
+                "{what}: k, omega and S F2 of the file"
+            );
+            let (p, q) = (&want.walls, &got.walls);
+            assert!(
+                bits(&p.f) == bits(&q.f) && bits(&p.a) == bits(&q.a) && p.e == q.e && bits(&p.nt) == bits(&q.nt),
+                "{what}: the table nodes of the file"
+            );
+            assert!((0..2).all(|k| bits(&p.sst[k]) == bits(&q.sst[k])), "{what}: omega and S F2 of the table nodes");
+            assert!(
+                p.columns.started == q.columns.started && bits(&p.columns.rows) == bits(&q.columns.rows),
+                "{what}: the wall columns of the file"
+            );
+            assert_eq!(p.columns.rows.is_empty(), !wall_columns, "{what}: rows of the columns");
+            let (mut own, mut other) = (Vec::new(), Vec::new());
+            advance(&mut first, a, 4, &mut own);
+            advance(&mut next, b, 4, &mut other);
+            let (x, y) = (&own[3].states.as_ref().expect("an even step").0, &other[3].states.as_ref().expect("an even step").0);
+            let (mut cells, mut differ) = (0usize, 0usize);
+            if own[3].mesh == other[3].mesh {
+                for (p, q) in x.iter().zip(y) {
+                    cells += p.nt.len();
+                    differ += p.nt.iter().zip(&q.nt).filter(|(u, v)| u != v).count();
+                }
+            }
+            // (omega is stored in the time units of level 0: 2^level times that of the level)
+            let long: usize = x
+                .iter()
+                .map(|p| {
+                    let s = f64::from(1u32 << p.level);
+                    (0..PATCH_CELLS)
+                        .filter(|&c| {
+                            let (k, w) = (f64::from_bits(p.nt[c]), f64::from_bits(p.sst[c]));
+                            k.sqrt() * s > lbm_wall::sst::C_DES_2 * lbm_wall::sst::BETA_STAR * w
+                        })
+                        .count()
+                })
+                .sum();
+            println!(
+                "{}: {what} at step 6: the values of the file; after 4 more steps and a regrid k differs from the run of {name_a} in \
+                 {differ} of {cells} cells (the model's length is above 0.61 cell edges in {long} cells of that run)",
+                if wall_columns { "with wall columns" } else { "without wall columns" }
+            );
+        }
+    }
+}
+// ==================== SST as a DDES: end
+
+// ==================== from rest: begin (turbulence.md 14.5, wall_column.md 4.2)
+/// S10: a run that starts at rest (`[startup] ramp_time`) with the wall columns. A wall without
+/// friction has `y+ < 2.5` on every row of its columns: the rows hold the viscous sublayer's
+/// `omega` only where it is above the top's, and a cell whose distance from the bent wall lies
+/// above the columns takes the values of their top. The integer path stays inside its working
+/// range, and with the k-omega SST model no cell falls below half of the stream's `omega`.
+#[test]
+fn s10_a_run_from_rest_with_wall_columns_stays_in_range() {
+    let dir = fresh_dir("comp_pool_sa_s10");
+    let (_, config) = case_with(&dir, 2, true, true, "[startup]\nramp_time = 0.01\n", true);
+    let mut pool = built(&config, &dir, Owner::Cpu, 2);
+    free_stream(&mut pool, "from rest");
+    let stream = pool.patch_states().expect("patch states")[0].sst.first().map(|&b| f64::from_bits(b));
+    let mut rs = Vec::new();
+    advance(&mut pool, &config, 12, &mut rs);
+    let ranges: Vec<u32> = rs.iter().map(|r| r.range).collect();
+    assert!(ranges.iter().all(|&r| r == 0), "outside the working range: {ranges:?}");
+    let states = pool.patch_states().expect("patch states");
+    if let Some(stream) = stream {
+        let omega = || states.iter().flat_map(|s| &s.sst[..PATCH_CELLS]).map(|&b| f64::from_bits(b));
+        let (least, most) = omega().fold((f64::INFINITY, 0.0f64), |(a, b), w| (a.min(w), b.max(w)));
+        println!("  from rest, 12 steps: stored omega of the cells from {:.4} to {:.1} of the stream's", least / stream, most / stream);
+        assert!(least > 0.5 * stream, "a cell with {} of the stream's omega", least / stream);
+    }
+    println!("  from rest, 12 steps with the wall columns: inside the working range");
+}
+// ==================== from rest: end

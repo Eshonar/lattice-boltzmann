@@ -81,6 +81,13 @@ pub enum CompRows {
     /// The wall distance of the model, `[64]` f32 in cells of the slot's level: the caller
     /// writes it for the slots a regrid fills. Refused as `Nt`.
     Dist,
+    /// `omega` and `S F2` of the k-omega SST model, `[2][64]` f64 (`docs/spec/turbulence.md`
+    /// 14.8; its `k` is `Nt`); refused by fields without the model
+    /// ([`CompSlotFields::enable_sst`]).
+    Sst,
+    /// What the macroscopic pass writes with the SST model, `[2][64]` f64: `omega` and the
+    /// eddy viscosity of the step. Refused as `Sst`.
+    Mt,
 }
 
 impl CompRows {
@@ -94,6 +101,7 @@ impl CompRows {
             CompRows::E | CompRows::A | CompRows::Nt => CELLS * 8,
             CompRows::R | CompRows::Dist => CELLS * 4,
             CompRows::Flags => CELLS,
+            CompRows::Sst | CompRows::Mt => 2 * CELLS * 8,
         }
     }
 }
@@ -115,6 +123,10 @@ pub fn comp_level_params(p0: &CompParams, l: usize) -> Result<CompParams, Kernel
     let mut p = *p0;
     p.nu = p0.nu * s;
     p.sa_scale = p0.sa_scale * s;
+    // the stream of the k-omega SST model (turbulence.md 14.8): a rate of level l is that of
+    // level 0 over 2^l; k is a velocity squared, the same on every level
+    p.sst_omega = p0.sst_omega / s;
+    p.sst_cd = p0.sst_cd / (s * s);
     p.force = p0.force.at_level(l)?;
     Ok(p)
 }
@@ -396,6 +408,8 @@ impl CompStepFields {
         // the fields of the Spalart-Allmaras model (empty without it, turbulence.md 9.1)
         prefer_node(&c.nt, node)?;
         prefer_node(&c.dist, node)?;
+        prefer_node(&c.sst, node)?;
+        prefer_node(&c.mt, node)?;
         prefer_node(&c.flags, node)
     }
 
@@ -467,6 +481,9 @@ impl CompStepFields {
             // the Spalart-Allmaras model (turbulence.md 9.5)
             nt: if self.comp.sa { self.comp.nt.as_mut_ptr() } else { std::ptr::null_mut() },
             dist: if self.comp.sa { self.comp.dist.as_ptr() } else { std::ptr::null() },
+            // the k-omega SST model (turbulence.md 14.8)
+            sst: if self.comp.sst_on { self.comp.sst.as_mut_ptr() } else { std::ptr::null_mut() },
+            mt: if self.comp.sst_on { self.comp.mt.as_mut_ptr() } else { std::ptr::null_mut() },
         })
     }
 
@@ -503,6 +520,9 @@ impl CompStepFields {
                 CompRows::Nt | CompRows::Dist if !self.comp.sa => return Err(no_sa_rows(who)),
                 CompRows::Nt => out.push(row(self.comp.nt.as_mut_ptr() as *mut c_void, CELLS * 8)),
                 CompRows::Dist => out.push(row(self.comp.dist.as_mut_ptr() as *mut c_void, CELLS * 4)),
+                CompRows::Sst | CompRows::Mt if !self.comp.sst_on => return Err(no_sst_rows(who)),
+                CompRows::Sst => out.push(row(self.comp.sst.as_mut_ptr() as *mut c_void, 2 * CELLS * 8)),
+                CompRows::Mt => out.push(row(self.comp.mt.as_mut_ptr() as *mut c_void, 2 * CELLS * 8)),
             }
         }
         Ok(out)
@@ -550,6 +570,10 @@ fn no_sa_rows(who: &str) -> KernelError {
     KernelError::invalid(format!(
         "{who}: rows of nu~ or the wall distance of fields without the Spalart-Allmaras model"
     ))
+}
+
+fn no_sst_rows(who: &str) -> KernelError {
+    KernelError::invalid(format!("{who}: rows of omega or of its copies of fields without the k-omega SST model"))
 }
 
 /// A non-null address that is not an F buffer: the `F1` of the merge's view with the AA
@@ -690,6 +714,11 @@ impl GpuCompStepFields {
         self.comp.enable_sa()
     }
 
+    /// Adds the fields of the k-omega SST model ([`CompSlotFields::enable_sst`]).
+    pub fn enable_sst(&mut self) -> Result<(), KernelError> {
+        self.comp.enable_sst()
+    }
+
     /// Whether the fields have one F buffer (the AA layout).
     pub fn aa(&self) -> bool {
         self.f.len() == 1
@@ -760,6 +789,11 @@ impl GpuCompStepFields {
                     Some((_, dist)) => out.push(row(dist, CELLS * 4)),
                     None => return Err(no_sa_rows("GpuCompStepFields")),
                 },
+                CompRows::Sst | CompRows::Mt => match &self.comp.sst {
+                    Some((sst, _)) if r == CompRows::Sst => out.push(row(sst, 2 * CELLS * 8)),
+                    Some((_, mt)) => out.push(row(mt, 2 * CELLS * 8)),
+                    None => return Err(no_sst_rows("GpuCompStepFields")),
+                },
             }
         }
         Ok(out)
@@ -809,6 +843,9 @@ impl GpuCompStepFields {
             // the Spalart-Allmaras model (turbulence.md 9.5)
             nt: c.sa.as_ref().map_or(std::ptr::null_mut(), |(nt, _)| nt.ptr() as *mut f64),
             dist: c.sa.as_ref().map_or(std::ptr::null(), |(_, d)| d.ptr() as *const f32),
+            // the k-omega SST model (turbulence.md 14.8)
+            sst: c.sst.as_ref().map_or(std::ptr::null_mut(), |(s, _)| s.ptr() as *mut f64),
+            mt: c.sst.as_ref().map_or(std::ptr::null_mut(), |(_, m)| m.ptr() as *mut f64),
         }
     }
 }
@@ -1084,6 +1121,15 @@ impl CompMultiStep {
                     p.sa_scale, p0.sa_scale
                 )));
             }
+            // the stream of the k-omega SST model (14.8): k as it is, the rates at the level's scale
+            let s = (1u64 << l) as f64;
+            if p.sst_k != p0.sst_k || p.sst_omega * s != p0.sst_omega || p.sst_cd * (s * s) != p0.sst_cd {
+                return Err(KernelError::invalid(format!(
+                    "CompMultiStep::new: the stream of the k-omega SST model of level {l} (k {}, omega {}, CD {}) is not that of \
+                     level 0 at the level's scale (comp_level_params)",
+                    p.sst_k, p.sst_omega, p.sst_cd
+                )));
+            }
         }
         // one entry per level (force.md 4): each level keeps the force its stored
         // distributions carry
@@ -1303,9 +1349,17 @@ impl CompMultiStep {
         8u32.pow((self.finest as usize - l) as u32)
     }
 
-    /// Whether the levels step the Spalart-Allmaras model (`docs/spec/turbulence.md` 9.5).
+    /// Whether the levels step a turbulence model, the Spalart-Allmaras model
+    /// (`docs/spec/turbulence.md` 9.5) or the k-omega SST model: the fields have the rows of
+    /// `nu~` (or `k`) and of the wall distance.
     pub fn sa(&self) -> bool {
         self.params[0].sa != lbm_kernels::comp::SA_OFF
+    }
+
+    /// Whether that model is the k-omega SST model (14.8): the fields have the rows of `omega`
+    /// and `S F2` and of the copies too.
+    pub fn sst(&self) -> bool {
+        lbm_kernels::comp::is_sst(self.params[0].sa)
     }
 
     /// Interface patches of every level pair.

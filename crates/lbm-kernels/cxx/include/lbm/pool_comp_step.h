@@ -121,8 +121,23 @@ LBM_HD LBM_INLINE comp::View comp_view(const lbm_pool_comp_fields& f, const nbr_
     v.origin = f.origin;
     v.nt = f.nt;
     v.dist = f.dist;
+    v.sst = f.sst;
+    v.mt = f.mt;
     return v;
 }
+
+// ==================== k-omega SST: begin (turbulence.md 14.8)
+// omega and S F2 of cell `ic` (slot * 64 + cell) of the fields, and their place.
+LBM_HD LBM_INLINE double* comp_sst_at(const lbm_pool_comp_fields& f, size_t ic, int row) {
+    return f.sst + (ic / PATCH_CELLS) * comp::MT_PER_PATCH + (size_t)row * PATCH_CELLS +
+           ic % PATCH_CELLS;
+}
+
+LBM_HD LBM_INLINE void comp_put_sst(const lbm_pool_comp_fields& f, size_t ic, const double* two) {
+    *comp_sst_at(f, ic, comp::SST_OMEGA) = two[0];
+    *comp_sst_at(f, ic, comp::SST_SF) = two[1];
+}
+// ==================== k-omega SST: end
 
 // The level view the wall stages of lbm_wall.h take (14.21): the buffers of comp_view at
 // `parity`, the layout of the step and `n_patches` of the wall table (host code).
@@ -145,6 +160,8 @@ inline lbm_comp_view comp_wall_view(const lbm_pool_comp_fields& f, const nbr_t* 
     o.origin = f.origin;
     o.nt = f.nt;
     o.dist = f.dist;
+    o.sst = f.sst;
+    o.mt = f.mt;
     return o;
 }
 
@@ -362,6 +379,13 @@ LBM_HD LBM_INLINE void comp_gather_stencil(const lbm_pool_comp_fields& f, const 
                 in.stencil[4][k] = m[(size_t)comp::MC_A * PATCH_CELLS];
                 // the stored nu~ of M, with the Spalart-Allmaras model's fields
                 if (f.nt) in.stencil[5][k] = m[(size_t)comp::MC_NT * PATCH_CELLS];
+                // omega and the eddy viscosity of the step, with those of the k-omega SST model
+                // (its k is the value above)
+                if (f.mt) {
+                    const double* mt = f.mt + (size_t)pc * comp::MT_PER_PATCH + cc;
+                    in.stencil[6][k] = mt[(size_t)comp::MT_OMEGA * PATCH_CELLS];
+                    in.stencil[7][k] = mt[(size_t)comp::MT_NUT * PATCH_CELLS];
+                }
             }
         }
     }
@@ -370,6 +394,12 @@ LBM_HD LBM_INLINE void comp_gather_stencil(const lbm_pool_comp_fields& f, const 
     for (int j = 0; j < 4; ++j) in.holder[j] = h[(size_t)j * PATCH_CELLS];
     in.holder[4] = h[(size_t)comp::MC_A * PATCH_CELLS];
     if (f.nt) in.holder[5] = h[(size_t)comp::MC_NT * PATCH_CELLS];
+    if (f.mt) {
+        const double* mt = f.mt + (size_t)src * comp::MT_PER_PATCH +
+                           (size_t)(kc[0] + 4 * kc[1] + 16 * kc[2]);
+        in.holder[6] = mt[(size_t)comp::MT_OMEGA * PATCH_CELLS];
+        in.holder[7] = mt[(size_t)comp::MT_NUT * PATCH_CELLS];
+    }
 }
 
 // Cell c of ghost slot `dst` in octant `oct` of the coarse slot `src` (14.6): the coarse
@@ -400,7 +430,8 @@ LBM_HD LBM_INLINE bool comp_prolong_at(const lbm_pool_comp_fields& f, const nbr_
     f.a[ic] = out.a;
     f.e[ic] = comp::ENERGY_NONE;
     f.r[ic] = 0u;
-    if (comp::sa_on(fine)) f.nt[ic] = out.nt;
+    if (comp::model_on(fine)) f.nt[ic] = out.nt;
+    if (comp::sst_on(fine)) comp_put_sst(f, ic, out.sst);
     return out.from_stencil != 0;
 }
 
@@ -435,6 +466,8 @@ LBM_HD LBM_INLINE bool comp_gather_children(const lbm_pool_comp_fields& f, const
         in.a[k] = f.a[fcell];
         in.r[k] = f.r[fcell];
         in.nt[k] = f.nt ? f.nt[fcell] : 0.0;
+        in.sst[0][k] = f.sst ? *comp_sst_at(f, fcell, comp::SST_OMEGA) : 0.0;
+        in.sst[1][k] = f.sst ? *comp_sst_at(f, fcell, comp::SST_SF) : 0.0;
     }
     in.n_child = n_child;
     in.reserved = 0u;
@@ -470,7 +503,8 @@ LBM_HD LBM_INLINE void comp_restrict_at(const lbm_pool_comp_fields& f, const S& 
     f.e[ic] = out.e;
     f.a[ic] = out.a;
     f.r[ic] = out.r;
-    if (comp::sa_on(coarse)) f.nt[ic] = out.nt;
+    if (comp::model_on(coarse)) f.nt[ic] = out.nt;
+    if (comp::sst_on(coarse)) comp_put_sst(f, ic, out.sst);
 }
 
 // ---- the covered cells above a moved patch (docs/spec/load_queue.md Q-D13): comp_restrict_at in
@@ -519,6 +553,11 @@ LBM_HD LBM_INLINE void comp_cover_make_at(const lbm_pool_comp_fields& f, const S
     rows.a[at] = ok ? out.a : 0.0;
     rows.r[at] = ok ? out.r : COVER_NONE;
     if (rows.nt) rows.nt[at] = ok ? out.nt : 0.0;
+    if (rows.sst) {
+        for (int j = 0; j < 2; ++j) {
+            rows.sst[(2 * i + (size_t)j) * COVER_CELLS + (size_t)k] = ok ? out.sst[j] : 0.0;
+        }
+    }
 }
 
 // Cell k of rows i into octant `oct` of covered slot `dst`, as comp_restrict_at writes it.
@@ -543,7 +582,12 @@ LBM_HD LBM_INLINE void comp_cover_put_at(const lbm_pool_comp_fields& f, const S&
     f.e[ic] = rows.e[from];
     f.a[ic] = rows.a[from];
     f.r[ic] = rows.r[from];
-    if (comp::sa_on(coarse)) f.nt[ic] = rows.nt[from];
+    if (comp::model_on(coarse)) f.nt[ic] = rows.nt[from];
+    if (comp::sst_on(coarse)) {
+        const double two[2] = {rows.sst[(2 * i) * COVER_CELLS + (size_t)k],
+                               rows.sst[(2 * i + 1) * COVER_CELLS + (size_t)k]};
+        comp_put_sst(f, ic, two);
+    }
 }
 
 LBM_HD LBM_INLINE bool comp_restrict_ok(const lbm_pool_comp_fields& f, int64_t dst,
@@ -913,11 +957,16 @@ LBM_HD LBM_INLINE bool comp_move_cell(const lbm_pool_comp_fields& f, const nbr_t
         comp_gather_stencil(f, nbr_old + (size_t)src * NBR, src, m.octant, c, in);
         comp_slot_centre(f, self, m.dst, c, in.x);
         lbm_comp_cell_state s;
-        double a_stencil = 0.0, w[3];
-        const bool used = comp::comp_prolong_state(self, coarse, in, s, a_stencil, w);
+        double a_stencil = 0.0, w[3], model[3];
+        const bool used = comp::comp_prolong_state(self, coarse, in, s, a_stencil, w, model);
         // nu~ of a new child: the ghost's rule (turbulence.md 9.5); the rebuild below takes the
-        // eddy viscosity of this value
+        // eddy viscosity of this value. k, omega and S F2 of the k-omega SST model the same way
+        // (14.8)
         if (comp::sa_on(self)) f.nt[ic] = s.nt / self.sa_scale;
+        if (comp::sst_on(self)) {
+            f.nt[ic] = model[0];
+            comp_put_sst(f, ic, model + 1);
+        }
         const double rho = 1.0 + s.drho;
         // ==================== regrid E + h: begin (docs/spec/force.md 3)
         const bool debt = comp::forced(self) || comp::forced(coarse);
@@ -972,8 +1021,10 @@ LBM_HD LBM_INLINE bool comp_move_cell(const lbm_pool_comp_fields& f, const nbr_t
         st.store(f.f[0], at, out.f[q]);
         comp_written(f, st, f.f[0], at, q);
     }
-    // nu~ of a merged cell: the covered cell's rule (turbulence.md 9.5)
-    if (comp::sa_on(self)) f.nt[ic] = out.nt;
+    // nu~ of a merged cell: the covered cell's rule (turbulence.md 9.5); k, omega and S F2 of
+    // the k-omega SST model too (14.8)
+    if (comp::model_on(self)) f.nt[ic] = out.nt;
+    if (comp::sst_on(self)) comp_put_sst(f, ic, out.sst);
     if (comp::forced(finer) || comp::forced(self)) {
         f.e[ic] = out.e;
         f.r[ic] = out.r;

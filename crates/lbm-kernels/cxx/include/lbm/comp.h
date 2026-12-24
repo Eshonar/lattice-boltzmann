@@ -32,7 +32,8 @@ constexpr int MC_DRHO = 0;
 constexpr int MC_THETA = 4;
 constexpr int MC_A = 5;
 constexpr int MC_RPOW = 6; // rho^(gamma - 1), 1 when gamma == 1
-constexpr int MC_NT = 7;   // nu~ before the step, lattice units of level 0
+constexpr int MC_NT = 7;   // nu~ (k with the k-omega SST model) before the step, lattice
+                           // units of level 0
 constexpr int64_t FLUX_NONE = LBM_COMP_FLUX_NONE;
 constexpr size_t MC_PER_PATCH = (size_t)M_COMP * PATCH_CELLS;
 
@@ -45,10 +46,31 @@ constexpr double TWO_63 = 9223372036854775808.0;
 LBM_HD LBM_INLINE bool has(const lbm_comp_params& prm, int flag) { return (prm.flags & flag) != 0; }
 
 // The Spalart-Allmaras model is on (docs/spec/turbulence.md 9.2).
-LBM_HD LBM_INLINE bool sa_on(const lbm_comp_params& prm) { return prm.sa != LBM_COMP_SA_OFF; }
+LBM_HD LBM_INLINE bool sa_on(const lbm_comp_params& prm) {
+    return prm.sa == LBM_COMP_SA_RANS || prm.sa == LBM_COMP_SA_DDES;
+}
 
-// The cell leaves nu~ as it is and collides with the eddy viscosity of that value
-// (turbulence.md 9.5): a ghost or covered cell of the pool whose stencil of the step is not
+// ==================== k-omega SST: begin (turbulence.md 14.8)
+// The k-omega SST model is on: nt holds k, sst omega and S F2, mt the copies of the step.
+// LBM_COMP_SST_DDES is the same model with the shielding of DDES in its cell step (14.7).
+LBM_HD LBM_INLINE bool sst_on(const lbm_comp_params& prm) {
+    return prm.sa == LBM_COMP_SST || prm.sa == LBM_COMP_SST_DDES;
+}
+
+// A turbulence model is on: nt and dist of the level are read.
+LBM_HD LBM_INLINE bool model_on(const lbm_comp_params& prm) { return prm.sa != LBM_COMP_SA_OFF; }
+
+// Rows of a cell in sst and in mt.
+constexpr int SST_OMEGA = 0; // omega, the state between steps
+constexpr int SST_SF = 1;    // S F2 of the last step
+constexpr int MT_OMEGA = 0;  // omega before the step
+constexpr int MT_NUT = 1;    // eddy viscosity of the step
+constexpr int MT = 2;
+constexpr size_t MT_PER_PATCH = (size_t)MT * PATCH_CELLS;
+// ==================== k-omega SST: end
+
+// The cell leaves nu~ (k, omega and S F2) as it is and collides with the eddy viscosity of that
+// value (turbulence.md 9.5): a ghost or covered cell of the pool whose stencil of the step is not
 // valid. Set by the pool's passes in their own copy of the parameters.
 LBM_HD LBM_INLINE bool sa_hold(const lbm_comp_params& prm) { return prm.reserved != 0; }
 
@@ -328,8 +350,8 @@ LBM_HD LBM_INLINE bool energy_to_fix_many(double x, int64_t& out) {
 #endif
 }
 
-// energy_to_fix of `factor` x for a factor that is a power of two not below one, without the
-// multiplication on a GPU.
+// energy_to_fix of `factor` x for a factor that is a power of two, without the multiplication
+// on a GPU.
 LBM_HD LBM_INLINE bool scaled_to_fix(double x, double factor, int64_t& out) {
 #if LBM_ON_DEVICE
     const int up = (int)((uint64_t)__double_as_longlong(factor) >> 52) - 1023;

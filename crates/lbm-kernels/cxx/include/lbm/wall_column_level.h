@@ -47,6 +47,9 @@ inline int check_counts(const lbm_wall_columns_table* t, const char* who) {
         t->n_shares >= NONE) {
         return set_error(LBM_ERR_INVALID_ARG, "%s: counts of the table", who);
     }
+    if (t->model != SA && t->model != SST) {
+        return set_error(LBM_ERR_INVALID_ARG, "%s: model %d", who, t->model);
+    }
     return LBM_OK;
 }
 
@@ -71,6 +74,9 @@ inline int check_table(const lbm_wall_columns_table* t, const char* who) {
     const bool given = t->grid && t->frame && t->side_start && t->top_start && t->share_start &&
                        t->weight_start && t->entry_start;
     if (!given) return set_error(LBM_ERR_INVALID_ARG, "%s: an array of the table is null", who);
+    if (t->model == SST && !(t->amb_k >= 0.0 && t->amb_omega > 0.0 && t->cd_min > 0.0)) {
+        return set_error(LBM_ERR_INVALID_ARG, "%s: the stream of the k-omega SST model", who);
+    }
     bool ok = lists(t->side_start, t->n_sites, t->n_sides) &&
               lists(t->top_start, t->n_sites, t->n_tops) &&
               lists(t->share_start, t->n_sites, t->n_shares) &&
@@ -105,8 +111,11 @@ inline int64_t entries(const lbm_wall_columns_table& t, int32_t what) {
     }
 }
 inline size_t entry_bytes(const lbm_wall_columns_table& t, int32_t what) {
-    if (what == LBM_WALL_COLUMN_ROWS) return 3 * (size_t)t.n_rows * sizeof(double);
-    return (what == LBM_WALL_COLUMN_VALUES ? (int)VALUES : 4) * sizeof(double);
+    if (what == LBM_WALL_COLUMN_ROWS) {
+        return (size_t)state_lines(t) * (size_t)t.n_rows * sizeof(double);
+    }
+    if (what == LBM_WALL_COLUMN_VALUES) return (size_t)VALUES * sizeof(double);
+    return (what == LBM_WALL_COLUMN_GIVEN ? (size_t)BACK : 4) * sizeof(double);
 }
 
 inline int check_transfer(const lbm_wall_columns_table& t, int32_t what, bool set,
@@ -135,7 +144,7 @@ inline int64_t site_chunk(const lbm_wall_columns_table& t) {
     return t.n_sites < SITE_CHUNK ? t.n_sites : SITE_CHUNK;
 }
 inline int64_t scratch_len(const lbm_wall_columns_table& t) {
-    return (LINES * (int64_t)t.n_rows + EXTRA) * site_chunk(t) + 4 * SHARE_ROOM;
+    return (scratch_lines(t) * (int64_t)t.n_rows + EXTRA) * site_chunk(t) + GOT * SHARE_ROOM;
 }
 
 // Bytes of columns with these counts on a device. A cell that two launches give something is in
@@ -151,7 +160,8 @@ inline uint64_t device_bytes(const lbm_wall_columns_table& t) {
     });
     const uint64_t k = (uint64_t)t.n_rows, s = (uint64_t)t.n_sites, u = (uint64_t)t.n_under;
     sum += VALUES * sizeof(double) * (uint64_t)t.n_cells;
-    sum += (3 * sizeof(double) + 5 * sizeof(double)) * k * s + 4 * sizeof(double) * s;
+    // rows, their change and the two lines of the air
+    sum += (2 * (uint64_t)state_lines(t) + 2) * sizeof(double) * k * s + 4 * sizeof(double) * s;
     sum += (BACK * sizeof(double) + sizeof(uint32_t)) * u + sizeof(uint32_t) * (u / 4);
     sum += 4 * sizeof(double) * (uint64_t)t.n_walls;
     return sum + sizeof(double) * (uint64_t)scratch_len(t) + 2 * STAGE;
@@ -161,7 +171,7 @@ inline uint64_t device_bytes(const lbm_wall_columns_table& t) {
 LBM_HD LBM_INLINE void move_entry(const View& c, int32_t what, bool set, int64_t at, void* data) {
     if (what == LBM_WALL_COLUMN_ROWS) {
         double* d = static_cast<double*>(data);
-        for (int a = 0; a < 3; ++a) {
+        for (int a = 0; a < state_lines(c.t); ++a) {
             for (int k = 0; k < c.t.n_rows; ++k, ++d) {
                 if (set) {
                     row(c, at, a, k) = *d;
@@ -182,8 +192,9 @@ LBM_HD LBM_INLINE void move_entry(const View& c, int32_t what, bool set, int64_t
                 }
             }
         } else {
-            const double* v = (what == LBM_WALL_COLUMN_GIVEN ? c.back : c.stress) + 4 * at;
-            for (int a = 0; a < 4; ++a) d[a] = v[a];
+            const bool given = what == LBM_WALL_COLUMN_GIVEN;
+            const double* v = given ? c.back + BACK * at : c.stress + 4 * at;
+            for (int a = 0; a < (given ? (int)BACK : 4); ++a) d[a] = v[a];
         }
     }
 }

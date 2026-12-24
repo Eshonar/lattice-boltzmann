@@ -15,6 +15,7 @@
 #include "comp.h"
 #include "coupling.h"
 #include "sa.h"
+#include "sst.h"
 
 namespace lbm {
 namespace comp {
@@ -200,10 +201,12 @@ LBM_HD LBM_INLINE void comp_rebuild_about(const lbm_comp_params& prm,
     const bool use_grad = has(prm, LBM_COMP_USE_GRAD);
 
     // rates of the first collision; with the Spalart-Allmaras model the eddy viscosity of the
-    // cell's nu~ in place of WALE, as the collision of the cell takes it (turbulence.md 9.5)
+    // cell's nu~ in place of WALE, as the collision of the cell takes it (turbulence.md 9.5),
+    // with the k-omega SST model the eddy viscosity the cell carries (14.8)
     const double nu_mol = kinematic_viscosity(prm, rho, theta);
-    const double nu_t = sa_on(prm) ? sa::eddy_viscosity(s.nt, nu_mol)
-                                   : (use_grad && prm.c_wale != 0.0) ? wale_ref(G, prm.c_wale) : 0.0;
+    const double nu_t = sa_on(prm)    ? sa::eddy_viscosity(s.nt, nu_mol)
+                        : sst_on(prm) ? s.nt
+                        : (use_grad && prm.c_wale != 0.0) ? wale_ref(G, prm.c_wale) : 0.0;
     double psi = 0.0, zeta_a = 0.0;
     if (use_grad) sensor_of(G, theta, prm, psi, zeta_a);
     const double nu_eff = nu_mol + nu_t;
@@ -357,6 +360,23 @@ LBM_HD LBM_INLINE void comp_interpolate(const double* val, const ProlongWeights*
     d[2] = sz;
 }
 
+// v held between the least and the greatest of the eight stencil values about the fine centre
+// (indices 1 and 2 of every axis): the interpolant of a positive quantity stays positive.
+LBM_HD LBM_INLINE double comp_inner_bound(const double* val, double v) {
+    double lo = val[1 + 4 + 16];
+    double hi = lo;
+    for (int z = 1; z < 3; ++z) {
+        for (int y = 1; y < 3; ++y) {
+            for (int x = 1; x < 3; ++x) {
+                const double c = val[x + 4 * y + 16 * z];
+                if (c < lo) lo = c;
+                if (c > hi) hi = c;
+            }
+        }
+    }
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
 // The state of a ghost cell (spec 15.3) in the fine level's units: drho, u and A of the
 // tricubic interpolant and their derivatives, theta = A rho^(gamma - 1) and
 // d theta = rho^(gamma - 1) dA + (gamma - 1)(theta / rho) d rho. When the stencil is not
@@ -365,15 +385,18 @@ LBM_HD LBM_INLINE void comp_interpolate(const double* val, const ProlongWeights*
 // coarse u read as V = pend_c(unkick_c(u)) with the coarse level's force at the fine centre
 // (at the holder's centre for its values), written as w = unpend_f(V), u = kick_f(w) at the
 // fine centre. fine and coarse carry the forces of the two levels at that time (force.md 4).
+// model[3] takes the stored k, omega and S F2 of the cell with the k-omega SST model (zeros
+// otherwise).
 LBM_HD LBM_INLINE bool comp_prolong_state(const lbm_comp_params& fine,
                                           const lbm_comp_params& coarse,
                                           const lbm_comp_prolong_in& in, lbm_comp_cell_state& s,
-                                          double& a_out, double* w_out) {
+                                          double& a_out, double* w_out, double* model) {
     ProlongWeights w[3];
     for (int a = 0; a < 3; ++a) w[a] = prolong_weights(in.high[a] != 0);
-    // the sixth quantity, the stored nu~, only with the Spalart-Allmaras model
-    const int nq = sa_on(fine) ? 6 : 5;
-    double q[6], d[6][3];
+    // after the five the stored values of the model: nu~ with the Spalart-Allmaras model, or
+    // k, omega and the eddy viscosity with the k-omega SST model
+    const int nq = sa_on(fine) ? 6 : sst_on(fine) ? 8 : 5;
+    double q[8], d[8][3];
     bool from_stencil = false;
     if (in.full) {
         for (int k = 0; k < nq; ++k) comp_interpolate(in.stencil[k], w, q[k], d[k]);
@@ -395,6 +418,25 @@ LBM_HD LBM_INLINE bool comp_prolong_state(const lbm_comp_params& fine,
     // nu~ (turbulence.md 9.5): the interpolant, or the holder's value, not below zero, in the
     // lattice units of the fine level
     s.nt = sa_on(fine) ? fine.sa_scale * sa::floor0(q[5]) : 0.0;
+    // ==================== k-omega SST: begin (turbulence.md 14.8)
+    // k, omega and the eddy viscosity of the interpolant are held between the values of the
+    // eight coarse cells about the fine centre, so that omega stays above zero; the holder's
+    // values are taken as they are. S F2 of the cell is the one that gives it that eddy
+    // viscosity, and s.nt the eddy viscosity of the three in the lattice units of the fine
+    // level.
+    model[0] = 0.0;
+    model[1] = 0.0;
+    model[2] = 0.0;
+    if (sst_on(fine)) {
+        if (from_stencil) {
+            for (int k = 5; k < 8; ++k) q[k] = comp_inner_bound(in.stencil[k], q[k]);
+        }
+        model[0] = q[5];
+        model[1] = q[6];
+        model[2] = sst::limit_of(q[5], q[7]);
+        s.nt = fine.sa_scale * sst::eddy_viscosity(model[0], model[1], model[2]);
+    }
+    // ==================== k-omega SST: end
     // in.x is read only with LBM_FORCE_FIELD (callers without a field leave it unset)
     const bool field = ((fine.force.kind | coarse.force.kind) & LBM_FORCE_FIELD) != 0;
     for (int a = 0; a < 3; ++a) s.x[a] = field ? in.x[a] : 0.0;
@@ -437,6 +479,15 @@ LBM_HD LBM_INLINE bool comp_prolong_state(const lbm_comp_params& fine,
     return from_stencil;
 }
 
+// The same without the values of the k-omega SST model.
+LBM_HD LBM_INLINE bool comp_prolong_state(const lbm_comp_params& fine,
+                                          const lbm_comp_params& coarse,
+                                          const lbm_comp_prolong_in& in, lbm_comp_cell_state& s,
+                                          double& a_out, double* w_out) {
+    double model[3];
+    return comp_prolong_state(fine, coarse, in, s, a_out, w_out, model);
+}
+
 // The same without the stored velocity (the pool's regrid rebuilds from s.u).
 LBM_HD LBM_INLINE bool comp_prolong_state(const lbm_comp_params& fine,
                                           const lbm_comp_params& coarse,
@@ -453,15 +504,18 @@ LBM_HD LBM_INLINE void comp_prolong_cell(const lbm_comp_params& fine,
                                          const lbm_comp_prolong_in& in,
                                          lbm_comp_prolong_out& out) {
     lbm_comp_cell_state s;
-    double a = 0.0, w[3];
-    const bool used = comp_prolong_state(fine, coarse, in, s, a, w);
+    double a = 0.0, w[3], model[3];
+    const bool used = comp_prolong_state(fine, coarse, in, s, a, w, model);
     double src[3];
     comp_defect_source(fine, s, src);
     comp_rebuild_about(fine, s, w, src, out.f);
     out.a = a;
     out.from_stencil = used ? 1 : 0;
     out.reserved = 0;
-    out.nt = sa_on(fine) ? s.nt / fine.sa_scale : 0.0;
+    // (model is zero without the k-omega SST model)
+    out.nt = sa_on(fine) ? s.nt / fine.sa_scale : model[0];
+    out.sst[0] = model[1];
+    out.sst[1] = model[2];
 }
 
 // Fine to coarse (spec 15.4): density averaged, velocity mass-weighted, E and r summed
@@ -572,8 +626,17 @@ LBM_HD LBM_INLINE bool comp_restrict_cell(const lbm_comp_params& fine,
     }
     const double a = restrict_entropy(drho_f, in.a, fluid);
     // nu~ (turbulence.md 9.5): the mass-weighted mean of the fluid children, as A
-    const double nt = sa_on(coarse) ? restrict_entropy(drho_f, in.nt, fluid) : 0.0;
-    s.nt = sa_on(coarse) ? coarse.sa_scale * nt : 0.0;
+    const double nt = model_on(coarse) ? restrict_entropy(drho_f, in.nt, fluid) : 0.0;
+    // omega and S F2 of the k-omega SST model the same way (14.8); the covered cell carries the
+    // eddy viscosity of the three means
+    double two[2] = {0.0, 0.0};
+    if (sst_on(coarse)) {
+        two[0] = restrict_entropy(drho_f, in.sst[0], fluid);
+        two[1] = restrict_entropy(drho_f, in.sst[1], fluid);
+    }
+    s.nt = sa_on(coarse)    ? coarse.sa_scale * nt
+           : sst_on(coarse) ? coarse.sa_scale * sst::eddy_viscosity(nt, two[0], two[1])
+                            : 0.0;
     s.theta = comp_theta_of(coarse, 1.0 + s.drho, w_c, e, a);
     // gradients in coarse cell units: (sum over the upper four - sum over the lower four) / 2
     if (n_fluid == 8u) {
@@ -606,6 +669,8 @@ LBM_HD LBM_INLINE bool comp_restrict_cell(const lbm_comp_params& fine,
     out.theta = s.theta;
     out.ok = 1;
     out.nt = nt;
+    out.sst[0] = two[0];
+    out.sst[1] = two[1];
     return true;
 }
 

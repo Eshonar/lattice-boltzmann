@@ -46,6 +46,10 @@ pub struct PoolCompView {
     /// carry the Spalart-Allmaras model yet.
     pub nt: *mut f64,
     pub dist: *const f32,
+    /// `lbm_comp_view::sst` and `mt` (`docs/spec/turbulence.md` 14.8): null without the k-omega
+    /// SST model.
+    pub sst: *mut f64,
+    pub mt: *mut f64,
 }
 
 // the same C struct as crate::comp's view
@@ -70,6 +74,8 @@ impl PoolCompView {
             origin: std::ptr::null(), // body force (force.md 2.4)
             nt: std::ptr::null_mut(),
             dist: std::ptr::null(),
+            sst: std::ptr::null_mut(),
+            mt: std::ptr::null_mut(),
         }
     }
 
@@ -538,7 +544,7 @@ impl PoolCpuCompWall {
     /// The rows of the columns `sites` and the values of the cells `cells`.
     pub fn get_columns(&self, sites: &[u32], cells: &[u32]) -> Result<(Vec<f64>, Vec<f64>), KernelError> {
         let c = self.columns.as_ref().ok_or_else(no_columns)?;
-        let mut rows = vec![0.0; sites.len() * 3 * c.counts().rows];
+        let mut rows = vec![0.0; sites.len() * c.counts().lines * c.counts().rows];
         let mut values = vec![0.0; cells.len() * CELL_VALUES];
         c.rows(sites, &mut rows)?;
         c.values(cells, &mut values)?;
@@ -637,7 +643,7 @@ impl PoolGpuCompWall {
         // SAFETY: the caller vouches for t and f.
         let stream = Stream(unsafe { self.view(t, f, parity) }?.2);
         let c = self.columns.as_mut().ok_or_else(no_columns)?;
-        let mut rows = vec![0.0; sites.len() * 3 * c.counts().rows];
+        let mut rows = vec![0.0; sites.len() * c.counts().lines * c.counts().rows];
         let mut values = vec![0.0; cells.len() * CELL_VALUES];
         c.rows(stream, sites, &mut rows)?;
         c.values(stream, cells, &mut values)?;

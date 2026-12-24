@@ -28,6 +28,9 @@ use rayon::prelude::*;
 pub mod kernel_table;
 /// Compressible walls (`docs/spec/wall_kernel.md` 8, W4a).
 pub mod comp;
+/// The k-omega SST model in the stepper (`docs/spec/turbulence.md` 14).
+mod sst;
+pub use sst::MenterSst;
 
 /// Condition on one side of the box.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -453,12 +456,26 @@ pub struct WallSim {
     sa_class: Vec<u8>,
     sa_stencil: Vec<[u32; 125]>,
     sa_fd: Vec<f64>,
-    /// Direction of the gradient of the wall distance ([`SaOuter::DdesAligned`] only),
-    /// `None` in the nodes at the wall, which keep the wall distance.
+    /// Direction of the gradient of the wall distance ([`SaOuter::DdesAligned`] and the
+    /// k-omega SST model with a shielding only), `None` in the nodes at the wall, which keep
+    /// the wall distance.
     sa_normal: Vec<Option<[f64; 3]>>,
     sa_scratch: Vec<(f64, f64)>,
     /// True for the nodes that carry `nu~` with the velocity slope of the wall law.
     sa_band: Vec<bool>,
+    // ==================== k-omega SST: begin (turbulence.md 14)
+    /// The k-omega SST model (`sim/sst.rs`; it shares the wall distance, the class and the
+    /// stencil of the nodes with the Spalart-Allmaras model): `k`, `omega`, `S F2` of the last
+    /// step and the model's eddy viscosity per node, and the nodes whose values the wall
+    /// columns gave in this step.
+    sst: Option<MenterSst>,
+    sst_k: Vec<f64>,
+    sst_w: Vec<f64>,
+    sst_sf: Vec<f64>,
+    sst_nut: Vec<f64>,
+    sst_kept: Vec<bool>,
+    sst_scratch: Vec<(crate::sst::Stepped, f64)>,
+    // ==================== k-omega SST: end
     wall_eddy: WallNodeEddy,
     variant: WallModelVariant,
     min_quality: f64,
@@ -583,6 +600,13 @@ impl WallSim {
             sa_normal: Vec::new(),
             sa_scratch: Vec::new(),
             sa_band: Vec::new(),
+            sst: None,
+            sst_k: Vec::new(),
+            sst_w: Vec::new(),
+            sst_sf: Vec::new(),
+            sst_nut: Vec::new(),
+            sst_kept: Vec::new(),
+            sst_scratch: Vec::new(),
             wall_eddy: WallNodeEddy::Subgrid,
             variant: WallModelVariant::default(),
             min_quality: NO_GROUPS,
@@ -1429,12 +1453,53 @@ impl WallSim {
             model.outer != SaOuter::BlendWale || self.params.c_wale != 0.0,
             "SaOuter::BlendWale needs c_wale"
         );
+        assert!(self.sst.is_none(), "one turbulence model at a time");
+        let solved = matches!(model.wall_nodes, SaWallNodes::Solved { .. });
+        self.set_model_tables(&model.distance, solved);
+        let nn = self.geo.nodes.len();
+        self.sa_normal = if model.outer == SaOuter::DdesAligned { self.wall_normals(&*model.distance) } else { Vec::new() };
+        self.nu_tilde = vec![model.free_stream * self.params.nu; nn];
+        self.sa_fd = vec![0.0; nn];
+        self.sa_scratch = vec![(0.0, 0.0); nn];
+        self.sa = Some(model);
+    }
+
+    /// Direction of the gradient of the wall distance per node for the aligned shielding (spec
+    /// 3.2), from the differences the kernels take of the distances they store; `None` in the
+    /// nodes at the wall (cut cells, those that collect particles from it and the nodes that
+    /// share a cell), which keep the wall distance.
+    fn wall_normals(&self, distance: &(dyn Fn([f64; 3]) -> f64 + Send + Sync)) -> Vec<Option<[f64; 3]>> {
+        let geo = &self.geo;
+        (0..geo.nodes.len())
+            .map(|b| {
+                let node = &geo.nodes[b];
+                if node.cut || self.collects[b] || geo.nodes_of(node.cell).len() > 1 {
+                    return None;
+                }
+                // the differences the kernels take from the distances they store
+                let frame = self.cell_frame.cell(node.cell);
+                let at = |a: usize, o: i64| {
+                    let mut p = node.cell.map(|v| v as f64 + 0.5);
+                    p[a] += o as f64;
+                    f64::from(distance(p) as f32)
+                };
+                Some([0, 1, 2].map(|a| {
+                    let (lo, hi, w) = crate::sa::patch_difference(frame[a].rem_euclid(4));
+                    w * (at(a, hi) - at(a, lo))
+                }))
+            })
+            .collect()
+    }
+
+    /// The tables of a transported turbulence model per node: the length of the model, the
+    /// class of its step and the nodes of the 5 x 5 x 5 cells around. `solved`: the full cells
+    /// that see the wall carry the model's value ([`SaWallNodes::Solved`]); without it every
+    /// node that sees the wall holds a given value.
+    fn set_model_tables(&mut self, distance: &(dyn Fn([f64; 3]) -> f64 + Send + Sync), solved: bool) {
         let geo = &self.geo;
         let nn = geo.nodes.len();
         // (on the threads: a band around a body has millions of nodes)
         let wall = &self.wall;
-        let distance = &model.distance;
-        let solved = matches!(model.wall_nodes, SaWallNodes::Solved { .. });
         self.sa_dist = (0..nn)
             .into_par_iter()
             .map(|b| {
@@ -1451,29 +1516,7 @@ impl WallSim {
                 }
             })
             .collect();
-        self.sa_normal = if model.outer == SaOuter::DdesAligned {
-            (0..nn)
-                .map(|b| {
-                    let node = &geo.nodes[b];
-                    if node.cut || self.collects[b] || geo.nodes_of(node.cell).len() > 1 {
-                        return None;
-                    }
-                    // the differences the kernels take from the distances they store
-                    let frame = self.cell_frame.cell(node.cell);
-                    let at = |a: usize, o: i64| {
-                        let mut p = node.cell.map(|v| v as f64 + 0.5);
-                        p[a] += o as f64;
-                        f64::from((model.distance)(p) as f32)
-                    };
-                    Some([0, 1, 2].map(|a| {
-                        let (lo, hi, w) = crate::sa::patch_difference(frame[a].rem_euclid(4));
-                        w * (at(a, hi) - at(a, lo))
-                    }))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        self.sa_normal = Vec::new();
         // the one full node of a cell
         let full = |cell: [i64; 3]| {
             let r = geo.nodes_of(cell);
@@ -1513,10 +1556,6 @@ impl WallSim {
             }
             self.sa_class[b] = sa_rule(node.volume, all, inner, sees);
         }
-        self.nu_tilde = vec![model.free_stream * self.params.nu; nn];
-        self.sa_fd = vec![0.0; nn];
-        self.sa_scratch = vec![(0.0, 0.0); nn];
-        self.sa = Some(model);
     }
 
     /// The class of node `b` for the step of `nu~` ([`WallSim::set_spalart_allmaras`]) and the
@@ -1526,12 +1565,13 @@ impl WallSim {
     /// (`docs/spec/turbulence.md` 9.4). A boundary node and a node of the wall function that
     /// holds a given value have no bits, as the stepper's own stencil.
     pub(crate) fn sa_class_with(&self, b: usize, full_cell: impl Fn([i64; 3]) -> bool) -> (u8, u32) {
-        let model = self.sa.as_ref().expect("sa_class_with needs the Spalart-Allmaras model");
+        assert!(self.sa.is_some() || self.sst.is_some(), "sa_class_with needs a turbulence model");
         let node = &self.geo.nodes[b];
         if node.ghost {
             return (SA_GHOST, 0);
         }
-        let solved = matches!(model.wall_nodes, SaWallNodes::Solved { .. });
+        // with the k-omega SST model every node that sees a wall holds given values
+        let solved = self.sa.as_ref().is_some_and(|m| matches!(m.wall_nodes, SaWallNodes::Solved { .. }));
         let sees = self.wall[b].area > 0.0;
         if sees && !(solved && node.volume == 1.0) {
             return (SA_WALL, 0);
@@ -1562,9 +1602,13 @@ impl WallSim {
 
     /// The wall columns of the next steps ([`WallColumns::new`] on this geometry), which take
     /// the place of the wall function where they stand (`docs/spec/wall_column.md`). They need
-    /// the Spalart-Allmaras model.
+    /// the Spalart-Allmaras model, or the k-omega SST model with columns that solve it
+    /// ([`crate::ColumnOptions::sst`]).
     pub fn set_columns(&mut self, columns: Option<WallColumns>) {
-        assert!(columns.is_none() || self.sa.is_some(), "the wall columns need the Spalart-Allmaras model");
+        if let Some(c) = &columns {
+            assert!(self.sa.is_some() || self.sst.is_some(), "the wall columns need a turbulence model");
+            assert_eq!(c.sst().is_some(), self.sst.is_some(), "the wall columns solve the turbulence model of the cells");
+        }
         self.column_stress = Vec::new();
         self.columns = columns;
     }
@@ -1582,23 +1626,32 @@ impl WallSim {
 
     /// The step of the columns from the values of the nodes (`value`: density, velocity,
     /// temperature); their wall stress is kept for the wall nodes, and the nodes under them get
-    /// their `nu~`. The changes of the velocities, for the caller to put into the nodes.
+    /// their `nu~` (or `k` and `omega`: such a node keeps them through the wall values of the
+    /// step). The changes of the velocities, for the caller to put into the nodes.
     pub(crate) fn advance_columns(&mut self, value: impl Fn(usize) -> [f64; 5]) -> Vec<(u32, [f64; 3])> {
         let Some(mut c) = self.columns.take() else {
             return Vec::new();
         };
+        let sst = self.sst.is_some();
         let v: Vec<[f64; crate::column::CELL_VALUES]> = c
             .cells()
             .iter()
             .map(|q| {
-                let m = value(q.node as usize);
-                [m[0], m[1], m[2], m[3], m[4], self.nu_tilde[q.node as usize]]
+                let (m, b) = (value(q.node as usize), q.node as usize);
+                let t = if sst { [self.sst_k[b], self.sst_w[b]] } else { [self.nu_tilde[b], 0.0] };
+                [m[0], m[1], m[2], m[3], m[4], t[0], t[1]]
             })
             .collect();
         let mut du = Vec::new();
+        self.sst_kept.fill(false);
         if c.step(&v) {
             for (q, d) in c.cells().iter().zip(c.back()) {
-                self.nu_tilde[q.node as usize] = d[3];
+                let b = q.node as usize;
+                if sst {
+                    (self.sst_k[b], self.sst_w[b], self.sst_kept[b]) = (d[3], d[4], true);
+                } else {
+                    self.nu_tilde[b] = d[3];
+                }
                 du.push((q.node, [d[0], d[1], d[2]]));
             }
         }
@@ -1655,11 +1708,16 @@ impl WallSim {
     /// The wall distance at the centre of `cell` as the kernels store it for every cell of a
     /// patch, fluid or not. `None` without the model.
     pub fn sa_cell_distance(&self, cell: [i64; 3]) -> Option<f32> {
-        let model = self.sa.as_ref()?;
-        Some((model.distance)(cell.map(|v| v as f64 + 0.5)) as f32)
+        let distance = match (&self.sa, &self.sst) {
+            (Some(m), _) => &m.distance,
+            (None, Some(m)) => &m.distance,
+            (None, None) => return None,
+        };
+        Some(distance(cell.map(|v| v as f64 + 0.5)) as f32)
     }
 
-    /// Shielding function `f_d` of the last step per node (0 in nodes of the wall function).
+    /// Shielding function `f_d` of the last step per node (0 in nodes of the wall function,
+    /// and everywhere with the k-omega SST model without a shielding).
     pub fn shielding(&self) -> &[f64] {
         &self.sa_fd
     }
@@ -1921,6 +1979,10 @@ impl WallSim {
         let mut nu_t = 0.0;
         if let Some(sa) = &self.sa {
             nu_t = self.sa_eddy(b, &grad, sa).0;
+            par.c_wale = 0.0;
+            par.nu += nu_t;
+        } else if self.sst.is_some() {
+            nu_t = self.sst_eddy(b);
             par.c_wale = 0.0;
             par.nu += nu_t;
         } else if let Some(e) = &self.eddy {
@@ -2994,6 +3056,7 @@ impl WallSim {
         if self.sa.is_some() {
             self.sa_boundary();
         }
+        self.sst_boundary_with(None);
         // 3. collision
         let mut out = std::mem::take(&mut self.scratch);
         for_each_node(&mut out, |b, o| {
@@ -3007,8 +3070,9 @@ impl WallSim {
             self.sigma_used[b] = *s;
         }
         self.scratch = out;
-        // 3a. the step of nu~, from the values the collision used
+        // 3a. the step of nu~ (or of k and omega), from the values the collision used
         self.sa_step_with(None);
+        self.sst_step_with(None);
         // 4. boundary nodes
         for b in 0..nn {
             if self.geo.nodes[b].ghost {

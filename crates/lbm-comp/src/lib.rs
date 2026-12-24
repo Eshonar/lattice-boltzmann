@@ -33,6 +33,7 @@ pub mod params;
 pub mod riemann;
 pub mod sa;
 pub mod sim;
+pub mod sst;
 pub mod thermo;
 
 pub use boundary::{FaceKind, FaceTally, RefDist};

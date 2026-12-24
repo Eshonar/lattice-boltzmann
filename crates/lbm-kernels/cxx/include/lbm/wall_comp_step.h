@@ -45,6 +45,7 @@ namespace wall_comp {
 using comp::CellRef;
 
 constexpr int MC = comp::M_COMP; // values of M per node: drho, u, theta, A, rho^(gamma - 1), nu~
+                                 // (k with the k-omega SST model)
 constexpr int MIX = 8;           // per mixing slot: m_in, m_out, F[3], S~[3]
 
 // lbm_wall::sim::comp::FACE_NONE, FACE_PLAIN and EG_*.
@@ -66,6 +67,9 @@ constexpr uint8_t SA_QUADRATIC = 3; // solved, every cell of the 3^3 around is f
 constexpr uint8_t SA_UPWIND = 4;    // solved over the six gradient neighbours
 constexpr uint8_t SA_NEAR = 5;      // solved, quadratic with the node's wall curve in the
                                     // cells of the 3^3 that are not full (sa_full)
+// With the k-omega SST model (turbulence.md 14.5) a node that sees the wall is of class SA_GIVEN:
+// k and omega of the log layer at its wall distance, unless the wall columns gave it theirs in
+// the step. The other nodes are of class SA_CUBIC, SA_QUADRATIC or SA_UPWIND.
 
 // The compressible part of the table (lbm_wall_comp_table), device pointers on the GPU.
 struct CTable {
@@ -115,6 +119,8 @@ struct CBuffers {
     double* s_a;        // [S]
     int64_t* s_e;       // [S]
     double* s_nt;       // [S] nu~ of the secondary nodes (as the level's nt)
+    double* s_sst;      // [S][2] omega and S F2 of the secondary nodes (as the level's sst)
+    double* s_mt;       // [S][2] their copies of the step (as the level's mt)
     double* tau_w;      // [n] 8.6
     double* rho_w;      // [n]
     double* nu_w;       // [n]
@@ -187,6 +193,55 @@ LBM_HD LBM_INLINE double* nt_ptr(const CBuffers& b, int64_t ref) {
 LBM_HD LBM_INLINE double sa_load(const CBuffers& b, const lbm_comp_params& prm, int64_t ref) {
     return prm.sa_scale * cm_load(b, ref, comp::MC_NT);
 }
+
+// ==================== k-omega SST: begin (turbulence.md 14.8)
+// Row k of a cell in the level's sst or mt.
+LBM_HD LBM_INLINE size_t sst_index(int64_t slot, int k) {
+    return (size_t)(slot >> 6) * comp::MT_PER_PATCH + (size_t)k * PATCH_CELLS +
+           (size_t)(slot & 63);
+}
+
+// omega (comp::SST_OMEGA) or S F2 (comp::SST_SF) of the node stored at `ref`: the state between
+// steps, lattice units of level 0.
+LBM_HD LBM_INLINE double* sst_ptr(const CBuffers& b, int64_t ref, int k) {
+    return ref >= 0 ? b.v.sst + sst_index(ref, k) : b.s_sst + 2 * (size_t)(-1 - ref) + k;
+}
+
+// The copies of the step of that node: omega (comp::MT_OMEGA) and the eddy viscosity
+// (comp::MT_NUT).
+LBM_HD LBM_INLINE double* mt_ptr(const CBuffers& b, int64_t ref, int k) {
+    return ref >= 0 ? b.v.mt + sst_index(ref, k) : b.s_mt + 2 * (size_t)(-1 - ref) + k;
+}
+
+// The row of sst that a buffer of lbm_wall_comp_*_set / get names; -1 for another buffer.
+LBM_HD LBM_INLINE int sst_buf(int32_t buf) {
+    return buf == LBM_WALL_COMP_BUF_OMEGA ? comp::SST_OMEGA
+           : buf == LBM_WALL_COMP_BUF_SF  ? comp::SST_SF
+                                          : -1;
+}
+
+// In place of the eddy viscosity of the step: the wall columns gave the node, one of class
+// SA_GIVEN, its k and omega in this step. Stage WALL_FUNCTION leaves those values and puts the
+// eddy viscosity there (WallSim::sst_boundary_with).
+constexpr double SST_KEPT = -1.0;
+
+// k, omega and the eddy viscosity of the node stored at `ref` before the step, lattice units of
+// the level (the copies of stage MACRO).
+LBM_HD LBM_INLINE void sst_load(const CBuffers& b, const lbm_comp_params& prm, int64_t ref,
+                                double* x) {
+    x[0] = cm_load(b, ref, comp::MC_NT);
+    x[1] = *mt_ptr(b, ref, comp::MT_OMEGA) * comp::sst_rate_unit(prm);
+    x[2] = prm.sa_scale * *mt_ptr(b, ref, comp::MT_NUT);
+}
+
+// The copies of the step of the node stored at `ref` from its state (comp::sst_copy).
+LBM_HD LBM_INLINE void sst_copies(const CBuffers& b, int64_t ref) {
+    const double w = *sst_ptr(b, ref, comp::SST_OMEGA);
+    *mt_ptr(b, ref, comp::MT_OMEGA) = w;
+    *mt_ptr(b, ref, comp::MT_NUT) =
+        sst::eddy_viscosity(*nt_ptr(b, ref), w, *sst_ptr(b, ref, comp::SST_SF));
+}
+// ==================== k-omega SST: end
 
 // The storage of M of masked cell i.
 LBM_HD LBM_INLINE int64_t mref(const wall::Table& t, const CTable& ct, int64_t i) {
@@ -332,7 +387,8 @@ LBM_HD LBM_PART void kc1_macro(const wall::Table& t, const CTable& ct, const CBu
     cm_store(b, ref, comp::MC_THETA, theta);
     cm_store(b, ref, comp::MC_A, a);
     cm_store(b, ref, comp::MC_RPOW, rpow);
-    cm_store(b, ref, comp::MC_NT, comp::sa_on(prm) ? *nt_ptr(b, ref) : 0.0);
+    cm_store(b, ref, comp::MC_NT, comp::model_on(prm) ? *nt_ptr(b, ref) : 0.0);
+    if (comp::sst_on(prm)) sst_copies(b, ref);
     *ap = a;
     *ep = e;
 }
@@ -351,6 +407,36 @@ LBM_HD LBM_PART void kc1_ring(const CTable& ct, const CBuffers& b, const lbm_com
 }
 
 // ------------------------------------------------------------------ C2 wall function
+
+// ==================== k-omega SST: begin (turbulence.md 14.5)
+// k and omega of table node i where it sees the wall (WallSim::sst_boundary_with with
+// CompWallSim::sst_local): the log layer's values at its wall distance from the node's molecular
+// viscosity and its wall stress over its density (none without a wall function), S F2 = 0;
+// into the state and the copies of the step. A node the wall columns gave their values in this
+// step keeps them. tau_w of the node is that of this stage.
+LBM_HD LBM_INLINE void sst_given(const wall::Table& t, const CTable& ct, const CBuffers& b,
+                                 const lbm_comp_params& prm, int64_t i) {
+    if (!comp::sst_on(prm) || ct.sa_class[i] != SA_GIVEN) return;
+    const int64_t ref = t.node_slot[i];
+    double* nut = mt_ptr(b, ref, comp::MT_NUT);
+    if (*nut < 0.0) {
+        *nut = sst::eddy_viscosity(*nt_ptr(b, ref), *sst_ptr(b, ref, comp::SST_OMEGA),
+                                   *sst_ptr(b, ref, comp::SST_SF));
+        return;
+    }
+    const double rho = 1.0 + cm_load(b, ref, comp::MC_DRHO);
+    const double nu = comp::kinematic_viscosity(prm, rho, cm_load(b, ref, comp::MC_THETA));
+    double kw[2];
+    sst::wall_values(nu, b.tau_w[i] / rho, ct.sa_dist[i], kw);
+    const double w = kw[1] * prm.sa_scale;
+    *nt_ptr(b, ref) = kw[0];
+    *sst_ptr(b, ref, comp::SST_OMEGA) = w;
+    *sst_ptr(b, ref, comp::SST_SF) = 0.0;
+    cm_store(b, ref, comp::MC_NT, kw[0]);
+    *mt_ptr(b, ref, comp::MT_OMEGA) = w;
+    *nut = sst::eddy_viscosity(kw[0], w, 0.0);
+}
+// ==================== k-omega SST: end
 
 // The compressible wall law of table node i (CompWallSim::wall_functions, spec 8.6): wall
 // temperature and density by the adiabatic Crocco relation (recovery factor Pr_t), the van
@@ -372,6 +458,7 @@ LBM_HD LBM_PART void kc2_wall_function(const wall::Table& t, const CTable& ct,
         b.nu_w[i] = 0.0;
         b.u_s[i] = 0.0;
         b.tau_w[i] = 0.0;
+        sst_given(t, ct, b, cp.prm, i);
         return;
     }
     const lbm_comp_params& prm = cp.prm;
@@ -436,6 +523,7 @@ LBM_HD LBM_PART void kc2_wall_function(const wall::Table& t, const CTable& ct,
         *nt_ptr(b, ref) = stored;
         cm_store(b, ref, comp::MC_NT, stored);
     }
+    sst_given(t, ct, b, prm, i);
 }
 
 // ==================== wall columns: begin (docs/spec/wall_column.md)
@@ -452,7 +540,8 @@ LBM_HD LBM_INLINE int64_t cell_ref(const wall::Table& t, int64_t ref) {
     return ref < 0 ? t.node_slot[-1 - ref] : ref;
 }
 
-// What the columns read of a cell: drho, u, theta and nu~ (lattice units of the level).
+// What the columns read of a cell: drho, u, theta and nu~, or k and omega with the k-omega SST
+// model (lattice units of the level).
 LBM_HD LBM_INLINE void cell_values(const wall::Table& t, const CBuffers& b,
                                    const lbm_comp_params& prm, int64_t ref, double* out) {
     if (ref == CELL_AWAY) return;
@@ -460,7 +549,13 @@ LBM_HD LBM_INLINE void cell_values(const wall::Table& t, const CBuffers& b,
     out[0] = cm_load(b, at, comp::MC_DRHO);
     for (int a = 0; a < 3; ++a) out[1 + a] = cm_load(b, at, 1 + a);
     out[4] = cm_load(b, at, comp::MC_THETA);
-    out[5] = sa_load(b, prm, at);
+    if (comp::sst_on(prm)) {
+        out[5] = cm_load(b, at, comp::MC_NT);
+        out[6] = *mt_ptr(b, at, comp::MT_OMEGA) * comp::sst_rate_unit(prm);
+    } else {
+        out[5] = sa_load(b, prm, at);
+        out[6] = 0.0;
+    }
 }
 
 // The wall stress of the columns (size, direction) into table node i.
@@ -501,14 +596,16 @@ LBM_HD LBM_INLINE void add_f(const StorageFx64& st, void* const* f, const size_t
     }
 }
 
-// What the columns give a cell: `back` = change of the velocity (3) and the new nu~ (lattice units of
-// the level). The density and the energy E stay; the temperature follows from E with the new
-// velocity, the entropy variable from it, and with `with_f` the populations take the difference
-// of the equilibria (CompWallSim::step_columns). Without it: a copy of another device's cell, of
-// which the device reads M alone.
+// What the columns give a cell: `back` = change of the velocity (3) and the new nu~, or the new
+// k and omega of the k-omega SST model (lattice units of the level). The density and the energy E
+// stay; the temperature follows from E with the new velocity, the entropy variable from it, and
+// with `with_f` the populations take the difference of the equilibria
+// (CompWallSim::step_columns). Without it: a copy of another device's cell, of which the device
+// reads M alone.
 template <int L, class S>
-LBM_HD LBM_PART void put_cell(const wall::Table& t, const CBuffers& b, const lbm_comp_params& prm,
-                              const S& st, int64_t ref, bool with_f, const double* back) {
+LBM_HD LBM_PART void put_cell(const wall::Table& t, const CTable& ct, const CBuffers& b,
+                              const lbm_comp_params& prm, const S& st, int64_t ref, bool with_f,
+                              const double* back) {
     if (ref == CELL_AWAY) return;
     double d[CELL_BACK];
     for (int k = 0; k < CELL_BACK; ++k) d[k] = back[k];
@@ -519,13 +616,26 @@ LBM_HD LBM_PART void put_cell(const wall::Table& t, const CBuffers& b, const lbm
     for (int a = 0; a < 3; ++a) u[a] = m.u[a] + d[a];
     const double theta = m.theta - 1.5 * (prm.gamma - 1.0) * (dot3(u, u) - dot3(m.u, m.u));
     const double a = theta / m.rpow;
-    const double nt = d[3] / prm.sa_scale;
+    const bool two = comp::sst_on(prm);
+    const double nt = two ? d[3] : d[3] / prm.sa_scale;
     for (int k = 0; k < 3; ++k) cm_store(b, at, 1 + k, u[k]);
     cm_store(b, at, comp::MC_THETA, theta);
     cm_store(b, at, comp::MC_A, a);
     cm_store(b, at, comp::MC_NT, nt);
     *a_ptr(b, at) = a;
     *nt_ptr(b, at) = nt;
+    if (two) {
+        // omega too, and the eddy viscosity of the step from the new values and the cell's S F2
+        // (WallSim::advance_columns, sst_boundary_with). A node that sees the wall, where the
+        // device runs stage WALL_FUNCTION for it, is marked: that stage leaves it its values
+        const double w = d[4] * prm.sa_scale;
+        *sst_ptr(b, at, comp::SST_OMEGA) = w;
+        *mt_ptr(b, at, comp::MT_OMEGA) = w;
+        const int64_t i = ref < 0 ? -1 - ref : ct.n_col;
+        const bool kept = i < ct.n_col && ct.sa_class[i] == SA_GIVEN;
+        *mt_ptr(b, at, comp::MT_NUT) =
+            kept ? SST_KEPT : sst::eddy_viscosity(nt, w, *sst_ptr(b, at, comp::SST_SF));
+    }
     if (!with_f) return;
     double p0[3][3], p1[3][3], df[Q];
     for (int k = 0; k < 3; ++k) {
@@ -701,8 +811,13 @@ LBM_HD LBM_PART void kc3_collide(const wall::Table& t, const CTable& ct, const C
     lbm_comp_collision col;
     double nu_t;
     const bool sa_model = comp::sa_on(prm);
+    const bool sst_model = comp::sst_on(prm);
     const bool wall_law = (t.kind[i] & wall::KIND_WALL_LAW) != 0;
-    if (wall_law && (sa_model || prm.c_wale != 0.0)) {
+    // with the k-omega SST model the nodes that see the wall keep the wall law's eddy viscosity
+    // (CompWallSim::collide_node, turbulence.md 14.5)
+    const bool keeps = sst_model ? wall_law && ct.sa_class[i] == SA_GIVEN
+                                 : wall_law && (sa_model || prm.c_wale != 0.0);
+    if (keeps) {
         const double yp = t.wall_y[i] * b.w.u_tau[i] / b.nu_w[i];
         const double mu_w = b.rho_w[i] * b.nu_w[i];
         const double mu_t = mu_w * sqrt(rho / b.rho_w[i]) * (1.0 + wall::eddy_ratio(cp.law, yp)) -
@@ -715,6 +830,11 @@ LBM_HD LBM_PART void kc3_collide(const wall::Table& t, const CTable& ct, const C
     } else if (sa_model) {
         // the model's eddy viscosity in a node without a wall function (turbulence.md 4.1)
         nu_t = sa::eddy_viscosity(sa_load(b, prm, ref), nu);
+        ex.nu = nu + nu_t;
+        comp::collide_with(prm, f, ex, G, grho, true, x, out, col, false);
+    } else if (sst_model) {
+        // the model's eddy viscosity of the step
+        nu_t = prm.sa_scale * *mt_ptr(b, ref, comp::MT_NUT);
         ex.nu = nu + nu_t;
         comp::collide_with(prm, f, ex, G, grho, true, x, out, col, false);
     } else {
@@ -781,6 +901,58 @@ LBM_HD LBM_PART void kc3_collide(const wall::Table& t, const CTable& ct, const C
             sa::step(nu, x0, advected, nb, omega, d, cls == SA_CUBIC ? far : nullptr) /
             prm.sa_scale;
     }
+    // ==================== k-omega SST: begin (turbulence.md 14.4)
+    if (sst_model && ct.sa_class[i] >= SA_CUBIC && i < ct.n_own) {
+        // the step of k and omega (WallSim::sst_node_with) of a node that does not see the
+        // wall, from the copies of the step; a device's own nodes only, as for nu~ above
+        const uint8_t cls = ct.sa_class[i];
+        double own[3];
+        sst_load(b, prm, ref, own);
+        double advected[2], low[2], k6[6], w6[6], n6[6], kf[6], wf[6], nf[6];
+        if (cls == SA_UPWIND) {
+            // the six gradient neighbours; a wall face passes the node's own values
+            for (int k = 0; k < 6; ++k) {
+                double x6[3] = {own[0], own[1], own[2]};
+                if (t.grad_wall[6 * i + k] == wall::NO_WALL) {
+                    sst_load(b, prm, t.grad_ref[6 * i + k], x6);
+                }
+                k6[k] = x6[0];
+                w6[k] = x6[1];
+                n6[k] = x6[2];
+            }
+            comp::sst_advect_upwind(k6, w6, m.u, own, advected, low);
+        } else {
+            // a full cell: the only node of its cell, in a patch slot
+            const CellRef self = cell_of(ref);
+            double dep[3];
+            sa::departure(m.u, G, dep);
+            comp::sst_six(b.v, prm, self, 1, k6, w6, n6);
+            if (cls == SA_CUBIC) {
+                comp::sst_advect_cubic(b.v, prm, self, dep, own, advected, low);
+                comp::sst_six(b.v, prm, self, 2, kf, wf, nf);
+            } else {
+                comp::sst_advect_quadratic_at(b.v, prm, self, dep, own, advected, low);
+            }
+        }
+        sst::Node nd;
+        nd.nu = nu;
+        nd.k = own[0];
+        nd.omega = own[1];
+        nd.d = ct.sa_dist[i];
+        nd.sf = *sst_ptr(b, ref, comp::SST_SF) * comp::sst_rate_unit(prm);
+        nd.nut = own[2];
+        comp::sst_strain(G, nd.s2, nd.div);
+        // a node of the table is at the wall: no shielding function (turbulence.md 14.7)
+        nd.fd = 0.0;
+        const bool far = cls == SA_CUBIC;
+        const sst::Stepped next =
+            comp::sst_step_of(prm, nd, advected, low, k6, w6, n6, far ? kf : nullptr,
+                              far ? wf : nullptr, far ? nf : nullptr);
+        *nt_ptr(b, ref) = next.k;
+        *sst_ptr(b, ref, comp::SST_OMEGA) = next.omega * prm.sa_scale;
+        *sst_ptr(b, ref, comp::SST_SF) = next.sf * prm.sa_scale;
+    }
+    // ==================== k-omega SST: end
     // the work of the body force joins the node's E here, where w and u are those of the
     // collision: W V_b (force.md 2.3, F-D1). A copy node's E (T3) is replaced by the owner's in
     // the wall exchange after SWAP (8.11); nothing reads E before the ENERGY stage.
@@ -839,6 +1011,36 @@ LBM_HD LBM_PART void sa_ring_step(const CTable& ct, const CBuffers& b,
     comp::sa_store(b.v, prm, self, x1);
 }
 
+// ==================== k-omega SST: begin (turbulence.md 14.4)
+// The step of k and omega of ring cell r (WallSim::sst_node_with of a node that does not see the
+// wall): cubic as an ordinary cell, quadratic, or upwind over its six neighbours, which are all
+// nodes. fp64 on both paths.
+LBM_HD LBM_PART void sst_ring_step(const CTable& ct, const CBuffers& b,
+                                     const lbm_comp_params& prm, CellRef self, int64_t r,
+                                     const comp::Mac& m, const double* G, double nu) {
+    const uint8_t cls = ct.sa_ring[r];
+    if (cls == SA_CUBIC) {
+        comp::sst_store(b.v, prm, self, comp::sst_step_cubic(b.v, prm, self, m, G, nu));
+        return;
+    }
+    const double x[2] = {comp::sst_k(b.v, self), comp::sst_omega(b.v, prm, self)};
+    double advected[2], low[2], k6[6], w6[6], n6[6];
+    comp::sst_six(b.v, prm, self, 1, k6, w6, n6);
+    if (cls == SA_QUADRATIC) {
+        double dep[3];
+        sa::departure(m.u, G, dep);
+        comp::sst_advect_quadratic_at(b.v, prm, self, dep, x, advected, low);
+    } else {
+        comp::sst_advect_upwind(k6, w6, m.u, x, advected, low);
+    }
+    const sst::Node n =
+        comp::sst_node(b.v, prm, self, m.u, G, nu, comp::sa_distance(b.v, self));
+    comp::sst_store(b.v, prm, self,
+                    comp::sst_step_of(prm, n, advected, low, k6, w6, n6, nullptr, nullptr,
+                                      nullptr));
+}
+// ==================== k-omega SST: end
+
 // Ring cell r: the collision and push of step_comp.h (collide_cell) without the entropy step,
 // and the eddy viscosity the links of the cell use. On the integer path the collision and
 // push of comp_int.h's collide_cell, again without the entropy step.
@@ -857,8 +1059,10 @@ LBM_HD LBM_PART void kc3_ring(const CTable& ct, const CBuffers& b, const lbm_com
         s.theta = ex.theta;
         s.nu = ex.nu;
         const bool model = comp::sa_on(prm);
+        const bool two = comp::sst_on(prm);
         const double x0 = model ? comp::sa_value(b.v, prm, self) : 0.0;
         s.nu_t = model ? sa::eddy_viscosity(x0, ex.nu)
+                 : two ? comp::sst_nut(b.v, prm, self)
                        : (has_grad && prm.c_wale != 0.0) ? comp::wale_ref(G, prm.c_wale) : 0.0;
         s.zeta_a = ex.zeta_a;
         s.sigma = ex.sigma;
@@ -890,6 +1094,7 @@ LBM_HD LBM_PART void kc3_ring(const CTable& ct, const CBuffers& b, const lbm_com
         b.ring_nu_t[r] = col.nu_t;
         ci::record(b.v.range, flags);
         if (model && r < ct.ring_own) sa_ring_step(ct, b, prm, self, r, m, G, ex.nu, x0);
+        if (two && r < ct.ring_own) sst_ring_step(ct, b, prm, self, r, m, G, ex.nu);
         return;
     }
     double f[Q], out[Q], x[3];
@@ -908,6 +1113,15 @@ LBM_HD LBM_PART void kc3_ring(const CTable& ct, const CBuffers& b, const lbm_com
         col.nu_t = nu_t;
         // (a device's own ring cells only, as the table nodes)
         if (r < ct.ring_own) sa_ring_step(ct, b, prm, self, r, m, G, ex.nu, x0);
+    } else if (comp::sst_on(prm)) {
+        // the same with the k-omega SST model: the eddy viscosity of the step, then the step of
+        // k and omega of the cell's class
+        const double nu_t = comp::sst_nut(b.v, prm, self);
+        lbm_comp_extras exc = ex;
+        exc.nu = ex.nu + nu_t;
+        comp::collide_with(prm, f, exc, G, grho, has_grad, x, out, col, false);
+        col.nu_t = nu_t;
+        if (r < ct.ring_own) sst_ring_step(ct, b, prm, self, r, m, G, ex.nu);
     } else {
         comp::collide(prm, f, ex, G, grho, has_grad, x, out, col);
     }

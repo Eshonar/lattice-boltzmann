@@ -23,7 +23,9 @@ mod common;
 use common::{ColumnStress, out_file, plate_sim, tee};
 use lbm_core::force::Force;
 use lbm_ref::Params;
-use lbm_wall::{MixingLength, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallRule, sa};
+use lbm_wall::{
+    ColumnFluid, ColumnOptions, MenterSst, MixingLength, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallColumns, WallRule, sa, sst,
+};
 use std::io::Write;
 
 const KAPPA: f64 = 0.41;
@@ -76,6 +78,9 @@ enum RefModel {
     Mixing,
     /// Spalart-Allmaras without `f_t2` (`lbm_wall::sa`), `nu~ = free nu` in the stream.
     Sa { free: f64 },
+    /// k-omega SST (`lbm_wall::sst`) with `k` and `omega` of the stream at the leading edge.
+    /// `sustain`: the sustaining terms hold these values; without them the stream decays.
+    Sst { k: f64, omega: f64, sustain: bool },
 }
 
 /// Wall-resolved steady boundary layer with the eddy viscosity of `model` under the stream's
@@ -96,24 +101,65 @@ fn reference(
     // of a cell through the layer for it
     let (dy_max, y_fine) = match model {
         RefModel::Mixing => (f64::INFINITY, 0.0),
-        RefModel::Sa { .. } => (0.2, 70.0),
+        RefModel::Sa { .. } | RefModel::Sst { .. } => (0.2, 70.0),
     };
+    // LBM_REF_ROWS = "first,growth,largest": the rows of the wall columns instead (first row in
+    // wall units of u_tau = 0.04 U, growth of the spacing, largest spacing in cells), to see
+    // what their coarser rows do to a model
+    let rows: Option<Vec<f64>> = std::env::var("LBM_REF_ROWS").ok().map(|v| v.split(',').map(|x| x.parse().unwrap()).collect());
+    if let Some(r) = &rows {
+        y[1] = r[0] * nu / (0.04 * u0);
+    }
     while *y.last().unwrap() < 140.0 {
         let n = y.len();
         let mut dy = (y[n - 1] - y[n - 2]) * 1.04;
         if y[n - 1] < y_fine {
             dy = dy.min(dy_max);
         }
+        if let Some(r) = &rows {
+            dy = ((y[n - 1] - y[n - 2]) * r[1]).min(r[2]);
+        }
         y.push(y[n - 1] + dy);
     }
     let jn = y.len();
     let mut nt = match model {
-        RefModel::Mixing => vec![0.0; jn],
+        RefModel::Mixing | RefModel::Sst { .. } => vec![0.0; jn],
         RefModel::Sa { free } => {
             let mut v = vec![free * nu; jn];
             v[0] = 0.0;
             v
         }
+    };
+    // k and omega of the SST model: the stream's values, at the wall k = 0 and Menter's omega
+    let (mut kk, mut ww) = match model {
+        RefModel::Sst { k, omega, .. } => {
+            let (mut a, mut b) = (vec![k; jn], vec![omega; jn]);
+            a[0] = 0.0;
+            b[0] = sst::wall_omega(nu, y[1]);
+            (a, b)
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    let ambient = match model {
+        RefModel::Sst { k, omega, sustain: true } => sst::Ambient { k, omega, cd_min: 1.0e-30 },
+        _ => sst::Ambient { k: 0.0, omega: 0.0, cd_min: 1.0e-30 },
+    };
+    // the eddy viscosity of the SST model in every row from `k`, `omega` and the velocity, with
+    // the blending functions and the cross diffusion of the row
+    let sst_rows = |u: &[f64], k: &[f64], w: &[f64]| {
+        let (mut t, mut f1, mut cross) = (vec![0.0; jn], vec![1.0; jn], vec![0.0; jn]);
+        for j in 1..jn - 1 {
+            let h2 = y[j + 1] - y[j - 1];
+            let shear = ((u[j + 1] - u[j - 1]) / h2).abs();
+            let gkgw = (k[j + 1] - k[j - 1]) * (w[j + 1] - w[j - 1]) / (h2 * h2);
+            let b = sst::blend(nu, k[j], w[j], y[j], gkgw, ambient.cd_min);
+            t[j] = sst::eddy_viscosity(k[j], w[j], shear * b.f2);
+            f1[j] = b.f1;
+            cross[j] = (1.0 - b.f1) * b.cross;
+        }
+        t[jn - 1] = k[jn - 1] / w[jn - 1];
+        f1[jn - 1] = f1[jn - 2];
+        (t, f1, cross)
     };
     let mut uu: Vec<f64> = y.iter().map(|&yy| u0 * (yy / 0.05).min(1.0)).collect();
     uu[0] = 0.0;
@@ -155,7 +201,11 @@ fn reference(
                     l * l * dudy.abs()
                 }
                 RefModel::Sa { .. } => sa::eddy_viscosity(nt[j], nu),
+                RefModel::Sst { .. } => 0.0,
             };
+        }
+        if let RefModel::Sst { .. } = model {
+            nut = sst_rows(&uu, &kk, &ww).0;
         }
         let acc = s.accel(x_le + x + 0.5 * dx);
         let ue_new = s.speed(x_le + x + dx);
@@ -246,6 +296,97 @@ fn reference(
                 }
             }
             nt = lag;
+        }
+        if let RefModel::Sst { .. } = model {
+            // k and omega with the new velocity: implicit along x and across the layer, the
+            // sources of the model (`docs/spec/turbulence.md` 14.3) about the last sweep. The
+            // destruction of omega is a Newton step, and the sweeps are damped as above.
+            let sweeps: usize = std::env::var("LBM_REF_SWEEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+            let (mut lk, mut lw) = (kk.clone(), ww.clone());
+            let (mut sk, mut sw) = (vec![0.0; jn], vec![0.0; jn]);
+            let top = jn - 1;
+            for _ in 0..sweeps {
+                let (t, f1, cross) = sst_rows(&un, &lk, &lw);
+                // the stream above the layer: nothing but the decay and the sustaining terms
+                let rate = ue_new / dx;
+                let k_top = (rate * kk[top] + sst::BETA_STAR * ambient.omega * ambient.k) / (rate + sst::BETA_STAR * lw[top]);
+                let b2 = sst::BETA_2;
+                let w_top = (rate * ww[top] + b2 * lw[top] * lw[top] + b2 * ambient.omega * ambient.omega)
+                    / (rate + 2.0 * b2 * lw[top]);
+                for (omega_eq, sol) in [(false, &mut sk), (true, &mut sw)] {
+                    let old = if omega_eq { &ww } else { &kk };
+                    d[0] = old[0];
+                    b[0] = 1.0;
+                    c[0] = 0.0;
+                    a[top] = 0.0;
+                    b[top] = 1.0;
+                    d[top] = if omega_eq { w_top } else { k_top };
+                    for j in 1..top {
+                        let (dym, dyp) = (y[j] - y[j - 1], y[j + 1] - y[j]);
+                        let h = 0.5 * (y[j + 1] - y[j - 1]);
+                        let sigma = |r: usize| {
+                            if omega_eq {
+                                sst::SIGMA_W2 + f1[r] * (sst::SIGMA_W1 - sst::SIGMA_W2)
+                            } else {
+                                sst::SIGMA_K2 + f1[r] * (sst::SIGMA_K1 - sst::SIGMA_K2)
+                            }
+                        };
+                        let cp = (nu + 0.5 * (sigma(j) * t[j] + sigma(j + 1) * t[j + 1])) / (dyp * h);
+                        let cm = (nu + 0.5 * (sigma(j) * t[j] + sigma(j - 1) * t[j - 1])) / (dym * h);
+                        let conv = vv[j] / (y[j + 1] - y[j - 1]);
+                        let ui = un[j].max(1e-6 * u0);
+                        let shear = ((un[j + 1] - un[j - 1]) / (y[j + 1] - y[j - 1])).abs();
+                        let s2 = shear * shear;
+                        let limit = sst::P_LIMIT * sst::BETA_STAR * lw[j];
+                        a[j] = -cm - conv;
+                        c[j] = -cp + conv;
+                        b[j] = ui / dx + cp + cm;
+                        d[j] = ui * old[j] / dx;
+                        if omega_eq {
+                            let beta = sst::BETA_2 + f1[j] * (sst::BETA_1 - sst::BETA_2);
+                            let gamma = sst::GAMMA_2 + f1[j] * (sst::GAMMA_1 - sst::GAMMA_2);
+                            // k / nu_t = max(omega, S F2 / a1), which has a value where k = 0
+                            let r = if t[j] > 0.0 { lk[j] / t[j] } else { lw[j] };
+                            b[j] += 2.0 * beta * lw[j];
+                            d[j] += gamma * s2.min(limit * r) + beta * lw[j] * lw[j] + beta * ambient.omega * ambient.omega;
+                            if cross[j] > 0.0 {
+                                d[j] += cross[j];
+                            } else {
+                                b[j] -= cross[j] / lw[j];
+                            }
+                        } else {
+                            b[j] += sst::BETA_STAR * lw[j];
+                            d[j] += (t[j] * s2).min(limit * lk[j]) + sst::BETA_STAR * ambient.omega * ambient.k;
+                        }
+                    }
+                    // LBM_REF_SUBLAYER = r: the rows below y+ = r (with u_tau = 0.04 U) hold the
+                    // solution of the viscous sublayer, omega = 6 nu / (beta_1 y^2)
+                    if let (true, Some(r)) = (omega_eq, std::env::var("LBM_REF_SUBLAYER").ok().and_then(|v| v.parse::<f64>().ok())) {
+                        for j in 1..top {
+                            if y[j] < r * nu / (0.04 * u0) {
+                                (a[j], b[j], c[j]) = (0.0, 1.0, 0.0);
+                                d[j] = 6.0 * nu / (sst::BETA_1 * y[j] * y[j]);
+                            }
+                        }
+                    }
+                    for j in 1..jn {
+                        let m = a[j] / b[j - 1];
+                        b[j] -= m * c[j - 1];
+                        d[j] -= m * d[j - 1];
+                    }
+                    sol[top] = d[top] / b[top];
+                    for j in (0..top).rev() {
+                        sol[j] = ((d[j] - c[j] * sol[j + 1]) / b[j]).max(0.0);
+                    }
+                }
+                for j in 0..jn {
+                    lk[j] = 0.5 * (lk[j] + sk[j]);
+                    lw[j] = 0.5 * (lw[j] + sw[j]);
+                }
+            }
+            kk = lk;
+            ww = lw;
+            nut = sst_rows(&un, &kk, &ww).0;
         }
         uu = un;
         x += dx;
@@ -485,18 +626,113 @@ fn the_sa_reference_matches_the_public_flat_plate() {
     assert!(worst < 0.01, "{worst}");
 }
 
+/// The stream of the public SST plate at the leading edge: `k = 1.125 U^2 / Re_L` and
+/// `omega = 125 U / L` at the inflow face a third of `L` ahead of the plate, decayed over that
+/// third as the model without sustaining terms decays in a uniform stream.
+fn public_sst_stream(u: f64, l: f64, re_l: f64) -> (f64, f64) {
+    let (k0, w0) = (1.125 * u * u / re_l, 125.0 * u / l);
+    let w = w0 / (1.0 + sst::BETA_2 * w0 * (l / 3.0) / u);
+    (k0 * (w / w0).powf(sst::BETA_STAR / sst::BETA_2), w)
+}
+
 #[test]
-#[ignore = "half an hour; LBM_ADVERSE=wale|mixing|sa|sa-ddes|sa-blend|sa-aligned; writes runs/wall/adverse_<model>.txt"]
+fn the_sst_reference_matches_the_public_flat_plate() {
+    // The wall-resolved solution with the k-omega SST model on the plate without a pressure
+    // gradient, against the verification case of the NASA Turbulence Modeling Resource (2D
+    // zero pressure gradient flat plate, Mach 0.2, Re 5e6 per unit length; finest grid
+    // 545 x 385 of CFL3D, `cf_plate_sstv.dat` and `find_peak_mut_sstv.dat`, read 2026-12-22).
+    // Those results are of the version SST-Vm: the production from the vorticity, the constants
+    // of 1994. In a thin layer the vorticity is the strain rate, and the constants of 2003
+    // differ in the production of omega by 0.4 % (5/9 for 0.5532). Here the Reynolds number per
+    // cell is 5000, so x = 1 there is 1000 cells.
+    let s = Stream { u_m: 0.1, x0: 0.0, g: 0.0 };
+    let nu = 2.0e-5;
+    let (k, omega) = public_sst_stream(s.u_m, 1000.0, 5.0e6);
+    println!("stream at the leading edge: k / U^2 {:.3e}, omega L / U {:.2}, nu_t / nu {:.5}", k / 0.01, omega * 1.0e4, k / omega / nu);
+    let (r, separated) = reference(&s, nu, 40.0, 1000, RefModel::Sst { k, omega, sustain: false });
+    assert!(separated.is_none());
+    println!("x - x_le   Cf local   (TMR)      delta99  delta*  theta   H     nu_t/nu max");
+    let tmr_cf = [
+        (0.105700091, 3.792765085e-3),
+        (0.257120997, 3.284734674e-3),
+        (0.529825449, 2.939776983e-3),
+        (0.868228912, 2.734008478e-3),
+        (0.970084071, 2.690853551e-3),
+    ];
+    let mut worst = 0.0f64;
+    for (x, cf) in tmr_cf {
+        let k = (x * 1000.0f64).round() as usize;
+        let st = &r[k];
+        println!(
+            "{k:7}   {:.6}   {cf:.6}   {:6.2}  {:6.3}  {:5.3}  {:.3}   {:.1}",
+            st.cf_local,
+            st.delta99,
+            st.delta_star,
+            st.theta,
+            st.delta_star / st.theta,
+            st.nut_max
+        );
+        if x > 0.2 {
+            worst = worst.max((st.cf_local / cf - 1.0).abs());
+        }
+    }
+    // the profile in wall units at half a cell and a cell and a half, against the log law
+    for k in [257usize, 530, 970] {
+        let st = &r[k];
+        let ut = (0.5 * st.cf_local).sqrt() * s.u_m;
+        let line: Vec<String> = [0usize, 1, 3]
+            .iter()
+            .map(|&j| {
+                let yp = (j as f64 + 0.5) * ut / nu;
+                let up = st.profile[j] * s.u_m / ut;
+                format!(
+                    "y+ {yp:.0}: u+ {up:.3} (log law B = {:.2}), nu_t/(kappa u_tau y) {:.3}",
+                    up - yp.ln() / KAPPA,
+                    st.nut_profile[j] * nu / (KAPPA * ut * (j as f64 + 0.5))
+                )
+            })
+            .collect();
+        println!("SST {k}: Cf {:.6}  {}", st.cf_local, line.join("; "));
+    }
+    // largest eddy viscosity of the profile over the molecular one
+    let tmr_peak = [(0.51949, 131.09), (0.98547, 224.33)];
+    for (x, peak) in tmr_peak {
+        let k = (x * 1000.0f64).round() as usize;
+        println!("{k:7}   nu_t/nu max {:.1} (TMR {peak})", r[k].nut_max);
+        assert!((r[k].nut_max / peak - 1.0).abs() < 0.03, "{} {peak}", r[k].nut_max);
+    }
+    println!("largest |Cf / TMR - 1| behind Re_x = 1e6: {worst:.4}");
+    assert!(worst < 0.01, "{worst}");
+    // with the sustaining terms and the stream values of the spec (k = 1e-6 U^2,
+    // omega = 5 U / L): the same layer
+    let amb = sst::Ambient::of_stream(s.u_m, 1000.0, 1.0e-30);
+    let (q, _) = reference(&s, nu, 40.0, 1000, RefModel::Sst { k: amb.k, omega: amb.omega, sustain: true });
+    for k in [257usize, 530, 970] {
+        println!("sustained stream {k}: Cf {:.6} against {:.6}, nu_t/nu max {:.1} against {:.1}", q[k].cf_local, r[k].cf_local, q[k].nut_max, r[k].nut_max);
+        assert!((q[k].cf_local / r[k].cf_local - 1.0).abs() < 0.01);
+    }
+}
+
+#[test]
+#[ignore = "half an hour; LBM_ADVERSE=wale|mixing|sa|sa-ddes|sa-blend|sa-aligned|sst|sst-ddes (LBM_ADVERSE_SHIELD: its strength), LBM_ADVERSE_COLUMNS=1 for the wall columns; writes runs/wall/adverse_<model>.txt"]
 fn plate_under_a_pressure_gradient() {
     let model = std::env::var("LBM_ADVERSE").unwrap_or_else(|_| "wale".into());
     let sa_outer = match model.as_str() {
-        "wale" | "mixing" => None,
+        "wale" | "mixing" | "sst" | "sst-ddes" => None,
         "sa" => Some(SaOuter::Rans),
         "sa-ddes" => Some(SaOuter::Ddes),
         "sa-blend" => Some(SaOuter::BlendWale),
         "sa-aligned" => Some(SaOuter::DdesAligned),
-        _ => panic!("LBM_ADVERSE=wale|mixing|sa|sa-ddes|sa-blend|sa-aligned"),
+        _ => panic!("LBM_ADVERSE=wale|mixing|sa|sa-ddes|sa-blend|sa-aligned|sst|sst-ddes"),
     };
+    // the k-omega SST model (`docs/spec/turbulence.md` 14), as DDES with the strength of the
+    // kernels' shielding or LBM_ADVERSE_SHIELD (14.7); the wall columns
+    // (`docs/spec/wall_column.md`) with the rows of a run
+    let sst_on = model == "sst" || model == "sst-ddes";
+    let shield_given: Option<f64> = std::env::var("LBM_ADVERSE_SHIELD").ok().map(|v| v.parse().expect("LBM_ADVERSE_SHIELD"));
+    let sst_shield = (model == "sst-ddes").then(|| shield_given.unwrap_or(sst::C_SHIELD_ALIGNED));
+    let columns = std::env::var("LBM_ADVERSE_COLUMNS").is_ok_and(|v| v == "1");
+    assert!(!columns || sst_on || sa_outer.is_some(), "the wall columns need a turbulence model");
     let parts: usize = std::env::var("LBM_ADVERSE_PARTS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -509,8 +745,12 @@ fn plate_under_a_pressure_gradient() {
     let (s, nu, nx, ny, x_le) = (c.stream, c.nu, c.nx, c.ny, c.x_le);
     let cells = nx - x_le as usize - 10;
     // the wall-resolved solution with the model of the run (the mixing length for WALE)
+    // the stream of the k-omega SST model: the values of the spec for the compared plate
+    let ambient = sst::Ambient::of_stream(s.u_m, c.measured as f64, 1.0e-10 * (s.u_m / c.measured as f64).powi(2));
     let ref_model = if sa_outer.is_some() {
         RefModel::Sa { free: 3.0 }
+    } else if sst_on {
+        RefModel::Sst { k: ambient.k, omega: ambient.omega, sustain: true }
     } else {
         RefModel::Mixing
     };
@@ -542,6 +782,16 @@ fn plate_under_a_pressure_gradient() {
     });
     if let Some((m, _)) = mirror {
         tag.push_str(&format!("_mirror{m:.2}"));
+    }
+    if let (Some(v), Some(_)) = (shield_given, sst_shield) {
+        tag.push_str(&format!("_shield{v:.0}"));
+    }
+    if columns {
+        tag.push_str("_wallcolumns");
+    }
+    // a name of the run's own, for runs that are compared with each other
+    if let Ok(v) = std::env::var("LBM_ADVERSE_NAME") {
+        tag.push_str(&format!("_{v}"));
     }
     let mut f = out_file(&format!("adverse_{model}{tag}.txt"));
     tee(
@@ -635,6 +885,41 @@ fn plate_under_a_pressure_gradient() {
             ),
         );
     }
+    if sst_on {
+        let distance = Box::new(move |p: [f64; 3]| (x_le - p[0]).max(0.0).hypot(p[1] - y_wall));
+        sim.set_sst(Some(MenterSst { distance, ambient, shield: sst_shield }));
+        if let Some(c) = sst_shield {
+            tee(&mut f, &format!("DDES: f_d = 1 - tanh((C beta r_d)^3) with C = {c}, C_DES {} and {}", sst::C_DES_1, sst::C_DES_2));
+        }
+        let n = sim.sa_classes();
+        tee(
+            &mut f,
+            &format!(
+                "k-omega SST, stream k / U_m^2 {:.1e}, omega {:.3e} per step (nu_t / nu {:.2}): {} nodes with a given value, {} cubic, {} quadratic, {} upwind",
+                ambient.k / (s.u_m * s.u_m),
+                ambient.omega,
+                ambient.k / ambient.omega / nu,
+                n[0],
+                n[1],
+                n[2],
+                n[3]
+            ),
+        );
+    }
+    if columns {
+        // the rows of a run (`lbm-sim`): 8 cells high, the first at y+ = 0.2 for a friction
+        // velocity of 4 % of the stream, growth 1.3
+        let opt = ColumnOptions {
+            height: 8.0,
+            first: 0.2 * nu / (0.04 * s.u_m),
+            grow: 1.3,
+            free_stream: 3.0,
+            sst: sst_on.then_some(ambient),
+        };
+        let col = WallColumns::new(sim.geometry(), ColumnFluid::Incompressible(nu), opt);
+        tee(&mut f, &format!("wall columns: {} of {} rows, {} walls without one", col.sites.len(), col.rows(), col.skipped));
+        sim.set_columns(Some(col));
+    }
     // (column, row) -> node
     let geo = sim.geometry();
     let mut node = vec![u32::MAX; nx * ny];
@@ -717,6 +1002,8 @@ fn plate_under_a_pressure_gradient() {
                 if sa_outer.is_some() {
                     sa_mean[k][0] += sim.nu_tilde()[node[k] as usize];
                     sa_mean[k][1] += sim.shielding()[node[k] as usize];
+                } else if sst_shield.is_some() {
+                    sa_mean[k][1] += sim.shielding()[node[k] as usize];
                 }
             }
         }
@@ -767,6 +1054,30 @@ fn plate_under_a_pressure_gradient() {
                     );
                 }
             }
+        }
+    }
+    if let Some(col) = sim.columns() {
+        // the rows of the wall columns as they are at the end, and how much of each cell under
+        // them is of the layer (`docs/spec/wall_column.md` 4.2)
+        let mut h = out_file(&format!("adverse_{model}{tag}_rows.txt"));
+        let _ = writeln!(h, "# x - x_le of the site  row  height  u  second number of the row over nu (nu~, or k)");
+        let mut order: Vec<usize> = (0..col.sites.len()).collect();
+        order.sort_by(|&a, &b| col.sites[a].x[0].total_cmp(&col.sites[b].x[0]));
+        for s in order {
+            for k in 0..col.rows() {
+                let (u, t) = if sst_on {
+                    let (u, t) = col.row_sst(s, k);
+                    (u, t[0])
+                } else {
+                    col.row(s, k)
+                };
+                let _ = writeln!(h, "{:.3} {k} {:.5} {:.7e} {:.5e}", col.sites[s].x[0] - x_le, col.y[k], u[0].hypot(u[1]), t / nu);
+            }
+        }
+        let mut h = out_file(&format!("adverse_{model}{tag}_layer.txt"));
+        let _ = writeln!(h, "# column  row above the wall  part of the layer  velocity taken from the columns in the last step (x, y)");
+        for (c, b) in col.cells().iter().zip(col.back()) {
+            let _ = writeln!(h, "{} {} {:.5} {:.5e} {:.5e}", c.cell[0], c.cell[1] - row0 as i32, b[5], b[0], b[1]);
         }
     }
     let mut g = out_file(&format!("adverse_{model}{tag}_columns.txt"));

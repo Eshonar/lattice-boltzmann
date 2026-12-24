@@ -34,6 +34,7 @@ use crate::force::{
 use crate::params::{CompParams, DefectScheme, EnergyScheme};
 use crate::sa::{eddy_viscosity, floor0};
 use crate::sim::sensor_of;
+use crate::sst;
 use crate::thermo::{
     ENERGY_NONE, energy_to_f64, energy_to_fix_checked, kinematic_viscosity, kinetic_energy,
     rho_pow, theta_from_internal,
@@ -61,6 +62,23 @@ pub struct LevelParams {
     /// the eddy viscosity of a cell's `nu~` takes the place of WALE in the rates of
     /// [`rebuild_about`], and the transfers carry `nu~`. `None`: no model.
     pub sa: Option<f64>,
+    /// The model of `sa` is the k-omega SST model (`docs/spec/turbulence.md` 14.8): `sa` is the
+    /// factor of its stored rates (`omega` and `S F2` of level `l` are stored `2^l` times),
+    /// [`CellState::nt`] is the eddy viscosity of the cell, and the transfers carry `k`, `omega`
+    /// and `S F2`. Read only with `sa`.
+    pub sst: bool,
+}
+
+impl LevelParams {
+    /// `sa_scale` of the Spalart-Allmaras model, if that is the model of the level.
+    fn sa_scale(&self) -> Option<f64> {
+        if self.sst { None } else { self.sa }
+    }
+
+    /// The factor of the stored rates of the k-omega SST model, if that is the model.
+    fn sst_scale(&self) -> Option<f64> {
+        if self.sst { self.sa } else { None }
+    }
 }
 
 /// Macroscopic state of one cell and its gradients, in the lattice units of its level. `u`
@@ -74,8 +92,9 @@ pub struct CellState {
     pub grad_u: [[f64; 3]; 3],
     pub grad_rho: [f64; 3],
     pub grad_theta: [f64; 3],
-    /// `nu~` of the Spalart-Allmaras model in the lattice units of the level; read only with
-    /// [`LevelParams::sa`].
+    /// `nu~` of the Spalart-Allmaras model in the lattice units of the level, or with the
+    /// k-omega SST model ([`LevelParams::sst`]) the eddy viscosity of the cell in the same
+    /// units; read only with [`LevelParams::sa`].
     pub nt: f64,
 }
 
@@ -183,10 +202,13 @@ pub fn rebuild_about(
     let g = &s.grad_u;
 
     // rates of the first collision; with the Spalart-Allmaras model the eddy viscosity of the
-    // cell's nu~ in place of WALE, as the collision of the cell takes it (turbulence.md 9.5)
+    // cell's nu~ in place of WALE, as the collision of the cell takes it (turbulence.md 9.5),
+    // with the k-omega SST model the eddy viscosity the cell carries (14.8)
     let nu_mol = kinematic_viscosity(par, rho, theta);
-    let nu_t = if lv.sa.is_some() {
+    let nu_t = if lv.sa_scale().is_some() {
         eddy_viscosity(s.nt, nu_mol)
+    } else if lv.sst_scale().is_some() {
+        s.nt
     } else if lv.use_grad && par.base.c_wale != 0.0 {
         wale(g, par.base.c_wale)
     } else {
@@ -357,6 +379,34 @@ fn interpolate(val: &[f64; STENCIL], w: &[([f64; 4], [f64; 4]); 3]) -> (f64, [f6
     (v, [dx, dy, dz])
 }
 
+/// `v` held between the least and the greatest of the eight stencil values about the fine
+/// centre (indices 1 and 2 of every axis; `comp_inner_bound` of `lbm/comp_level.h`): the
+/// interpolant of a positive quantity stays positive.
+fn inner_bound(val: &[f64; STENCIL], v: f64) -> f64 {
+    let mut lo = val[1 + 4 + 16];
+    let mut hi = lo;
+    for z in 1..3 {
+        for y in 1..3 {
+            for x in 1..3 {
+                let c = val[x + 4 * y + 16 * z];
+                if c < lo {
+                    lo = c;
+                }
+                if c > hi {
+                    hi = c;
+                }
+            }
+        }
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
 /// What the coarse level gives one ghost cell (spec 15.3).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProlongInput {
@@ -374,9 +424,16 @@ pub struct ProlongInput {
     /// The stored `nu~` of the Spalart-Allmaras model (lattice units of level 0) of the stencil
     /// cells, read only with the model of the fine level ([`LevelParams::sa`]) and a whole
     /// stencil: the sixth quantity of the kernels' stencil (`docs/spec/turbulence.md` 9.5).
+    /// With the k-omega SST model ([`LevelParams::sst`]) the stored `k`.
     pub nt: [f64; STENCIL],
     /// The same of the coarse cell that holds the fine cell.
     pub nt_holder: f64,
+    /// The stored `omega` and eddy viscosity of the k-omega SST model (lattice units of level
+    /// 0) of the stencil cells at time t, read only with that model of the fine level: the
+    /// seventh and eighth quantity of the kernels' stencil (`docs/spec/turbulence.md` 14.8).
+    pub sst: [[f64; STENCIL]; 2],
+    /// The same of the coarse cell that holds the fine cell.
+    pub sst_holder: [f64; 2],
 }
 
 /// A ghost cell made by [`prolong_cell`].
@@ -390,8 +447,28 @@ pub struct Prolonged {
     /// the fine centre).
     pub from_stencil: bool,
     /// Stored `nu~` of the cell (lattice units of level 0): the interpolant or the holder's
-    /// value, not below zero; 0 without the model.
+    /// value, not below zero; 0 without the model. With the k-omega SST model the stored `k`
+    /// of [`prolong_sst`].
     pub nt: f64,
+    /// Stored `omega` and `S F2` of the cell with the k-omega SST model ([`prolong_sst`]); 0
+    /// otherwise.
+    pub sst: [f64; 2],
+}
+
+/// The stored `k`, `omega` and `S F2` of a ghost cell with the k-omega SST model
+/// (`docs/spec/turbulence.md` 14.8). `k`, `omega` and the eddy viscosity are the interpolants
+/// of the stencil the five quantities took (`from_stencil`), each held between the values of
+/// the eight coarse cells about the fine centre, so that `omega` stays above zero; else the
+/// holder's values. `S F2` is the one that gives the cell that eddy viscosity
+/// ([`sst::limit_of`]), which is not above `k / omega`.
+pub fn prolong_sst(inp: &ProlongInput, from_stencil: bool) -> [f64; 3] {
+    let [k, omega, nu_t] = if from_stencil {
+        let w = inp.high.map(prolong_weights);
+        [&inp.nt, &inp.sst[0], &inp.sst[1]].map(|st| inner_bound(st, interpolate(st, &w).0))
+    } else {
+        [inp.nt_holder, inp.sst_holder[0], inp.sst_holder[1]]
+    };
+    [k, omega, sst::limit_of(k, nu_t)]
 }
 
 /// The state of a ghost cell (spec 15.3) in the fine level's units: `drho`, `u` and `A` of the
@@ -424,13 +501,18 @@ pub fn prolong_state(
     }
     // nu~ of the Spalart-Allmaras model (turbulence.md 9.5): the interpolant of the stencil
     // the five quantities took, or the holder's value with theirs, not below zero, in the
-    // lattice units of the fine level
-    let nt = match fine.sa {
-        Some(scale) => {
+    // lattice units of the fine level. With the k-omega SST model the eddy viscosity of the
+    // cell's stored values (14.8) in those units.
+    let nt = match (fine.sa, fine.sst) {
+        (Some(scale), false) => {
             let stored = if from_stencil { interpolate(&inp.nt, &w).0 } else { inp.nt_holder };
             scale * floor0(stored)
         }
-        None => 0.0,
+        (Some(scale), true) => {
+            let [k, omega, sf] = prolong_sst(inp, from_stencil);
+            scale * sst::eddy_viscosity(k, omega, sf)
+        }
+        (None, _) => 0.0,
     };
     // fine lattice units: a fine cell is half a coarse cell
     let mut s = CellState {
@@ -491,14 +573,17 @@ pub fn prolong_cell(
 ) -> Prolonged {
     let (s, a, from_stencil, w) = prolong_state(fine, coarse, inp);
     let src = defect_source(fine, &s);
+    let two = if fine.sst_scale().is_some() { prolong_sst(inp, from_stencil) } else { [0.0; 3] };
     Prolonged {
         f: rebuild_about(lat, fine, &s, &w, &src),
         a,
         from_stencil,
-        nt: match fine.sa {
-            Some(scale) => s.nt / scale,
-            None => 0.0,
+        nt: match (fine.sa, fine.sst) {
+            (Some(scale), false) => s.nt / scale,
+            (Some(_), true) => two[0],
+            (None, _) => 0.0,
         },
+        sst: [two[1], two[2]],
     }
 }
 
@@ -554,8 +639,12 @@ pub struct Children {
     /// Centre of the covered (coarse) cell in level-0 cells (force.md 2.4), read only with
     /// `LBM_FORCE_FIELD`; the children lie a quarter of a coarse cell off it.
     pub x: [f64; 3],
-    /// Stored `nu~` of the children, read only with the model of the coarse level.
+    /// Stored `nu~` of the children, read only with the model of the coarse level; with the
+    /// k-omega SST model their stored `k`.
     pub nt: [f64; OCTANTS],
+    /// Stored `omega` and `S F2` of the children, read only with the k-omega SST model of the
+    /// coarse level.
+    pub sst: [[f64; OCTANTS]; 2],
 }
 
 /// A covered cell made by [`restrict_cell`].
@@ -569,8 +658,11 @@ pub struct Restricted {
     /// The temperature ratio the distribution was built with (the macroscopic pass's choice
     /// from `e` and `a`).
     pub theta: f64,
-    /// Stored `nu~`: the mass-weighted mean of the fluid children; 0 without the model.
+    /// Stored `nu~` (`k` with the k-omega SST model): the mass-weighted mean of the fluid
+    /// children; 0 without the model.
     pub nt: f64,
+    /// Stored `omega` and `S F2` with the k-omega SST model: the same mean; 0 otherwise.
+    pub sst: [f64; 2],
 }
 
 /// Fine to coarse (spec 15.4): density averaged, velocity mass-weighted, `E` and `r` summed
@@ -677,9 +769,16 @@ pub fn restrict_cell(
     let a = restrict_entropy(&drho_f, &ch.a, &ch.fluid);
     // nu~ (turbulence.md 9.5): the mass-weighted mean of the fluid children, as A
     let nt = if coarse.sa.is_some() { restrict_entropy(&drho_f, &ch.nt, &ch.fluid) } else { 0.0 };
-    s.nt = match coarse.sa {
-        Some(scale) => scale * nt,
-        None => 0.0,
+    // omega and S F2 of the k-omega SST model the same way (turbulence.md 14.8); the covered
+    // cell carries the eddy viscosity of the three means
+    let two = match coarse.sst_scale() {
+        Some(_) => [0, 1].map(|j| restrict_entropy(&drho_f, &ch.sst[j], &ch.fluid)),
+        None => [0.0; 2],
+    };
+    s.nt = match (coarse.sa, coarse.sst) {
+        (Some(scale), false) => scale * nt,
+        (Some(scale), true) => scale * sst::eddy_viscosity(nt, two[0], two[1]),
+        (None, _) => 0.0,
     };
     s.theta = theta_of(&coarse.par, 1.0 + s.drho, &w_c, e, a);
     // gradients in coarse cell units: (sum over the upper four - sum over the lower four) / 2
@@ -718,6 +817,7 @@ pub fn restrict_cell(
         a,
         theta: s.theta,
         nt,
+        sst: two,
     })
 }
 

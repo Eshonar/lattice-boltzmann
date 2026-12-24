@@ -20,12 +20,15 @@ struct lbm_wall_comp_gpu {
     lbm::wall_comp::CTable ctable;   // device pointers
     std::vector<void*> owned;        // every device allocation
     uint64_t bytes = 0;              // and their bytes (amr_pool.md 14.49, C-D79)
-    // secondary nodes: F [S][27] ([cur] is the source), M [S][8], A, E, nu~
+    // secondary nodes: F [S][27] ([cur] is the source), M [S][8], A, E, nu~, and omega and S F2
+    // of the k-omega SST model [S][2] with their copies of the step [S][2]
     double* s[2] = {nullptr, nullptr};
     double* sm = nullptr;
     double* sa = nullptr;
     int64_t* se = nullptr;
     double* snt = nullptr;
+    double* ssst = nullptr;
+    double* smt = nullptr;
     // AA mode: F of every table node in node order, [n][27] each, [cur] is the source
     double* nf[2] = {nullptr, nullptr};
     double *post = nullptr, *refl = nullptr, *u_tau = nullptr, *t_dir = nullptr, *x = nullptr,
@@ -127,6 +130,8 @@ int create_level(int32_t device, const lbm_wall_table* table, const lbm_wall_com
     if (rc == LBM_OK) rc = dev_alloc(*w, &w->sm, sec * wc::MC);
     if (rc == LBM_OK) rc = dev_alloc(*w, &w->sa, sec);
     if (rc == LBM_OK) rc = dev_alloc(*w, &w->snt, sec);
+    if (rc == LBM_OK) rc = dev_alloc(*w, &w->ssst, sec * 2);
+    if (rc == LBM_OK) rc = dev_alloc(*w, &w->smt, sec * 2);
     if (rc == LBM_OK) {
         const std::vector<int64_t> none(sec, lbm::comp::ENERGY_NONE);
         rc = dev_upload(*w, &w->se, none.data(), sec);
@@ -214,11 +219,14 @@ wc::CBuffers buffers_view(const lbm_wall_comp_gpu& w, const lbm_comp_view& on) {
     x.sf_refl = w.sf_refl;
     x.sf_phi = w.sf_phi;
     b.v = lbm::comp::View{on.f_src, on.f_dst,     on.m,     on.a,      on.e,  on.flux,
-                          on.nbr,   on.wall_mask, on.range, on.origin, on.nt, on.dist};
+                          on.nbr,   on.wall_mask, on.range, on.origin, on.nt, on.dist,
+                          on.sst,   on.mt};
     b.s_m = w.sm;
     b.s_a = w.sa;
     b.s_e = w.se;
     b.s_nt = w.snt;
+    b.s_sst = w.ssst;
+    b.s_mt = w.smt;
     b.tau_w = w.tau_w;
     b.rho_w = w.rho_w;
     b.nu_w = w.nu_w;
@@ -274,10 +282,12 @@ struct DevAccess {
     double* sa;
     int64_t* se;
     double* snt;
+    double* ssst;
     double* m;
     double* a;
     int64_t* e;
     double* nt;
+    double* sst;
 
     __device__ double* f_node(int dst, int64_t i, int q) const {
         if (aa) return sf[dst] + (size_t)lbm::Q * i + q;
@@ -302,6 +312,11 @@ struct DevAccess {
         const int64_t ref = node_slot[i];
         return ref < 0 ? snt + (-1 - ref) : nt + ref;
     }
+    // omega (k = 0) or S F2 (k = 1) of the k-omega SST model
+    __device__ double* sst_node(int64_t i, int k) const {
+        const int64_t ref = node_slot[i];
+        return ref < 0 ? ssst + 2 * (size_t)(-1 - ref) + k : sst + wc::sst_index(ref, k);
+    }
 };
 
 // The places of the values of the table nodes of `w` on the level `on`.
@@ -317,10 +332,12 @@ DevAccess access_of(const lbm_wall_comp_gpu& w, const lbm_comp_view& on) {
     acc.sa = w.sa;
     acc.se = w.se;
     acc.snt = w.snt;
+    acc.ssst = w.ssst;
     acc.m = on.m;
     acc.a = on.a;
     acc.e = on.e;
     acc.nt = on.nt;
+    acc.sst = on.sst;
     return acc;
 }
 
@@ -369,6 +386,14 @@ __global__ void transfer_kernel(DevAccess acc, int32_t buf, int64_t n, void* dat
             d[i] = *acc.nt_node(i);
         }
         break;
+    case LBM_WALL_COMP_BUF_OMEGA:
+    case LBM_WALL_COMP_BUF_SF:
+        if (TO_LEVEL) {
+            *acc.sst_node(i, wc::sst_buf(buf)) = d[i];
+        } else {
+            d[i] = *acc.sst_node(i, wc::sst_buf(buf));
+        }
+        break;
     default: // E
         if (TO_LEVEL) {
             *acc.e_node(i) = di[i];
@@ -411,6 +436,10 @@ int transfer(lbm_wall_comp_gpu& w, const lbm_comp_view& on, cudaStream_t stream,
     if (bytes == 0) return LBM_OK;
     if (buf == LBM_WALL_COMP_BUF_NT && !on.nt) {
         return lbm::set_error(LBM_ERR_INVALID_ARG, "lbm_wall_comp_gpu transfer: the level has no nt");
+    }
+    if (wc::sst_buf(buf) >= 0 && !on.sst) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG,
+                              "lbm_wall_comp_gpu transfer: the level has no sst");
     }
     if (!wc::stored_by_slot(buf)) {
         void* p = plain_buffer(w, buf);
@@ -595,7 +624,7 @@ extern "C" int32_t lbm_wall_comp_gpu_stage(lbm_wall_comp_gpu* level, lbm_gpu_com
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: stage %d", who, stage);
     }
     if (int rc = wc::check_comp_params(params, who)) return rc;
-    if (int rc = wc::check_sa(params->comp, level->ccounts, v.nt && v.dist, who)) return rc;
+    if (int rc = wc::check_sa(params->comp, level->ccounts, v, who)) return rc;
     const wc::CBuffers b = buffers_view(*level, v);
     wc::CParams cp;
     cp.prm = params->comp;
@@ -680,7 +709,7 @@ extern "C" int32_t lbm_wall_comp_gpu_stage_view(lbm_wall_comp_gpu* level,
         return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: stage %d", who, stage);
     }
     if (int rc = wc::check_comp_params(params, who)) return rc;
-    if (int rc = wc::check_sa(params->comp, level->ccounts, on->nt && on->dist, who)) return rc;
+    if (int rc = wc::check_sa(params->comp, level->ccounts, *on, who)) return rc;
     const lbm_comp_view& v = *on;
     const cudaStream_t s = (cudaStream_t)stream;
     const wc::CBuffers b = buffers_view(*level, v);
@@ -726,16 +755,19 @@ __global__ void rows_kernel(DevAccess acc, const int64_t* ring_slot, int64_t n, 
         }
         return;
     }
-    // A and nu~ move as their bits
+    // A, nu~, omega and S F2 move as their bits
+    const int two = wc::sst_buf(buf);
     int64_t* s;
     if (i < n) {
         s = buf == LBM_WALL_COMP_BUF_A    ? (int64_t*)acc.a_node(i)
             : buf == LBM_WALL_COMP_BUF_NT ? (int64_t*)acc.nt_node(i)
+            : two >= 0                    ? (int64_t*)acc.sst_node(i, two)
                                           : acc.e_node(i);
     } else {
         const int64_t slot = ring_slot[i - n];
         s = buf == LBM_WALL_COMP_BUF_A    ? (int64_t*)(acc.a + slot)
             : buf == LBM_WALL_COMP_BUF_NT ? (int64_t*)(acc.nt + slot)
+            : two >= 0                    ? (int64_t*)(acc.sst + wc::sst_index(slot, two))
                                           : acc.e + slot;
     }
     if (TO_LEVEL) {
@@ -753,6 +785,9 @@ int transfer_rows(lbm_wall_comp_gpu& w, const lbm_comp_view& on, cudaStream_t st
     if (n_rows == 0) return LBM_OK;
     if (buf == LBM_WALL_COMP_BUF_NT && !on.nt) {
         return lbm::set_error(LBM_ERR_INVALID_ARG, "lbm_wall_comp_gpu rows: the level has no nt");
+    }
+    if (wc::sst_buf(buf) >= 0 && !on.sst) {
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "lbm_wall_comp_gpu rows: the level has no sst");
     }
     int64_t* drows = nullptr;
     int64_t* ddata = nullptr;
@@ -876,11 +911,12 @@ __global__ void get_cells_kernel(lbm::wall::Table t, wc::CBuffers b, lbm_comp_pa
 }
 
 template <int L, class S>
-__global__ void put_cells_kernel(lbm::wall::Table t, wc::CBuffers b, lbm_comp_params prm, S st,
-                                 const int64_t* refs, int64_t n, bool with_f, const double* back) {
+__global__ void put_cells_kernel(lbm::wall::Table t, wc::CTable ct, wc::CBuffers b,
+                                 lbm_comp_params prm, S st, const int64_t* refs, int64_t n,
+                                 bool with_f, const double* back) {
     const int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= n) return;
-    wc::put_cell<L>(t, b, prm, st, refs[k], with_f, back + wc::CELL_BACK * k);
+    wc::put_cell<L>(t, ct, b, prm, st, refs[k], with_f, back + wc::CELL_BACK * k);
 }
 
 __global__ void put_stress_kernel(double* given, const uint32_t* nodes, const double* stress,
@@ -891,20 +927,20 @@ __global__ void put_stress_kernel(double* given, const uint32_t* nodes, const do
 
 template <class S>
 void launch_put(int32_t layout, cudaStream_t stream, const lbm::wall::Table& t,
-                const wc::CBuffers& b, const lbm_comp_params& prm, const S& st,
-                const int64_t* refs, int64_t n, bool with_f, const double* back) {
+                const wc::CTable& ct, const wc::CBuffers& b, const lbm_comp_params& prm,
+                const S& st, const int64_t* refs, int64_t n, bool with_f, const double* back) {
     switch (layout) {
     case LBM_COMP_LAYOUT_AA_EVEN:
         put_cells_kernel<lbm::comp::LAYOUT_AA_EVEN, S>
-            <<<blocks(n), BLOCK, 0, stream>>>(t, b, prm, st, refs, n, with_f, back);
+            <<<blocks(n), BLOCK, 0, stream>>>(t, ct, b, prm, st, refs, n, with_f, back);
         break;
     case LBM_COMP_LAYOUT_AA_ODD:
         put_cells_kernel<lbm::comp::LAYOUT_AA_ODD, S>
-            <<<blocks(n), BLOCK, 0, stream>>>(t, b, prm, st, refs, n, with_f, back);
+            <<<blocks(n), BLOCK, 0, stream>>>(t, ct, b, prm, st, refs, n, with_f, back);
         break;
     default:
         put_cells_kernel<lbm::comp::LAYOUT_TWO, S>
-            <<<blocks(n), BLOCK, 0, stream>>>(t, b, prm, st, refs, n, with_f, back);
+            <<<blocks(n), BLOCK, 0, stream>>>(t, ct, b, prm, st, refs, n, with_f, back);
         break;
     }
 }
@@ -914,10 +950,10 @@ int check_cell_call(const lbm_wall_comp_gpu* level, const lbm_comp_view& on,
                     const void* data, const char* who) {
     if (int rc = wc::check_comp_params(params, who)) return rc;
     if (params->comp.sa == LBM_COMP_SA_OFF) {
-        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the wall columns need the Spalart-Allmaras "
+        return lbm::set_error(LBM_ERR_INVALID_ARG, "%s: the wall columns need a turbulence "
                               "model", who);
     }
-    if (int rc = wc::check_sa(params->comp, level->ccounts, on.nt && on.dist, who)) return rc;
+    if (int rc = wc::check_sa(params->comp, level->ccounts, on, who)) return rc;
     return wc::check_cell_range(level->n_cells, begin, end, data, who);
 }
 
@@ -942,10 +978,11 @@ int put_cells(lbm_wall_comp_gpu& w, const lbm_comp_view& on, cudaStream_t stream
     const int64_t* refs = w.cells + begin;
     back += wc::CELL_BACK * begin;
     if (!wc::fx_slots(prm)) {
-        launch_put(on.layout, stream, w.table, b, prm, lbm::StorageFp64{}, refs, n, with_f, back);
+        launch_put(on.layout, stream, w.table, w.ctable, b, prm, lbm::StorageFp64{}, refs, n,
+                   with_f, back);
     } else {
-        launch_put(on.layout, stream, w.table, b, prm, lbm::StorageFx64(wc::slot_frac(prm)), refs,
-                   n, with_f, back);
+        launch_put(on.layout, stream, w.table, w.ctable, b, prm,
+                   lbm::StorageFx64(wc::slot_frac(prm)), refs, n, with_f, back);
     }
     LBM_CUDA_CHECK(cudaGetLastError());
     return LBM_OK;

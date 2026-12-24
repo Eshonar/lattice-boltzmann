@@ -130,6 +130,9 @@ fn air(storage: Storage) -> CompParams {
         sa_scale: 1.0,
         sa_far: 0.0,
         sigma_dist: 0.0,
+        sst_k: 0.0,
+        sst_omega: 0.0,
+        sst_cd: 0.0,
         sa: 0,
         reserved: 0,
     }
@@ -2017,7 +2020,7 @@ fn comp_transit_queue_like_one() {
                     sa,
                     ..transit_setup(case, int)
                 };
-                let rows = TransitRows { sa };
+                let rows = TransitRows { sa, sst: false };
                 let mut rng = Rng(8101 + 13 * ci as u64 + ti as u64);
                 let cuts = random_cuts(&case.topo, n_dev, &mut rng);
                 let ks = vec![cpu; n_dev];
@@ -2143,7 +2146,7 @@ fn comp_transit_levels_devices_like_one() {
         let cuts = random_cuts(&case.topo, n_dev, &mut rng);
         let ks = if n_dev == 1 { vec![Kind::Cpu(Split { threads: 5, grain: 1 })] } else { kinds(n_dev, with_gpu) };
         let mut run = start(case, &ks, &cuts, &setup);
-        let mut lanes = lanes_of(&ks, with_gpu, 300, TransitRows { sa });
+        let mut lanes = lanes_of(&ks, with_gpu, 300, TransitRows { sa, sst: false });
         let what = format!("{} chain, model {sa}, devices {ks:?}", case.name);
         let most = [u64::MAX; L_MAX as usize + 1];
         plan_levels(&mut run, &mut lanes, &most, 0, &what);
@@ -2312,7 +2315,7 @@ fn comp_devices_sa_like_one() {
 #[test]
 fn comp_transit_sa_like_one() {
     let gpu = gpu_ok();
-    let rows = TransitRows { sa: true };
+    let rows = TransitRows { sa: true, sst: false };
     let sa_setup = |case: &Case, int: bool| Setup {
         sa: true,
         ..transit_setup(case, int)

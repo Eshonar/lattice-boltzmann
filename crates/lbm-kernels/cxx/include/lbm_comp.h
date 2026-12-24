@@ -22,6 +22,11 @@
  *          the lattice units of level 0, the state between steps
  *   dist   [P][64] fp32, with the model: wall distance of the cell centre in cells of the
  *          level, set by the host
+ *   sst    [P][2][64] fp64, with the k-omega SST model (docs/spec/turbulence.md 14.8): omega and
+ *          S F2 in the lattice units of level 0, the state between steps beside k, which nt
+ *          holds then
+ *   mt     [P][2][64] fp64, with that model: omega and the eddy viscosity of the cells at time t
+ *          (lattice units of level 0), written with M, whose eighth value is k then
  *   flux   [P][3][64] int64: total-energy flux through the +x, +y, +z faces of each cell in
  *          this step, units of 2^-60 (LBM_COMP_FLUX_NONE = not representable)
  *   nbr    [P][27] lbm_nbr_t: entry 13 of patch p is p itself. In this step every entry must
@@ -118,9 +123,19 @@ enum lbm_comp_sa {
     LBM_COMP_SA_RANS = 1, /* Spalart-Allmaras without shielding: the eddy viscosity of every cell
                              is nu~ f_v1 (the wall law's in the cells of a wall function), WALE
                              is not used */
-    LBM_COMP_SA_DDES = 2  /* the same with the length of DDES and the aligned shielding in place
+    LBM_COMP_SA_DDES = 2, /* the same with the length of DDES and the aligned shielding in place
                              of the wall distance in the cells away from the wall nodes: the
                              model in attached layers, its own subgrid model elsewhere (3.2) */
+    /* ==================== k-omega SST: begin (turbulence.md 14) */
+    LBM_COMP_SST = 3,     /* Menter's k-omega SST model: nt holds k, sst omega and S F2. The eddy
+                             viscosity of every cell is a1 k / max(a1 omega, S F2) with S F2 of
+                             the step before (the wall law's in the cells of a wall function),
+                             WALE is not used */
+    LBM_COMP_SST_DDES = 4 /* the same as a DDES: in the cells away from the wall nodes the
+                             destruction of k has the length of the grid where the aligned
+                             shielding function lets it, k^(3/2) / l (14.7). Everything else,
+                             the arrays too, is that of LBM_COMP_SST */
+    /* ==================== k-omega SST: end */
 };
 
 /* Parameters of the compressible operator and stepper (lbm_comp::CompParams), lattice
@@ -160,6 +175,13 @@ typedef struct lbm_comp_params {
     double sigma_dist; /* wall columns (docs/spec/wall_column.md): cells of the level nearer to a
                           wall than this many of its cells take sigma = 0; 0: none (only with the
                           model) */
+    /* k-omega SST model, read only with sa == LBM_COMP_SST or LBM_COMP_SST_DDES: the stream that
+       the sustaining terms hold and that enters through open faces, in the lattice units of the
+       level (sa_scale is the factor of the level as above: a stored eddy viscosity times it, a
+       stored rate over it, are those of the level) */
+    double sst_k;     /* k >= 0 */
+    double sst_omega; /* omega > 0 */
+    double sst_cd;    /* floor of the cross diffusion in F1, > 0 */
     int32_t visc;    /* lbm_comp_visc */
     int32_t defect;  /* lbm_comp_defect */
     int32_t energy;  /* lbm_comp_energy */
@@ -200,6 +222,11 @@ typedef struct lbm_comp_view {
                              the collision pass; read only with params->sa != 0, may be null
                              otherwise */
     const float* dist;    /* [P][64]: wall distance; as nt */
+    double* sst;          /* [P][2][64]: omega and S F2, advanced by the collision pass; read
+                             only with the k-omega SST model (params->sa LBM_COMP_SST or
+                             LBM_COMP_SST_DDES), may be null otherwise */
+    double* mt;           /* [P][2][64]: omega and the eddy viscosity of the step, written by the
+                             macroscopic pass; as sst */
 } lbm_comp_view;
 
 /* What the collision of one cell takes besides its populations (lbm_comp::CellExtras). */
@@ -357,15 +384,19 @@ typedef struct lbm_comp_cell_state {
     double x[3];
     double nt; /* nu~ of the Spalart-Allmaras model in the lattice units of the level, read
                   only with params->sa != 0: its eddy viscosity joins the rates of the cell's
-                  first collision in place of WALE (docs/spec/turbulence.md 9.5) */
+                  first collision in place of WALE (docs/spec/turbulence.md 9.5). With the
+                  k-omega SST model (LBM_COMP_SST) the eddy viscosity itself, in the same
+                  units (14.8) */
 } lbm_comp_cell_state;
 
 /* What the coarse level gives one ghost cell (spec 15.3). */
 typedef struct lbm_comp_prolong_in {
-    double stencil[6][64]; /* coarse drho, ux, uy, uz, A at time t, index x + 4 y + 16 z; the
+    double stencil[8][64]; /* coarse drho, ux, uy, uz, A at time t, index x + 4 y + 16 z; the
                               sixth, read only with the Spalart-Allmaras model of the fine
-                              level, the stored nu~ (lattice units of level 0) */
-    double holder[6];      /* the same of the coarse cell that holds the fine cell */
+                              level, the stored nu~ (lattice units of level 0); with the
+                              k-omega SST model of the fine level the sixth to the eighth
+                              are the stored k, omega and eddy viscosity (turbulence.md 14.8) */
+    double holder[8];      /* the same of the coarse cell that holds the fine cell */
     int32_t high[3];       /* != 0: the fine centre lies above the nearest coarse centre */
     int32_t full;          /* != 0: every stencil cell exists and is fluid */
     double x[3];           /* centre of the fine cell in level-0 cells (force.md 2.4), read
@@ -377,8 +408,10 @@ typedef struct lbm_comp_prolong_out {
     double a;           /* entropy variable; the ghost's total energy is LBM_COMP_ENERGY_NONE */
     int32_t from_stencil; /* 0: the holder cell was used */
     int32_t reserved;
-    double nt;          /* stored nu~ of the ghost (lattice units of level 0); 0 without the
-                           model */
+    double nt;          /* stored nu~ of the ghost (lattice units of level 0), with the k-omega
+                           SST model its stored k; 0 without a model */
+    double sst[2];      /* stored omega and S F2 of the ghost with the k-omega SST model; 0
+                           otherwise */
 } lbm_comp_prolong_out;
 
 /* The eight children of a covered cell (spec 15.4), octant order x + 2 y + 4 z. */
@@ -393,7 +426,9 @@ typedef struct lbm_comp_restrict_in {
     double x[3];      /* centre of the coarse cell in level-0 cells (force.md 2.4), read only
                          with LBM_FORCE_FIELD */
     double nt[8];     /* stored nu~ of the children, read only with the Spalart-Allmaras model
-                         of the coarse level */
+                         of the coarse level; with the k-omega SST model their stored k */
+    double sst[2][8]; /* stored omega and S F2 of the children, read only with the k-omega SST
+                         model of the coarse level */
 } lbm_comp_restrict_in;
 
 typedef struct lbm_comp_restrict_out {
@@ -403,8 +438,10 @@ typedef struct lbm_comp_restrict_out {
     double theta;   /* the temperature ratio the distribution was built with */
     uint32_t r;
     int32_t ok;     /* 0: no child is fluid, nothing written */
-    double nt;      /* stored nu~: the mass-weighted mean of the fluid children; 0 without the
-                       model */
+    double nt;      /* stored nu~ (k with the k-omega SST model): the mass-weighted mean of the
+                       fluid children; 0 without a model */
+    double sst[2];  /* stored omega and S F2 with the k-omega SST model: the same mean; 0
+                       otherwise */
 } lbm_comp_restrict_out;
 
 /* The flux correction of one coarse cell (spec 15.5). */
@@ -446,7 +483,9 @@ enum lbm_comp_buffer {
     LBM_COMP_BUF_NBR = 4, /* lbm_nbr_t [P][27] */
     LBM_COMP_BUF_FLUX = 5, /* int64 [P][3][64] */
     LBM_COMP_BUF_NT = 6,  /* fp64 [P][64] */
-    LBM_COMP_BUF_DIST = 7 /* fp32 [P][64] */
+    LBM_COMP_BUF_DIST = 7, /* fp32 [P][64] */
+    LBM_COMP_BUF_SST = 8, /* fp64 [P][2][64]; its first upload allocates mt too */
+    LBM_COMP_BUF_MT = 9   /* fp64 [P][2][64] */
 };
 
 /* Allocates the buffers of a level with n_patches patches on `device`: two F buffers, or

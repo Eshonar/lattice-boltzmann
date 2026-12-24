@@ -14,7 +14,7 @@ mod validate;
 mod compressible;
 pub use compressible::{
     CompAmrConfig, CompArithmetic, CompUnits, CompressibleConfig, EnergyVariable, POOL_BYTES_PER_CELL, POOL_SA_BYTES_PER_CELL,
-    ViscosityLaw,
+    POOL_SST_BYTES_PER_CELL, ViscosityLaw,
 };
 // ==================== compressible: end
 

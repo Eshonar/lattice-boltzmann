@@ -12,6 +12,7 @@ pub mod geom;
 pub mod poly;
 pub mod sa;
 pub mod sim;
+pub mod sst;
 pub mod surfel;
 pub mod wallmodel;
 
@@ -21,7 +22,7 @@ pub use geom::{AxisKind, FineCell, FineGrid, Link, Node, WallGeometry, WallPiece
 pub use poly::{HalfSpace, cube_cut, plic_offset};
 pub use surfel::{Surfel, SurfelEntry};
 pub use sim::{
-    Face, MIN_QUALITY, MassGraphStats, MixingLength, NO_GROUPS, NodeWall, SaOuter, SaWallNodes,
+    Face, MIN_QUALITY, MassGraphStats, MenterSst, MixingLength, NO_GROUPS, NodeWall, SaOuter, SaWallNodes,
     SpalartAllmaras, SpeedBlend, WallModelVariant, WallNodeEddy,
     WallRule, WallSim,
 };

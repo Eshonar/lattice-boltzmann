@@ -990,24 +990,45 @@ fn sa_level_cases() -> Vec<(LevelCase, Option<f64>)> {
     out
 }
 
+/// The same cases with the k-omega SST model (`docs/spec/turbulence.md` 14.8): the factor is
+/// that of its stored rates.
+fn sst_level_cases() -> Vec<(LevelCase, Option<f64>)> {
+    sa_level_cases()
+        .into_iter()
+        .map(|(mut c, scale)| {
+            c.0 = c.0.replace("Spalart-Allmaras (sa_scale", "k-omega SST (sa_scale");
+            (c, scale)
+        })
+        .collect()
+}
+
 /// A `nu~` of some 0.01 to 100 times `nu`.
 fn some_nt(rng: &mut Rng, nu: f64) -> f64 {
     nu * 10f64.powf(2.0 * rng.next())
 }
 
-/// The kernel parameters `kp` with the Spalart-Allmaras model at `sa_scale`, if any.
-fn with_sa(mut kp: comp::CompParams, sa: Option<f64>) -> comp::CompParams {
+/// The kernel parameters `kp` with a turbulence model at `sa_scale`, if any: the
+/// Spalart-Allmaras model, or the k-omega SST model (`sst`).
+fn with_model(mut kp: comp::CompParams, sa: Option<f64>, sst: bool) -> comp::CompParams {
     if let Some(scale) = sa {
-        kp.sa = comp::SA_RANS;
+        kp.sa = if sst { comp::SA_SST } else { comp::SA_RANS };
         kp.sa_scale = scale;
         kp.sa_far = 3.0 * kp.nu / scale;
+        if sst {
+            // the stream's values in the units of the level: the kernels refuse the model
+            // without them (the element functions of the levels do not read them)
+            kp.sst_k = 1.0e-9;
+            kp.sst_omega = 1.0e-5 / scale;
+            kp.sst_cd = 1.0e-20 / (scale * scale);
+        }
     }
     kp
 }
 
-/// Spec 15.6 and 15.7, force.md F-T2, turbulence.md 9.5: the element functions of
+/// Spec 15.6 and 15.7, force.md F-T2, turbulence.md 9.5 and 14.8: the element functions of
 /// `lbm/comp_level.h` on the CPU and on the GPU give the bits of `lbm_comp::level`, with every
-/// kind of body force, without and with the Spalart-Allmaras model.
+/// kind of body force, without a turbulence model, with the Spalart-Allmaras model and with
+/// the k-omega SST model.
 #[test]
 fn level_coupling_is_bit_identical_to_the_reference() {
     use lbm_comp::force::stored_velocity;
@@ -1022,11 +1043,16 @@ fn level_coupling_is_bit_identical_to_the_reference() {
     let mut rng_sa = Rng(0x3c6e_f372_fe94_f82b);
     let mut counts = [0usize; 4];
     let (mut sa_cases, mut floored, mut eddy) = (0usize, 0usize, 0usize);
-    let mut cases: Vec<(LevelCase, Option<f64>)> =
-        level_cases().into_iter().map(|c| (c, None)).collect();
-    cases.extend(sa_level_cases());
-    for ((name, par, now, prev, use_grad), sa) in cases {
-        sa_cases += usize::from(sa.is_some());
+    // and those of the k-omega SST model from a third
+    let mut rng_sst = Rng(0x1f83_d9ab_fb41_bd6b);
+    let (mut sst_cases, mut bounded, mut capped) = (0usize, 0usize, 0usize);
+    let mut cases: Vec<(LevelCase, Option<f64>, bool)> =
+        level_cases().into_iter().map(|c| (c, None, false)).collect();
+    cases.extend(sa_level_cases().into_iter().map(|(c, sa)| (c, sa, false)));
+    cases.extend(sst_level_cases().into_iter().map(|(c, sa)| (c, sa, true)));
+    for ((name, par, now, prev, use_grad), sa, sst) in cases {
+        sa_cases += usize::from(sa.is_some() && !sst);
+        sst_cases += usize::from(sst);
         // the coarse level at level 0; the fine level of the pair at level 1: half the cell,
         // twice the lattice viscosity, half the force (force.md 5.2), twice sa_scale
         let cforce = force_step(&now, &prev, 0);
@@ -1036,8 +1062,9 @@ fn level_coupling_is_bit_identical_to_the_reference() {
             force: cforce,
             use_grad,
             sa,
+            sst,
         };
-        let kp = with_sa(kernel_params_force(&par, cforce, use_grad, Storage::Fp64), sa);
+        let kp = with_model(kernel_params_force(&par, cforce, use_grad, Storage::Fp64), sa, sst);
         let mut fine_par = par;
         fine_par.base.nu = par.base.nu * 2.0;
         let fsa = sa.map(|scale| 2.0 * scale);
@@ -1046,15 +1073,17 @@ fn level_coupling_is_bit_identical_to_the_reference() {
             force: fforce,
             use_grad,
             sa: fsa,
+            sst,
         };
-        let fkp = with_sa(kernel_params_force(&fine_par, fforce, use_grad, Storage::Fp64), fsa);
+        let fkp = with_model(kernel_params_force(&fine_par, fforce, use_grad, Storage::Fp64), fsa, sst);
         // the viscosity of the coarse level in the lattice units of level 0, as nu~ is stored
         let nu0 = par.base.nu / sa.unwrap_or(1.0);
 
         // rebuild (with the defect source) at a cell centre, theta, the level debt h
         let mut states: Vec<_> = (0..1500).map(|_| random_cell(&mut rng, 0.02)).collect();
         for (i, s) in states.iter_mut().enumerate() {
-            // in the lattice units of the level; every ninth cell has none
+            // in the lattice units of the level (the eddy viscosity itself with the k-omega SST
+            // model); every ninth cell has none
             s.nt = if i % 9 == 0 { 0.0 } else { some_nt(&mut rng_sa, par.base.nu) };
         }
         let xs: Vec<[f64; 3]> = states.iter().map(|_| random_centre(&mut rng)).collect();
@@ -1130,6 +1159,27 @@ fn level_coupling_is_bit_identical_to_the_reference() {
                 if i % 5 == 0 { if r > 0.0 { mean } else { 0.0 } } else { mean * (1.0 + 0.3 * r) }
             });
             let nt_holder = if i % 7 == 0 { -mean } else { mean * (1.0 + 0.3 * rng_sa.next()) };
+            // with the k-omega SST model these are the values of k (a holder not below zero),
+            // and omega and the eddy viscosity have their stencils: every fifth one of omega
+            // jumps by a factor of 100, so that its interpolant alone could fall below zero,
+            // every third one of the eddy viscosity between zero and a value, and every fourth
+            // holder has no eddy viscosity
+            let nt_holder = if sst { nt_holder.abs() } else { nt_holder };
+            let (two, two_holder) = if sst {
+                let (wm, nm) = (some_nt(&mut rng_sst, 1e-3), some_nt(&mut rng_sst, nu0));
+                let omega: [f64; STENCIL] = std::array::from_fn(|_| {
+                    let r = rng_sst.next();
+                    if i % 5 == 0 { if r > 0.0 { 100.0 * wm } else { wm } } else { wm * (1.0 + 0.3 * r) }
+                });
+                let nut: [f64; STENCIL] = std::array::from_fn(|_| {
+                    let r = rng_sst.next();
+                    if i % 3 == 0 { if r > 0.0 { nm } else { 0.0 } } else { nm * (1.0 + 0.3 * r) }
+                });
+                let nut_holder = if i % 4 == 0 { 0.0 } else { nm * (1.0 + 0.3 * rng_sst.next()) };
+                ([omega, nut], [wm * (1.0 + 0.3 * rng_sst.next()), nut_holder])
+            } else {
+                ([[0.0; STENCIL]; 2], [0.0; 2])
+            };
             inputs.push(ProlongInput {
                 stencil: full.then_some(st),
                 high,
@@ -1137,17 +1187,26 @@ fn level_coupling_is_bit_identical_to_the_reference() {
                 x: random_centre(&mut rng),
                 nt,
                 nt_holder,
+                sst: two,
+                sst_holder: two_holder,
             });
         }
         let kin: Vec<comp::CompProlongIn> = inputs
             .iter()
             .map(|p| {
-                // the kernels' stencil has the stored nu~ as its sixth quantity
+                // the kernels' stencil has the stored values of the model after the five: nu~
+                // (k), then omega and the eddy viscosity of the k-omega SST model
                 let five = p.stencil.unwrap_or([[0.0; STENCIL]; PROLONG_QUANTITIES]);
                 comp::CompProlongIn {
-                    stencil: std::array::from_fn(|k| if k < PROLONG_QUANTITIES { five[k] } else { p.nt }),
-                    holder: std::array::from_fn(|k| {
-                        if k < PROLONG_QUANTITIES { p.holder[k] } else { p.nt_holder }
+                    stencil: std::array::from_fn(|k| match k {
+                        5 => p.nt,
+                        6 | 7 => p.sst[k - 6],
+                        _ => five[k],
+                    }),
+                    holder: std::array::from_fn(|k| match k {
+                        5 => p.nt_holder,
+                        6 | 7 => p.sst_holder[k - 6],
+                        _ => p.holder[k],
                     }),
                     high: p.high.map(i32::from),
                     full: i32::from(p.stencil.is_some()),
@@ -1164,10 +1223,33 @@ fn level_coupling_is_bit_identical_to_the_reference() {
             assert_eq!(r.a.to_bits(), k.a.to_bits(), "{name}: ghost {i} A");
             assert_eq!(i32::from(r.from_stencil), k.from_stencil, "{name}: ghost {i} source");
             assert_eq!(r.nt.to_bits(), k.nt.to_bits(), "{name}: ghost {i} nu~");
-            if sa.is_some() {
+            assert_eq!(bits(&r.sst), bits(&k.sst), "{name}: ghost {i} omega and S F2");
+            if sst {
+                // k and omega of a whole stencil lie between the values of the eight coarse
+                // cells about the fine centre, else they are the holder's; omega is above zero,
+                // and the eddy viscosity of the three is not above k / omega
+                let [k_g, w_g, sf_g] = [r.nt, r.sst[0], r.sst[1]];
+                assert!(k_g >= 0.0 && w_g > 0.0 && sf_g >= 0.0, "{name}: ghost {i} k {k_g}, omega {w_g}, S F2 {sf_g}");
+                if r.from_stencil {
+                    for (what, value, st) in [("k", k_g, &p.nt), ("omega", w_g, &p.sst[0])] {
+                        let inner = [21, 22, 25, 26, 37, 38, 41, 42].map(|c| st[c]);
+                        let lo = inner.iter().copied().fold(f64::INFINITY, f64::min);
+                        let hi = inner.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        assert!(lo <= value && value <= hi, "{name}: ghost {i} {what} {value} outside {lo} .. {hi}");
+                        bounded += usize::from(value == lo || value == hi);
+                    }
+                } else {
+                    assert_eq!([k_g, w_g], [p.nt_holder, p.sst_holder[0]], "{name}: ghost {i} of the holder");
+                }
+                let nu_t = lbm_comp::sst::eddy_viscosity(k_g, w_g, sf_g);
+                assert!(nu_t <= k_g / w_g * (1.0 + 1e-15), "{name}: ghost {i} eddy viscosity {nu_t}");
+                capped += usize::from(sf_g <= lbm_comp::sst::A1 * w_g);
+            } else if sa.is_some() {
+                assert_eq!(bits(&r.sst), [0u64; 2], "{name}: ghost {i} has omega without the SST model");
                 assert!(r.nt >= 0.0, "{name}: ghost {i} nu~ {}", r.nt);
                 floored += usize::from(r.nt == 0.0);
             } else {
+                assert_eq!(bits(&r.sst), [0u64; 2], "{name}: ghost {i} has omega without the SST model");
                 assert_eq!(r.nt.to_bits(), 0, "{name}: ghost {i} has nu~ without the model");
             }
             if let Some(g) = &gpu_out {
@@ -1190,6 +1272,11 @@ fn level_coupling_is_bit_identical_to_the_reference() {
                 fluid: [true; OCTANTS],
                 x: random_centre(&mut rng),
                 nt: std::array::from_fn(|_| some_nt(&mut rng_sa, nu0)),
+                sst: if sst {
+                    [1e-3, 1e-2].map(|unit| std::array::from_fn(|_| some_nt(&mut rng_sst, unit)))
+                } else {
+                    [[0.0; OCTANTS]; 2]
+                },
             };
             for k in 0..OCTANTS {
                 let s = random_cell(&mut rng, 0.01);
@@ -1227,6 +1314,7 @@ fn level_coupling_is_bit_identical_to_the_reference() {
                 reserved: 0,
                 x: ch.x,
                 nt: ch.nt,
+                sst: ch.sst,
             })
             .collect();
         let gpu_out = gpu
@@ -1243,6 +1331,8 @@ fn level_coupling_is_bit_identical_to_the_reference() {
                     assert_eq!(r.a.to_bits(), k.a.to_bits(), "{name}: covered cell {i} A");
                     assert_eq!(r.theta.to_bits(), k.theta.to_bits(), "{name}: covered {i} theta");
                     assert_eq!(r.nt.to_bits(), k.nt.to_bits(), "{name}: covered {i} nu~");
+                    assert_eq!(bits(&r.sst), bits(&k.sst), "{name}: covered {i} omega and S F2");
+                    assert_eq!(r.sst[0] > 0.0, sst, "{name}: covered {i} omega {}", r.sst[0]);
                     assert_eq!(r.nt > 0.0, sa.is_some(), "{name}: covered {i} nu~ {}", r.nt);
                 }
             }
@@ -1288,8 +1378,10 @@ fn level_coupling_is_bit_identical_to_the_reference() {
     println!(
         "level coupling, Rust = CPU{}: {} rebuilds and theta selections, {} ghosts, {} covered \
          cells, {} flux corrections, bit for bit; {sa_cases} of the cases with the \
-         Spalart-Allmaras model ({eddy} rebuilds changed by its eddy viscosity, {floored} ghosts \
-         with nu~ at the floor)",
+         Spalart-Allmaras model or the k-omega SST model ({eddy} rebuilds changed by the eddy \
+         viscosity, {floored} ghosts with nu~ at the floor); {sst_cases} with the k-omega SST \
+         model ({bounded} values of k and omega of ghosts at the bound of the eight coarse cells, \
+         {capped} ghosts whose eddy viscosity is k / omega)",
         if gpu { " = GPU" } else { "" },
         counts[0],
         counts[1],
@@ -1297,4 +1389,5 @@ fn level_coupling_is_bit_identical_to_the_reference() {
         counts[3]
     );
     assert!(sa_cases >= 3 && eddy > 1000 && floored > 10, "the model's cases did not act");
+    assert!(sst_cases >= 3 && bounded > 10 && capped > 0, "the cases of the k-omega SST model did not act");
 }

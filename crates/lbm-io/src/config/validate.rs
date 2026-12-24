@@ -105,7 +105,7 @@ impl Config {
         issues.0.extend(super::compressible::issues(self));
         // ==================== compressible: end
         // ==================== turbulence: begin (docs/spec/turbulence.md 9.8)
-        if self.turbulence.model.spalart_allmaras() && self.compressible.is_none() {
+        if self.turbulence.model.transported() && self.compressible.is_none() {
             issues.add(
                 "turbulence.model",
                 format!(

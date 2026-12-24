@@ -66,7 +66,7 @@ wcol::Scratch scratch_of(const lbm_wall_columns_table& t, int lines, bool by_row
     if (line.size() < n) line.resize(n);
     double* p = line.data();
     if (by_row) return {p, 1, lines, nullptr};
-    return {p, t.n_rows, 1, p + (size_t)wcol::L_PART * (size_t)t.n_rows};
+    return {p, t.n_rows, 1, p + (size_t)wcol::part_line(t) * (size_t)t.n_rows};
 }
 
 } // namespace
@@ -92,12 +92,13 @@ extern "C" int32_t lbm_wall_columns_cpu_create(const lbm_wall_columns_table* tab
         wcol::each_array(*table, Take{*c});
         const lbm_wall_columns_table& t = c->v.t;
         const size_t s = (size_t)t.n_sites, k = (size_t)t.n_rows, u = (size_t)t.n_under;
+        const size_t lines = (size_t)wcol::state_lines(t);
         c->values.assign(wcol::VALUES * (size_t)t.n_cells, 0.0);
-        c->rows.assign(3 * k * s, 0.0);
-        c->change.assign(3 * k * s, 0.0);
+        c->rows.assign(lines * k * s, 0.0);
+        c->change.assign(lines * k * s, 0.0);
         c->air.assign(2 * k * s, 1.0);
         c->mu_w.assign(s, 0.0);
-        c->got.assign(4 * (size_t)t.n_shares, 0.0);
+        c->got.assign(wcol::GOT * (size_t)t.n_shares, 0.0);
         c->back.assign(wcol::BACK * u, 0.0);
         c->left.assign(3 * s, 0.0);
         c->stress.assign(4 * (size_t)t.n_walls, 0.0);
@@ -111,7 +112,7 @@ extern "C" int32_t lbm_wall_columns_cpu_create(const lbm_wall_columns_table* tab
         v.back = c->back.data();
         v.left = c->left.data();
         v.stress = c->stress.data();
-        v.site = 3 * (int64_t)k;
+        v.site = (int64_t)(lines * k);
         v.air_site = 2 * (int64_t)k;
         v.line = 1;
     } catch (const std::bad_alloc&) {
@@ -188,7 +189,7 @@ extern "C" int32_t lbm_wall_columns_cpu_run(lbm_wall_columns_cpu* columns, int32
         for (int64_t i = begin; i < end; ++i) wcol::air_site(v, i);
         break;
     case LBM_WALL_COLUMN_SOLVE: {
-        const wcol::Scratch x = scratch_of(v.t, wcol::LINES, false);
+        const wcol::Scratch x = scratch_of(v.t, wcol::scratch_lines(v.t), false);
         for (int64_t i = begin; i < end; ++i) {
             if (!wcol::within(v, i, wcol::RING_SOLVE)) continue;
             wcol::exchange_rows(v, i, x);
@@ -210,7 +211,7 @@ extern "C" int32_t lbm_wall_columns_cpu_run(lbm_wall_columns_cpu* columns, int32
         for (int64_t i = begin; i < end; ++i) wcol::stress_wall(v, i);
         break;
     case LBM_WALL_COLUMN_GIVE: {
-        const wcol::Scratch x = scratch_of(v.t, wcol::GIVE_LINES, true);
+        const wcol::Scratch x = scratch_of(v.t, wcol::give_lines(v.t), true);
         for (int64_t i = begin; i < end; ++i) {
             if (!wcol::within(v, i, wcol::RING_GIVE)) continue;
             wcol::give_rows(v, i, x);

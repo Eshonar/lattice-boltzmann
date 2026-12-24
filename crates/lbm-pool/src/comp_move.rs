@@ -30,7 +30,8 @@ pub const MAX_LEVELS_BELOW: u8 = 10;
 /// of its unit; every slot has one, since a slot may hold any level), `a` `[slots][64]`, `m`
 /// `[slots][n_macro][64]` (drho in entry 0) and `flags` `[slots][64]`. With the
 /// Spalart-Allmaras model ([`CompSlotFields::enable_sa`], `docs/spec/turbulence.md` 9.5) also
-/// `nt` and `dist`.
+/// `nt` and `dist`, and with the k-omega SST model ([`CompSlotFields::enable_sst`], 14.8)
+/// `sst` and `mt` too.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompSlotFields {
     pub e: Vec<i64>,
@@ -48,7 +49,20 @@ pub struct CompSlotFields {
     pub dist: Vec<f32>,
     /// The fields hold `nt` and `dist`.
     pub(crate) sa: bool,
+    /// `omega` and `S F2` of the k-omega SST model, `[slots][2][64]` in the lattice units of
+    /// level 0 (`docs/spec/turbulence.md` 14.8; the model's `k` is `nt`); empty without the
+    /// model.
+    pub sst: Vec<f64>,
+    /// What the macroscopic pass writes with the SST model, `[slots][2][64]`: `omega` and the
+    /// eddy viscosity of the step; empty without the model.
+    pub mt: Vec<f64>,
+    /// The fields hold `sst` and `mt` (and `nt` and `dist`).
+    pub(crate) sst_on: bool,
 }
+
+/// `omega` and `S F2` of a slot nobody has written (stored units): above zero, so that the eddy
+/// viscosity `a1 k / max(a1 omega, S F2)` of its cells is zero and never 0 / 0.
+pub const SST_FILL: f64 = 1.0;
 
 /// The wall distance of a slot the caller gave none (in cells): so far that the wall terms of
 /// the model vanish to rounding, as a slot's cells are fluid until the caller says otherwise.
@@ -68,6 +82,9 @@ impl CompSlotFields {
             nt: Vec::new(),
             dist: Vec::new(),
             sa: false,
+            sst: Vec::new(),
+            mt: Vec::new(),
+            sst_on: false,
         }
     }
 
@@ -90,6 +107,23 @@ impl CompSlotFields {
         self.sa
     }
 
+    /// Adds the fields of the k-omega SST model (`docs/spec/turbulence.md` 14.8) to those of
+    /// [`CompSlotFields::enable_sa`], whose `nt` holds `k`: `omega` and `S F2` [`SST_FILL`] and
+    /// the copies zero in every slot, and in the slots a later [`CompSlotFields::grow`] adds.
+    /// Fields that have them stay as they are.
+    pub fn enable_sst(&mut self) {
+        self.enable_sa();
+        let n = 2 * self.flags.len();
+        self.sst_on = true;
+        self.sst.resize(n, SST_FILL);
+        self.mt.resize(n, 0.0);
+    }
+
+    /// Whether the fields hold those of the k-omega SST model.
+    pub fn sst(&self) -> bool {
+        self.sst_on
+    }
+
     /// Raises the slots to `slots` (never lowers them); new slots hold zeros, fluid.
     pub fn grow(&mut self, slots: u64) {
         let s = slots as usize;
@@ -104,6 +138,10 @@ impl CompSlotFields {
         if self.sa {
             self.nt.resize(s * CELLS, 0.0);
             self.dist.resize(s * CELLS, SA_DIST_FAR);
+        }
+        if self.sst_on {
+            self.sst.resize(2 * s * CELLS, SST_FILL);
+            self.mt.resize(2 * s * CELLS, 0.0);
         }
     }
 
@@ -131,6 +169,15 @@ impl CompSlotFields {
                 self.nt.len(),
                 self.dist.len(),
                 if self.sa { "with" } else { "without" }
+            )));
+        }
+        let want = if self.sst_on { 2 * s * CELLS } else { 0 };
+        if self.sst.len() != want || self.mt.len() != want || (self.sst_on && !self.sa) {
+            return Err(KernelError::invalid(format!(
+                "{who}: {} values of omega and S F2 and {} copies for {s} slots {} the k-omega SST model",
+                self.sst.len(),
+                self.mt.len(),
+                if self.sst_on { "with" } else { "without" }
             )));
         }
         Ok(s as u64)
@@ -175,6 +222,8 @@ pub struct GpuCompSlotFields {
     pub(crate) flags: DeviceBuf,
     /// `nt` and `dist` of the Spalart-Allmaras model ([`CompSlotFields::enable_sa`]).
     pub(crate) sa: Option<(DeviceBuf, DeviceBuf)>,
+    /// `sst` and `mt` of the k-omega SST model ([`CompSlotFields::enable_sst`]).
+    pub(crate) sst: Option<(DeviceBuf, DeviceBuf)>,
 }
 
 impl GpuCompSlotFields {
@@ -195,6 +244,11 @@ impl GpuCompSlotFields {
             } else {
                 None
             },
+            sst: if host.sst_on {
+                Some((DeviceBuf::with(device, &host.sst)?, DeviceBuf::with(device, &host.mt)?))
+            } else {
+                None
+            },
         })
     }
 
@@ -212,6 +266,7 @@ impl GpuCompSlotFields {
             m: DeviceBuf::filled(device, n * n_macro, 0f64)?,
             flags: DeviceBuf::filled(device, n, 0u8)?,
             sa: None,
+            sst: None,
         })
     }
     // ==================== fixed pools: end
@@ -231,6 +286,21 @@ impl GpuCompSlotFields {
     /// Whether the fields hold `nu~` and the wall distance of the Spalart-Allmaras model.
     pub fn sa(&self) -> bool {
         self.sa.is_some()
+    }
+
+    /// [`CompSlotFields::enable_sst`] on the device.
+    pub fn enable_sst(&mut self) -> Result<(), KernelError> {
+        self.enable_sa()?;
+        if self.sst.is_none() {
+            let n = 2 * self.slots as usize * 64;
+            self.sst = Some((DeviceBuf::filled(self.device, n, SST_FILL)?, DeviceBuf::filled(self.device, n, 0f64)?));
+        }
+        Ok(())
+    }
+
+    /// Whether the fields hold those of the k-omega SST model.
+    pub fn sst(&self) -> bool {
+        self.sst.is_some()
     }
 
     pub fn device(&self) -> i32 {
@@ -253,6 +323,11 @@ impl GpuCompSlotFields {
             h.enable_sa();
             nt.read(&mut h.nt)?;
             dist.read(&mut h.dist)?;
+        }
+        if let Some((sst, mt)) = &self.sst {
+            h.enable_sst();
+            sst.read(&mut h.sst)?;
+            mt.read(&mut h.mt)?;
         }
         Ok(h)
     }

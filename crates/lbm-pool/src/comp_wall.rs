@@ -30,11 +30,13 @@
 //! start of a step.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::Instant;
 
 use lbm_kernels::KernelError;
 pub use lbm_kernels::wall_comp::{
     BEFORE_COLLISION, LBM_WALL_COMP_BUF_A, LBM_WALL_COMP_BUF_E, LBM_WALL_COMP_BUF_F, LBM_WALL_COMP_BUF_F_DST,
-    LBM_WALL_COMP_BUF_M, LBM_WALL_COMP_BUF_NT, LBM_WALL_COMP_STAGE_ENERGY, LBM_WALL_COMP_STAGE_FLUX,
+    LBM_WALL_COMP_BUF_M, LBM_WALL_COMP_BUF_NT, LBM_WALL_COMP_BUF_OMEGA, LBM_WALL_COMP_BUF_SF, LBM_WALL_COMP_STAGE_ENERGY,
+    LBM_WALL_COMP_STAGE_FLUX,
     LBM_WALL_COMP_STAGE_SWAP, LbmWallCompParams, LbmWallCompTable,
 };
 pub use lbm_kernels::wall_column::ColumnTable;
@@ -201,6 +203,10 @@ pub struct CompWalls<W> {
     // ==================== wall columns: begin (docs/spec/wall_column.md)
     columns: Option<DeviceColumns>,
     // ==================== wall columns: end
+    /// Wall-clock seconds since [`CompWalls::take_seconds`]: in the kernels of the wall columns,
+    /// and in the other stages. A device whose kernels run in the background counts the seconds
+    /// to start them.
+    seconds: [f64; 2],
 }
 
 impl<W> CompWalls<W> {
@@ -267,7 +273,15 @@ impl<W> CompWalls<W> {
             cur: 0,
             in_regrid: false,
             columns: None,
+            seconds: [0.0; 2],
         })
+    }
+
+    /// The seconds the stages took since the last call: the kernels of the wall columns, the other
+    /// stages (for the log; a device whose kernels run in the background counts the seconds to
+    /// start them).
+    pub fn take_seconds(&mut self) -> [f64; 2] {
+        std::mem::take(&mut self.seconds)
     }
 
     /// ℓ_w.
@@ -365,12 +379,14 @@ impl<W> CompWalls<W> {
     ) -> Result<(), KernelError> {
         let prm = self.params(ms);
         let parity = ms.parity(self.level);
+        let clock = Instant::now();
         for &s in stages {
             ex.comp_wall_stage(&mut self.wall, f, parity, s, &prm)?;
             if s == LBM_WALL_COMP_STAGE_SWAP {
                 self.cur ^= 1;
             }
         }
+        self.seconds[1] += clock.elapsed().as_secs_f64();
         Ok(())
     }
 
@@ -441,7 +457,10 @@ impl<W> CompWalls<W> {
     fn read_columns<E: CompWallExec<CompWall = W>>(&mut self, ex: &mut E, f: &mut E::CompStepFields, ms: &CompMultiStep) -> Result<(), KernelError> {
         self.stages(ex, f, ms, &BEFORE_COLLISION[..1])?;
         let prm = self.params(ms);
-        ex.comp_wall_read_columns(&mut self.wall, f, ms.parity(self.level), &prm)
+        let clock = Instant::now();
+        ex.comp_wall_read_columns(&mut self.wall, f, ms.parity(self.level), &prm)?;
+        self.seconds[0] += clock.elapsed().as_secs_f64();
+        Ok(())
     }
 
     /// The columns' step, what the device's cells get and the stress of its table nodes; then
@@ -451,9 +470,11 @@ impl<W> CompWalls<W> {
         let parity = ms.parity(self.level);
         if let Some(c) = &mut self.columns {
             let first = !std::mem::replace(&mut c.started, true);
+            let clock = Instant::now();
             ex.comp_wall_step_columns(&mut self.wall, f, parity, first)?;
             let cells = if first { [0, 0] } else { c.cells };
             ex.comp_wall_write_columns(&mut self.wall, f, parity, &prm, cells)?;
+            self.seconds[0] += clock.elapsed().as_secs_f64();
         }
         self.stages(ex, f, ms, &BEFORE_COLLISION[1..])
     }
@@ -728,12 +749,16 @@ pub struct CompWallDevice<W> {
     part: WallPart,
     /// The step has the Spalart-Allmaras model: the wall exchange carries `nu~`.
     sa: bool,
+    /// The step has the k-omega SST model: the wall exchange carries `k` (as `nu~`), `omega`
+    /// and `S F2` (`docs/spec/turbulence.md` 14.8).
+    sst: bool,
 }
 
-/// Words of a wall exchange of `rows`: F of the table nodes, then A and E of all, and with the
-/// Spalart-Allmaras model `nu~` of all.
-fn wall_words(r: &WallRows, sa: bool) -> usize {
-    Q * r.nodes + (2 + usize::from(sa)) * r.rows.len()
+/// Words of a wall exchange of `rows`: F of the table nodes, then A and E of all, with the
+/// Spalart-Allmaras model `nu~` of all, and with the k-omega SST model `k`, `omega` and `S F2`
+/// of all.
+fn wall_words(r: &WallRows, sa: bool, sst: bool) -> usize {
+    Q * r.nodes + (2 + usize::from(sa) + 2 * usize::from(sst)) * r.rows.len()
 }
 
 impl<W> CompWallDevice<W> {
@@ -825,9 +850,11 @@ impl<W> CompWallDevice<W> {
                 cur: 0,
                 in_regrid: false,
                 columns: None,
+                seconds: [0.0; 2],
             },
             part,
             sa: ms.sa(),
+            sst: ms.sst(),
         })
     }
 
@@ -980,13 +1007,18 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for CompWallDevice<E::CompWall> {
         // after SWAP: the F the next step reads (the parity of ℓ_w, C-D25)
         let p = self.walls.cur;
         let w = &mut self.walls.wall;
-        let mut words = Vec::with_capacity(wall_words(r, self.sa));
+        let mut words = Vec::with_capacity(wall_words(r, self.sa, self.sst));
         words.extend(ex.comp_wall_get_rows(w, f, p, LBM_WALL_COMP_BUF_F, &r.rows[..r.nodes])?);
         words.extend(ex.comp_wall_get_rows(w, f, p, LBM_WALL_COMP_BUF_A, &r.rows)?);
         words.extend(ex.comp_wall_get_rows(w, f, p, LBM_WALL_COMP_BUF_E, &r.rows)?);
         if self.sa {
             // the owner's nu~ after its step (the other devices do not step it, turbulence.md 9.4)
             words.extend(ex.comp_wall_get_rows(w, f, p, LBM_WALL_COMP_BUF_NT, &r.rows)?);
+        }
+        if self.sst {
+            // omega and S F2 of the owner too: the others have the values a node keeps (14.8)
+            words.extend(ex.comp_wall_get_rows(w, f, p, LBM_WALL_COMP_BUF_OMEGA, &r.rows)?);
+            words.extend(ex.comp_wall_get_rows(w, f, p, LBM_WALL_COMP_BUF_SF, &r.rows)?);
         }
         Ok(words.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
@@ -1001,7 +1033,7 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for CompWallDevice<E::CompWall> {
         let Some(r) = self.part.recv.iter().find(|r| r.peer == from) else {
             return Err(KernelError::invalid(format!("CompWallDevice: wall rows from device {from}, which sends none")));
         };
-        let n = wall_words(r, self.sa);
+        let n = wall_words(r, self.sa, self.sst);
         if packed.len() != 8 * n {
             return Err(KernelError::invalid(format!(
                 "CompWallDevice: {} bytes from device {from} for {n} words",
@@ -1017,8 +1049,14 @@ impl<E: CompWallPartExec> CompDeviceHook<E> for CompWallDevice<E::CompWall> {
         ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_F, &r.rows[..r.nodes], fw)?;
         ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_A, &r.rows, aw)?;
         ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_E, &r.rows, ew)?;
+        let (nw, rest) = nw.split_at(if self.sa { r.rows.len() } else { 0 });
         if self.sa {
             ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_NT, &r.rows, nw)?;
+        }
+        if self.sst {
+            let (ww, sw) = rest.split_at(r.rows.len());
+            ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_OMEGA, &r.rows, ww)?;
+            ex.comp_wall_set_rows(w, f, p, LBM_WALL_COMP_BUF_SF, &r.rows, sw)?;
         }
         Ok(())
     }

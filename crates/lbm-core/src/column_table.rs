@@ -15,6 +15,8 @@ pub const GRID: usize = 6;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ColumnCounts {
     pub rows: usize,
+    /// Lines of the state of a site ([`ColumnTable::lines`]).
+    pub lines: usize,
     pub sites: usize,
     pub cells: usize,
     pub under: usize,
@@ -44,6 +46,10 @@ pub struct ColumnTable {
     pub one_s: f64,
     /// `nu~` over `nu` of the stream.
     pub stream: f64,
+    /// The turbulence model of the rows: 0 Spalart-Allmaras, 1 k-omega SST.
+    pub model: i32,
+    /// (k-omega SST) `k` and `omega` of the stream and the floor of the cross diffusion.
+    pub ambient: [f64; 3],
     pub grid: Vec<f64>,
     pub frame: Vec<f64>,
     /// Per site: 0 or 1 it gives its cells their velocity, 2 it is only solved, 3 only read.
@@ -84,6 +90,7 @@ impl ColumnTable {
     pub fn counts(&self) -> ColumnCounts {
         ColumnCounts {
             rows: self.n_rows,
+            lines: self.lines(),
             sites: self.n_sites(),
             cells: self.n_cells,
             under: self.n_under(),
@@ -119,8 +126,13 @@ impl ColumnTable {
         let ends = |v: &[u32], n: usize, len: usize| v.len() == n + 1 && v[n] as usize == len;
         each.iter().all(|v| v.0 == v.1) && starts.iter().all(|&(v, n, len)| ends(v, n, len))
     }
+    /// Lines of the state of a site: the two components of the velocity and `nu~`, or `k` and
+    /// `omega`.
+    pub fn lines(&self) -> usize {
+        if self.model == 1 { 4 } else { 3 }
+    }
     /// Numbers of the state of one column.
     pub fn row_len(&self) -> usize {
-        3 * self.n_rows
+        self.lines() * self.n_rows
     }
 }

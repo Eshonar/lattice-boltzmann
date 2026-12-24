@@ -245,7 +245,7 @@ fn ffi_comp_table(t: &KernelTable, ct: &CompKernelTable) -> LbmWallCompTable {
         sf_slot: ct.sf_slot.as_ptr(),
         eg_start: ct.eg_start.as_ptr(),
         eg_item: ct.eg_item.as_ptr(),
-        sa: i64::from(ct.sa),
+        sa: ct.model_kind(),
         sa_class: ct.sa_class.as_ptr(),
         sa_ring: ct.sa_ring.as_ptr(),
         sa_dist: ct.sa_dist.as_ptr(),
@@ -343,6 +343,9 @@ fn kernel_params(par: &RefParams, accel: [f64; 3]) -> CompParams {
         sa_scale: 1.0,
         sa_far: 0.0,
         sigma_dist: 0.0,
+        sst_k: 0.0,
+        sst_omega: 0.0,
+        sst_cd: 0.0,
         sa: 0,
         reserved: 0,
     }

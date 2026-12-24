@@ -317,6 +317,9 @@ typedef struct lbm_wall_comp_table {
     const int64_t* eg_item;     // [n_items]: 4 k + kind (0 link k in, 1 out, 2 slot k in, 3 out)
     // The Spalart-Allmaras model (docs/spec/turbulence.md 9.4): sa = 1 with the four arrays
     // below, 0 without them (null). A stage with lbm_comp_params.sa set needs them.
+    // The k-omega SST model (14.5): sa = 2 with the same arrays; a table node is of class 0 (k and
+    // omega of the log layer at its wall distance, also without a wall function: the viscous
+    // value then), 2, 3 or 4.
     int64_t sa;
     const uint8_t* sa_class;    // [sa * n_nodes]: 0 nu~ given as kappa u_tau sqrt(rho_w / rho) d,
                                 // 1 given on the curve of the sampling node, 2 solved with the
@@ -375,9 +378,12 @@ enum {
     LBM_WALL_COMP_BUF_MIX_FLUX = 19,  // 2 per mixing slot (em, ew), int64
     LBM_WALL_COMP_BUF_NT = 20,        // 1: nu~ of the Spalart-Allmaras model (first nodes: the
                                       // level's nt, which must not be null)
-    LBM_WALL_COMP_BUF_STRESS = 21     // 4: wall stress given to the node (docs/spec/wall_column.md):
-                                      // tau and its direction, lattice units; tau < 0 (as made):
+    LBM_WALL_COMP_BUF_STRESS = 21,    // 4: wall stress given to the node (wall_column.md): tau
+                                      // and its direction, lattice units; tau < 0 (as made):
                                       // the wall law's
+    LBM_WALL_COMP_BUF_OMEGA = 22,     // 1: omega of the k-omega SST model, whose k is buffer NT
+                                      // (first nodes: the level's sst, which must not be null)
+    LBM_WALL_COMP_BUF_SF = 23         // 1: S F2 of that model; as OMEGA
 };
 
 typedef struct lbm_wall_comp_cpu lbm_wall_comp_cpu;
@@ -486,13 +492,16 @@ int32_t lbm_wall_comp_gpu_set_rows_view(lbm_wall_comp_gpu* level, const lbm_comp
 // (patch * 64 + cell) that no table node lies in, refs[k] < 0 table node -1 - refs[k], and
 // LBM_WALL_COMP_CELL_AWAY a cell the level does not hold. A later call replaces it.
 enum {
-    LBM_WALL_COMP_CELL_VALUES = 6, // drho, ux, uy, uz, theta, nu~
-    LBM_WALL_COMP_CELL_BACK = 4    // change of ux, uy, uz; the new nu~
+    LBM_WALL_COMP_CELL_VALUES = 7, // drho, ux, uy, uz, theta; nu~ and 0, or k and omega (k-omega
+                                   // SST, docs/spec/turbulence.md 14.5)
+    LBM_WALL_COMP_CELL_BACK = 6    // change of ux, uy, uz; the new nu~ and 0, or the new k and
+                                   // omega; how much of the cell is of the layer
+                                   // (wall_column.md 4.2)
 };
 #define LBM_WALL_COMP_CELL_AWAY INT64_MIN
 int32_t lbm_wall_comp_cpu_set_cells(lbm_wall_comp_cpu* level, const int64_t* refs, uint64_t n);
 int32_t lbm_wall_comp_gpu_set_cells(lbm_wall_comp_gpu* level, const int64_t* refs, uint64_t n);
-// What the columns read of entries [begin, end) of the list: values[k][6] of entry k (those of a
+// What the columns read of entries [begin, end) of the list: values[k][7] of entry k (those of a
 // cell away stay as they are). `values` is the array of the whole list, in the memory of the
 // level's device. The GPU functions are queued on the level's stream and do not wait.
 int32_t lbm_wall_comp_cpu_get_cells(const lbm_wall_comp_cpu* level, const lbm_comp_view* on,
@@ -505,7 +514,7 @@ int32_t lbm_wall_comp_gpu_get_cells_view(lbm_wall_comp_gpu* level, const lbm_com
                                          int32_t device, void* stream,
                                          const lbm_wall_comp_params* params, uint64_t begin,
                                          uint64_t end, double* values);
-// The changes back[k][4] into entry k of [begin, end): M, A and nu~, and with with_f the
+// The changes back[k][5] into entry k of [begin, end): M, A and nu~, and with with_f the
 // populations at time t (the energy E stays). with_f = 0 for copies of another device's cells.
 // Ranges that do not overlap may run on several threads at the same time.
 int32_t lbm_wall_comp_cpu_put_cells(lbm_wall_comp_cpu* level, const lbm_comp_view* on,
@@ -535,9 +544,17 @@ enum {
     LBM_WALL_COLUMN_GRID = 6    // height; distance to the row below; the inverse distances to the
                                 // rows below and above, of half their sum; inverse square height
 };
+// The turbulence model of the rows.
+enum {
+    LBM_WALL_COLUMN_SA = 0, // Spalart-Allmaras: a row has the velocity [2] and nu~
+    LBM_WALL_COLUMN_SST = 1 // k-omega SST (docs/spec/turbulence.md 14.5): the velocity [2], k and
+                            // omega
+};
 typedef struct lbm_wall_columns_table {
     int32_t n_rows;
     int32_t law; // 0 fixed kinematic, 1 fixed dynamic viscosity, 2 Sutherland's law
+    int32_t model;    // LBM_WALL_COLUMN_SA or LBM_WALL_COLUMN_SST
+    int32_t reserved; // 0
     // sites; cells whose values they read, the first n_under of them under the columns; wall
     // nodes they give the stress of; entries of the lists
     int64_t n_sites, n_cells, n_under, n_walls;
@@ -545,6 +562,9 @@ typedef struct lbm_wall_columns_table {
     // half of the temperature given up per square of the velocity; viscosity, its reference
     // temperature, Sutherland's S and 1 + S; nu~ over nu of the stream
     double half, nu, theta_ref, suth, one_s, stream;
+    // k-omega SST: k and omega of the stream, which the sustaining terms hold, and the floor of
+    // the cross diffusion in F1 (> 0)
+    double amb_k, amb_omega, cd_min;
     const double* grid;          // [6][n_rows]
     const double* frame;         // [n_sites][13]
     const uint8_t* ring;         // [n_sites] 0 and 1 give, 2 only solved, 3 only read; null: all
@@ -593,9 +613,10 @@ int32_t lbm_wall_columns_cpu_ports(lbm_wall_columns_cpu* columns, lbm_wall_colum
 int32_t lbm_wall_columns_gpu_ports(lbm_wall_columns_gpu* columns, lbm_wall_columns_ports* out);
 
 // The state of the sites `which` (what = ROWS: rows[k][3 n_rows], the two components of the
-// velocity and nu~), the values of the cells `which` (VALUES: [k][6]) or, `get` alone, what a step
-// gives the cells under the columns (GIVEN: [k][4]) and the wall nodes (FRICTION: [k][4]); all of
-// them fp64. The GPU functions are ordered on `stream` and wait for it.
+// velocity and nu~; [4 n_rows] with k and omega), the values of the cells `which` (VALUES: [k][7])
+// or, `get` alone, what a step gives the cells under the columns (GIVEN: [k][5]) and the wall
+// nodes (FRICTION: [k][4]); all of them fp64. The GPU functions are ordered on `stream` and wait
+// for it.
 enum {
     LBM_WALL_COLUMN_ROWS = 0,
     LBM_WALL_COLUMN_VALUES = 1,
