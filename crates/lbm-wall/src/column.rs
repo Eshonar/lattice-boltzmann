@@ -191,7 +191,9 @@ pub(crate) struct Share {
     pub(crate) cell: u32,
     /// Weight (linear functions along the wall are reproduced).
     pub(crate) w: f64,
-    /// Where the cell is from the site, in the site's frame, brought down to the wall.
+    /// Where the cell is from the site, in the site's frame, brought down to the wall: the cell
+    /// takes half of the site's gradient over it. Zero for a cell whose shares do not reproduce
+    /// linear functions, which takes no gradient (`docs/spec/wall_column.md` 4.2).
     pub(crate) e: [f64; 2],
 }
 
@@ -1436,11 +1438,14 @@ impl ColumnMesh {
             g[2] += q.1 * d[1] * d[1];
         }
         let det = g[0] * g[2] - g[1] * g[1];
+        // whether the weights reproduce linear functions at the cell
+        let mut exact = false;
         if det > 1e-4 {
             let l = [(g[2] * c[0] - g[1] * c[1]) / det, (g[0] * c[1] - g[1] * c[0]) / det];
             let less: Vec<f64> = at.iter().map(|e| l[0] * (e[0] - c[0]) + l[1] * (e[1] - c[1])).collect();
             // no weight below zero: beside a gap in the sites the cell takes what is inside them
             let part = 1.0 / less.iter().fold(1.0, |a: f64, &v| a.max(v));
+            exact = part >= 1.0;
             for (q, v) in from.iter_mut().zip(&less) {
                 q.1 *= 1.0 - part * v;
             }
@@ -1474,7 +1479,14 @@ impl ColumnMesh {
             .map(|k| ((edge(k) - 1.0).max(0.0), (edge(k + 1) + 1.0).min(end), (vol[k + 1] - vol[k]) / all))
             .filter(|v| v.2 > 0.0)
             .collect();
-        Some((n, y, from.into_iter().map(|q| (q.0, q.1, q.2)).collect()))
+        // half of a site's gradient over the offset of the cell takes the second-order error of
+        // exact weights away (`give`). Weights that are not exact belong to a cell whose sites lie
+        // on one side of it or on one line, past the last column of a wall that ends or beside a
+        // gap: there the same half would carry the one-sided gradient of the last site beyond the
+        // sites, and the columns follow the cells in their next step. Such a cell takes the mean
+        // of the sites alone (`docs/spec/wall_column.md` 4.2)
+        let offset = |e: V2| if exact { e } else { [0.0; 2] };
+        Some((n, y, from.into_iter().map(|q| (q.0, q.1, offset(q.2))).collect()))
     }
 
     /// The cells up to this height are under the columns.
@@ -2383,7 +2395,7 @@ impl WallColumns {
         for (q, got) in self.shares.of(s).iter().zip(got) {
             let c = &self.under[q.cell as usize];
             // half of the gradient: the weights are exact for linear functions and this takes
-            // their second-order error away
+            // their second-order error away. A cell whose weights are not has no offset (`foot`)
             let e = [0.5 * q.e[0], 0.5 * q.e[1]];
             let (first, m) = self.over(c);
             let mut o = [0.0f64; 4];

@@ -1065,7 +1065,7 @@ LBM_HD LBM_INLINE void give_cells(const View& c, int64_t s, const Scratch& w, ui
         const uint32_t cell = c.t.share_cell[i];
         const double* q = c.t.share + SHARE * (int64_t)i;
         // half of the gradient: the weights are exact for linear functions and this takes their
-        // second-order error away
+        // second-order error away. A cell whose weights are not has no offset in the table
         const double e0 = 0.5 * q[1], e1 = 0.5 * q[2];
         const uint32_t w0 = c.t.weight_start[cell], nw = c.t.weight_start[cell + 1] - w0;
         const int k0 = (int)c.t.first_row[cell];
