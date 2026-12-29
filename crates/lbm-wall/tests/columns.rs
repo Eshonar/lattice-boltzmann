@@ -12,8 +12,8 @@ use lbm_comp::CompParams;
 use lbm_ref::Params;
 use lbm_wall::sim::comp::CompWallSim;
 use lbm_wall::{
-    AxisKind, ColumnFluid, ColumnOptions, Face, MenterSst, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallColumns, WallGeometry,
-    WallRule, WallSim, sa, sst,
+    AxisKind, CELL_VALUES, ColumnFluid, ColumnOptions, Face, MenterSst, SaOuter, SaWallNodes, SpalartAllmaras, Spalding, WallColumns,
+    WallGeometry, WallRule, WallSim, sa, sst,
 };
 
 /// U D / nu.
@@ -608,6 +608,106 @@ fn no_column_stands_where_the_wall_turns_within_its_reach() {
         );
         assert_eq!(with, all, "behind the nose every element has its column");
     }
+}
+
+/// The columns end before a sharp edge (`docs/spec/wall_column.md` 3.7) and where the wall turns
+/// (3.8). A cell past the last column has sites on one side only: its shares do not reproduce
+/// linear functions, and half of the gradient of the last site would carry the values of that
+/// site beyond the sites. Such a cell takes the mean of the columns alone (4.2).
+///
+/// The exchange by itself, on a fluid that does nothing else: the cells under the columns hold a
+/// velocity along the span of 1e-9, different from cell to cell and the same at every z. Each
+/// round the columns take a step from the cells and the cells add what the columns give back.
+/// With the half gradient at every cell that velocity grew where the columns end, with rows of
+/// the layer and with rows over it: by 0.3 to 2.3 % a round before the sharp edge of the wedge
+/// and by 0.6 to 1.3 % behind the round nose of the slab. Both bodies go on beyond the open face
+/// of the box.
+#[test]
+fn the_exchange_alone_does_not_grow_where_the_columns_end() {
+    const ROUNDS: usize = 400;
+    // growth of the largest velocity along the span per round, over the second half of the rounds
+    const MOST: f64 = 1.001;
+    let axes = [AxisKind::Open, AxisKind::Open, AxisKind::Periodic];
+    let nu = 0.1 * 1000.0 / RE;
+    let angle = 10.0f64.to_radians();
+    let wedge = |x: f64, y: f64| -> Vec<(f64, f64)> {
+        let (tip, len) = ([60.0 + x, 24.0 + y], 100.0);
+        vec![(tip[0] - len, tip[1] - len * angle.tan()), (tip[0], tip[1]), (tip[0] - len, tip[1] + len * angle.tan())]
+    };
+    let (x0, mid, r) = (40.137, 23.927, 6.0);
+    let tau = std::f64::consts::TAU;
+    let mut slab: Vec<(f64, f64)> =
+        (0..180).map(|i| (0.25 + i as f64 / 360.0) * tau).map(|a| (x0 + r * a.cos(), mid + r * a.sin())).collect();
+    slab.extend([(x0, mid - r), (150.0, mid - r), (150.0, mid + r)]);
+    // the body, the cells of the box, sub-cells per cell
+    let mut bodies: Vec<_> = [(0.03, 0.03), (0.28, 0.53), (0.53, 0.28), (0.78, 0.78)]
+        .iter()
+        .map(|&(x, y)| (format!("wedge, edge at ({:.2}, {:.2})", 60.0 + x, 24.0 + y), wedge(x, y), [96usize, 48, 4], 4u32))
+        .collect();
+    bodies.push(("slab with a round nose".to_string(), slab, [128, 48, 4], 1));
+    // a number in -1..1 of a place in the plane
+    let noise = |x: i32, y: i32| -> f64 {
+        let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        h ^= h >> 29;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 32;
+        (h % 2_000_001) as f64 / 1.0e6 - 1.0
+    };
+    let mut worst = 0.0f64;
+    for (name, poly, dims, sub) in &bodies {
+        let geo = geometry(&prism(poly, -2.0, 6.0), *dims, axes, *sub, |_| [0.0; 3]);
+        // distance from the faces of the body
+        let off = |p: [f64; 3]| -> f64 {
+            (0..poly.len())
+                .map(|i| {
+                    let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                    let t = (((p[0] - a.0) * dx + (p[1] - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                    (p[0] - a.0 - t * dx).hypot(p[1] - a.1 - t * dy)
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        // a fluid at rest whose pressure falls towards the wall: every row is of the layer (4.2).
+        // A stream along x at uniform pressure: the rows over the first cell are over the layer
+        for stream in [0.0, 0.05] {
+            let mut c = WallColumns::new(&geo, ColumnFluid::Incompressible(nu), options(nu, 0.1));
+            let cells = c.cells().to_vec();
+            let n = c.n_under();
+            let mut values = vec![[0.0f64; CELL_VALUES]; cells.len()];
+            for (v, q) in values.iter_mut().zip(&cells) {
+                let p = if q.node != u32::MAX { geo.nodes[q.node as usize].centroid } else { q.cell.map(|v| v as f64 + 0.5) };
+                let drho = if stream == 0.0 { -1.0e-3 * (HEIGHT + 1.0 - off(p)).max(0.0) } else { 0.0 };
+                // rho', the velocity, theta (not read without a gas), nu~
+                *v = [drho, stream, 0.0, 1.0e-9 * noise(q.cell[0], q.cell[1]), 0.0, 3.0 * nu, 0.0];
+            }
+            let most = |v: &[[f64; CELL_VALUES]]| v[..n].iter().map(|v| v[3].abs()).fold(0.0, f64::max);
+            let mut half = 0.0;
+            for round in 1..=ROUNDS {
+                if c.step(&values) {
+                    for (v, b) in values[..n].iter_mut().zip(c.back()) {
+                        for a in 0..3 {
+                            v[1 + a] += b[a];
+                        }
+                    }
+                }
+                if round == ROUNDS / 2 {
+                    half = most(&values);
+                }
+            }
+            let end = most(&values);
+            let rate = (end / half).powf(2.0 / ROUNDS as f64);
+            println!(
+                "{name}, stream {stream}: {} columns ({} elements without), largest |w| {half:.3e} after {} rounds, {end:.3e} after \
+                 {ROUNDS}: x{rate:.5} a round (below {MOST})",
+                c.sites.len(),
+                c.skipped,
+                ROUNDS / 2
+            );
+            assert!(end.is_finite() && half > 0.0, "{name}, stream {stream}: {half} and {end}");
+            worst = worst.max(rate);
+        }
+    }
+    assert!(worst < MOST, "the exchange alone grows by x{worst:.5} a round (below {MOST})");
 }
 
 /// Time of a step of the columns per wall element, on a plate of 128 x 128 cells.
